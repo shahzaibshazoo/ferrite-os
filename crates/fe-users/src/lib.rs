@@ -18,6 +18,9 @@
 #![cfg_attr(not(target_os = "none"), deny(unsafe_code))]
 #![warn(missing_docs)]
 
+#[cfg(not(any(target_os = "none", target_os = "linux")))]
+compile_error!("fe-users only supports Ferrite (target_os = \"none\") and Linux hosts");
+
 extern crate alloc;
 
 #[cfg(not(target_os = "none"))]
@@ -26,7 +29,7 @@ extern crate std;
 mod db;
 mod error;
 mod home;
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 mod host_fs;
 mod journal;
 mod lock;

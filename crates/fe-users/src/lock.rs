@@ -27,9 +27,7 @@ static PROCESS: Mutex<()> = Mutex::new(());
 
 pub(crate) struct Lock {
     path: String,
-    token: String,
-    dev: u32,
-    ino: u64,
+    info: TokenInfo,
     _threads: MutexGuard<'static, ()>,
 }
 
@@ -40,11 +38,56 @@ struct TokenInfo {
     token: String,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LockState {
     Alive,
     Dead,
     Corrupt,
+}
+
+/// Decision made after observing a lock file (or bare-metal `.break` lock).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaleAction {
+    /// Held by a live process; leave it untouched.
+    Keep,
+    /// First poll seeing a corrupt file; wait for a second unchanged poll.
+    WaitCorrupt,
+    /// Verified dead or unchanged corrupt across polls; unlink after re-checking.
+    Unlink,
+}
+
+/// Tracks whether a corrupt lock file has remained unchanged across polls so a
+/// transient partial write is never broken mid-creation.
+#[derive(Default)]
+struct CorruptTracker {
+    seen: Option<TokenInfo>,
+}
+
+impl CorruptTracker {
+    fn observe(&mut self, state: LockState, info: &TokenInfo) -> StaleAction {
+        match state {
+            LockState::Alive => {
+                self.seen = None;
+                StaleAction::Keep
+            }
+            LockState::Dead => {
+                self.seen = None;
+                StaleAction::Unlink
+            }
+            LockState::Corrupt => {
+                if self.seen.as_ref() == Some(info) {
+                    StaleAction::Unlink
+                } else {
+                    self.seen = Some(info.clone());
+                    StaleAction::WaitCorrupt
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.seen = None;
+    }
 }
 
 fn read_token_info(path: &str) -> fe_ulib::Result<TokenInfo> {
@@ -65,8 +108,53 @@ fn read_token_info(path: &str) -> fe_ulib::Result<TokenInfo> {
     })
 }
 
+fn token_matches_path(path: &str, expected: &TokenInfo) -> bool {
+    read_token_info(path).is_ok_and(|current| current == *expected)
+}
+
+/// Re-read `path` immediately before unlinking and remove it only if its
+/// `(dev, ino, token)` still match `expected` and its holder is not alive.
+fn unlink_if_stale_matches(path: &str, expected: &TokenInfo) -> bool {
+    let Ok(current) = read_token_info(path) else {
+        return false;
+    };
+    if current != *expected || classify(&current.token) == LockState::Alive {
+        return false;
+    }
+    fs::remove_file(path).is_ok()
+}
+
+/// Prepare a unique temporary token file with mode `0o600` ready to be linked
+/// atomically into place.
+fn prepare_token_file(prefix: &str) -> fe_ulib::Result<(String, TokenInfo)> {
+    let token = format!("{} {:016x}\n", process::id(), rand::u64());
+    let prepared = format!("{prefix}.{:016x}", rand::u64());
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&prepared)?;
+    let identity = file
+        .write_all(token.as_bytes())
+        .and_then(|()| fs::set_permissions(&prepared, fs::Permissions::from_mode(0o600)))
+        .and_then(|()| file.metadata())
+        .map(|m| TokenInfo {
+            dev: m.dev(),
+            ino: m.ino(),
+            token,
+        });
+    drop(file);
+    match identity {
+        Ok(info) => Ok((prepared, info)),
+        Err(e) => {
+            let _ = fs::remove_file(&prepared);
+            Err(e)
+        }
+    }
+}
+
 /// Return true if `/proc/<pid>/stat` text reports a zombie or dead task state.
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 fn stat_is_zombie(stat: &str) -> bool {
     let Some(close) = stat.rfind(')') else {
         return false;
@@ -77,7 +165,7 @@ fn stat_is_zombie(stat: &str) -> bool {
     )
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 fn is_zombie_pid(pid: u32) -> bool {
     let path = format!("/proc/{pid}/stat");
     let Ok(mut file) = fs::OpenOptions::new()
@@ -126,15 +214,15 @@ fn classify(token: &str) -> LockState {
     }
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 struct BreakGuard {
     path: String,
     _file: fs::File,
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 impl BreakGuard {
-    fn try_acquire(lock_path: &str) -> Option<Self> {
+    fn try_acquire(lock_path: &str, _break_corrupt: &mut CorruptTracker) -> Option<Self> {
         let break_path = format!("{lock_path}.break");
         let file = fs::OpenOptions::new()
             .read(true)
@@ -155,6 +243,9 @@ impl BreakGuard {
         {
             return None;
         }
+        // Repair mode explicitly so a hostile process umask (e.g. 0777) never
+        // leaves a 0000 `.break` file on crash and blocks non-root recovery.
+        crate::host_fs::fchmod_fd(&file, 0o600).ok()?;
         Some(Self {
             path: break_path,
             _file: file,
@@ -162,7 +253,7 @@ impl BreakGuard {
     }
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 impl Drop for BreakGuard {
     fn drop(&mut self) {
         // Unlink while `_file` still holds the exclusive `flock`.
@@ -170,35 +261,42 @@ impl Drop for BreakGuard {
     }
 }
 
-#[cfg(target_os = "none")]
-struct BreakGuard {
+/// Atomic-publish `.break` guard used on Ferrite (`target_os = "none"`), where
+/// `flock` is unavailable. Also compiled under `#[cfg(test)]` on Linux hosts so
+/// its recovery and drop verification logic is directly unit-tested.
+#[cfg(any(target_os = "none", test))]
+struct TokenBreakGuard {
     path: String,
+    info: TokenInfo,
 }
 
-#[cfg(target_os = "none")]
-impl BreakGuard {
-    fn try_acquire(lock_path: &str) -> Option<Self> {
+#[cfg(any(target_os = "none", test))]
+impl TokenBreakGuard {
+    fn try_acquire(lock_path: &str, break_corrupt: &mut CorruptTracker) -> Option<Self> {
         let break_path = format!("{lock_path}.break");
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&break_path)
-        {
-            Ok(mut file) => {
-                let token = format!("{} {:016x}\n", process::id(), rand::u64());
-                if file.write_all(token.as_bytes()).is_err() {
-                    drop(file);
-                    let _ = fs::remove_file(&break_path);
-                    return None;
-                }
-                Some(Self { path: break_path })
+        let (prepared, info) = prepare_token_file(&break_path).ok()?;
+        let linked = fs::hard_link(&prepared, &break_path);
+        let _ = fs::remove_file(&prepared);
+        match linked {
+            Ok(()) => {
+                break_corrupt.reset();
+                Some(Self {
+                    path: break_path,
+                    info,
+                })
             }
             Err(Errno::EEXIST) => {
-                if let Ok(info) = read_token_info(&break_path)
-                    && classify(&info.token) == LockState::Dead
-                {
-                    let _ = fs::remove_file(&break_path);
+                match read_token_info(&break_path) {
+                    Ok(held) => {
+                        if break_corrupt.observe(classify(&held.token), &held)
+                            == StaleAction::Unlink
+                            && unlink_if_stale_matches(&break_path, &held)
+                        {
+                            break_corrupt.reset();
+                        }
+                    }
+                    Err(Errno::ENOENT) => break_corrupt.reset(),
+                    Err(_) => {}
                 }
                 None
             }
@@ -207,31 +305,27 @@ impl BreakGuard {
     }
 }
 
-#[cfg(target_os = "none")]
-impl Drop for BreakGuard {
+#[cfg(any(target_os = "none", test))]
+impl Drop for TokenBreakGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if token_matches_path(&self.path, &self.info) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
+
+#[cfg(target_os = "none")]
+type BreakGuard = TokenBreakGuard;
 
 /// Remove a lock that was found to be dead or persistently corrupt.
 ///
 /// Serialized behind `BreakGuard` and verified against the exact `(dev, ino)`
 /// and token right before unlinking, so a live lock is never moved off `path`.
-fn break_lock(path: &str, expected: &TokenInfo) {
-    let Some(_guard) = BreakGuard::try_acquire(path) else {
-        return;
+fn break_lock(path: &str, expected: &TokenInfo, break_corrupt: &mut CorruptTracker) -> bool {
+    let Some(_guard) = BreakGuard::try_acquire(path, break_corrupt) else {
+        return false;
     };
-    let Ok(current) = read_token_info(path) else {
-        return;
-    };
-    if current != *expected {
-        return;
-    }
-    if classify(&current.token) == LockState::Alive {
-        return;
-    }
-    let _ = fs::remove_file(path);
+    unlink_if_stale_matches(path, expected)
 }
 
 impl Lock {
@@ -241,78 +335,48 @@ impl Lock {
 
     pub fn acquire_within(path: &str, wait: Duration) -> Result<Lock> {
         let threads = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
-        let token = format!("{} {:016x}\n", process::id(), rand::u64());
-        let prepared = format!("{path}.{:016x}", rand::u64());
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&prepared)?;
-        let identity = file
-            .write_all(token.as_bytes())
-            .and_then(|()| fs::set_permissions(&prepared, fs::Permissions::from_mode(0o600)))
-            .and_then(|()| file.metadata())
-            .map(|m| (m.dev(), m.ino()));
-        drop(file);
+        let (prepared, info) = prepare_token_file(path).map_err(Error::Io)?;
         let deadline = Instant::now() + wait;
-        let mut seen_corrupt: Option<TokenInfo> = None;
-        let result = identity.map_err(Error::Io).and_then(|(dev, ino)| {
-            loop {
-                match fs::hard_link(&prepared, path) {
-                    Ok(()) => return Ok((dev, ino)),
-                    Err(Errno::EEXIST) => {}
-                    Err(e) => return Err(Error::Io(e)),
-                }
-                match read_token_info(path) {
-                    Ok(held) => match classify(&held.token) {
-                        LockState::Dead => {
-                            seen_corrupt = None;
-                            break_lock(path, &held);
-                        }
-                        LockState::Alive => {
-                            seen_corrupt = None;
-                        }
-                        LockState::Corrupt => {
-                            // Require two consecutive polls observing the same
-                            // unchanged file identity and content so a corrupt
-                            // or empty lock is never broken mid-creation.
-                            if seen_corrupt.as_ref() == Some(&held) {
-                                seen_corrupt = None;
-                                break_lock(path, &held);
-                            } else {
-                                seen_corrupt = Some(held);
-                            }
-                        }
-                    },
-                    // Released just now, try again at once.
-                    Err(Errno::ENOENT) => {
-                        seen_corrupt = None;
-                        continue;
-                    }
-                    Err(e) => return Err(Error::Io(e)),
-                }
-                if Instant::now() >= deadline {
-                    return Err(Error::Busy);
-                }
-                thread::sleep(Duration::from_millis(2 + rand::below(10)));
+        let mut main_corrupt = CorruptTracker::default();
+        let mut break_corrupt = CorruptTracker::default();
+        let result = loop {
+            match fs::hard_link(&prepared, path) {
+                Ok(()) => break Ok(()),
+                Err(Errno::EEXIST) => {}
+                Err(e) => break Err(Error::Io(e)),
             }
-        });
+            match read_token_info(path) {
+                Ok(held) => {
+                    if main_corrupt.observe(classify(&held.token), &held) == StaleAction::Unlink
+                        && break_lock(path, &held, &mut break_corrupt)
+                    {
+                        main_corrupt.reset();
+                    }
+                }
+                // Released just now, try again at once.
+                Err(Errno::ENOENT) => {
+                    main_corrupt.reset();
+                    continue;
+                }
+                Err(e) => break Err(Error::Io(e)),
+            }
+            if Instant::now() >= deadline {
+                break Err(Error::Busy);
+            }
+            thread::sleep(Duration::from_millis(2 + rand::below(10)));
+        };
         // A leftover copy does no harm, the lock is what counts.
         let _ = fs::remove_file(&prepared);
-        result.map(|(dev, ino)| Lock {
+        result.map(|()| Lock {
             path: path.into(),
-            token,
-            dev,
-            ino,
+            info,
             _threads: threads,
         })
     }
 
     /// Fail if the lock was taken from us. Call before writing.
     pub fn check(&self) -> Result<()> {
-        if read_token_info(&self.path).is_ok_and(|info| {
-            info.dev == self.dev && info.ino == self.ino && info.token == self.token
-        }) {
+        if token_matches_path(&self.path, &self.info) {
             Ok(())
         } else {
             Err(Error::Busy)
@@ -474,11 +538,100 @@ mod tests {
 
         // Stale caller trying to break an older token must not move or unlink
         // the live lock now occupying `path`.
-        break_lock(&path, &stale);
+        let mut break_corrupt = CorruptTracker::default();
+        assert!(!break_lock(&path, &stale, &mut break_corrupt));
         let after = read_token_info(&path).unwrap();
         assert_eq!(before, after);
         lock.check().unwrap();
         drop(lock);
+        assert_eq!(fs::read_dir(&dir.path("")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn corrupt_tracker_requires_two_unchanged_polls_before_unlink() {
+        let mut tracker = CorruptTracker::default();
+        let a = TokenInfo {
+            dev: 1,
+            ino: 10,
+            token: "".into(),
+        };
+        let b = TokenInfo {
+            dev: 1,
+            ino: 11,
+            token: "".into(),
+        };
+        assert_eq!(
+            tracker.observe(LockState::Corrupt, &a),
+            StaleAction::WaitCorrupt
+        );
+        // Replaced inode resets the two-poll confirmation.
+        assert_eq!(
+            tracker.observe(LockState::Corrupt, &b),
+            StaleAction::WaitCorrupt
+        );
+        assert_eq!(tracker.observe(LockState::Corrupt, &b), StaleAction::Unlink);
+        // Alive resets corrupt history.
+        assert_eq!(tracker.observe(LockState::Alive, &b), StaleAction::Keep);
+        assert_eq!(
+            tracker.observe(LockState::Corrupt, &b),
+            StaleAction::WaitCorrupt
+        );
+        // Dead unlinks immediately.
+        assert_eq!(tracker.observe(LockState::Dead, &a), StaleAction::Unlink);
+    }
+
+    #[test]
+    fn token_break_guard_recovers_dead_and_corrupt_and_checks_identity_on_drop() {
+        let dir = TestDir::new("lock-token-break");
+        let lock_path = dir.path("lock");
+        let break_path = format!("{lock_path}.break");
+        let mut tracker = CorruptTracker::default();
+
+        // 1. Atomic creation sets mode 0600, leaves no temp files, and Drop cleans up.
+        let guard = TokenBreakGuard::try_acquire(&lock_path, &mut tracker).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&break_path).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert_eq!(fs::read_dir(&dir.path("")).unwrap().count(), 1);
+        drop(guard);
+        assert!(!fs::exists(&break_path));
+
+        // 2. Drop verifies (dev, ino, token) and never unlinks a replaced live `.break`.
+        let child = KillOnDrop(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        let live_token = format!("{} live\n", child.0.id());
+        let guard = TokenBreakGuard::try_acquire(&lock_path, &mut tracker).unwrap();
+        fs::remove_file(&break_path).unwrap();
+        fs::write(&break_path, &live_token).unwrap();
+        drop(guard);
+        assert_eq!(fs::read_to_string(&break_path).unwrap(), live_token);
+
+        // 3. Live `.break` is never broken across polls.
+        assert!(TokenBreakGuard::try_acquire(&lock_path, &mut tracker).is_none());
+        assert!(TokenBreakGuard::try_acquire(&lock_path, &mut tracker).is_none());
+        assert_eq!(fs::read_to_string(&break_path).unwrap(), live_token);
+
+        // 4. Dead `.break` is unlinked on first try, allowing acquisition on the next.
+        fs::write(&break_path, "2000000000 dead\n").unwrap();
+        assert!(TokenBreakGuard::try_acquire(&lock_path, &mut tracker).is_none());
+        assert!(!fs::exists(&break_path));
+        let guard = TokenBreakGuard::try_acquire(&lock_path, &mut tracker).unwrap();
+        drop(guard);
+        assert!(!fs::exists(&break_path));
+
+        // 5. Corrupt `.break` requires two unchanged polls before unlinking.
+        fs::write(&break_path, "").unwrap();
+        assert!(TokenBreakGuard::try_acquire(&lock_path, &mut tracker).is_none());
+        assert!(fs::exists(&break_path));
+        assert!(TokenBreakGuard::try_acquire(&lock_path, &mut tracker).is_none());
+        assert!(!fs::exists(&break_path));
+        let guard = TokenBreakGuard::try_acquire(&lock_path, &mut tracker).unwrap();
+        drop(guard);
         assert_eq!(fs::read_dir(&dir.path("")).unwrap().count(), 0);
     }
 
@@ -554,5 +707,64 @@ mod tests {
         assert_eq!(total, workers * rounds);
         assert!(!fs::exists(&lock_path));
         assert!(!fs::exists(&format!("{lock_path}.break")));
+    }
+
+    const UMASK_BREAK_DIR: &str = "FE_USERS_UMASK_BREAK_DIR";
+    const UMASK_RECOVER_DIR: &str = "FE_USERS_UMASK_RECOVER_DIR";
+
+    #[test]
+    fn break_guard_umask_worker() {
+        if let Ok(dir) = std::env::var(UMASK_BREAK_DIR) {
+            let lock_path = format!("{dir}/lock");
+            let _old = crate::host_fs::set_umask(0o777);
+            let mut tracker = CorruptTracker::default();
+            let guard = BreakGuard::try_acquire(&lock_path, &mut tracker)
+                .expect("BreakGuard should acquire under umask 0777");
+            // Simulate a crash before Drop so `.break` remains on disk after exit.
+            core::mem::forget(guard);
+            return;
+        }
+        if let Ok(dir) = std::env::var(UMASK_RECOVER_DIR) {
+            let lock_path = format!("{dir}/lock");
+            let _old = crate::host_fs::set_umask(0o777);
+            let lock = Lock::acquire_within(&lock_path, SHORT).unwrap();
+            lock.check().unwrap();
+            drop(lock);
+        }
+    }
+
+    #[test]
+    fn break_guard_sets_mode_0600_under_hostile_umask() {
+        let dir = TestDir::new("lock-umask-break");
+        let lock_path = dir.path("lock");
+        let break_path = format!("{lock_path}.break");
+        fs::write(&lock_path, "2000000000 dead\n").unwrap();
+
+        let me = std::env::current_exe().unwrap();
+        let status = std::process::Command::new(&me)
+            .args(["--exact", "lock::tests::break_guard_umask_worker"])
+            .env(UMASK_BREAK_DIR, dir.path(""))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let meta = fs::symlink_metadata(&break_path).unwrap();
+        assert_eq!(
+            meta.mode() & 0o7777,
+            0o600,
+            ".break left after crash under umask 0777 must have mode 0600"
+        );
+
+        // Recovery under hostile umask 0777 with pre-existing dead lock and stale `.break`.
+        let recover = std::process::Command::new(&me)
+            .args(["--exact", "lock::tests::break_guard_umask_worker"])
+            .env(UMASK_RECOVER_DIR, dir.path(""))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(recover.success());
+        assert!(!fs::exists(&lock_path));
+        assert!(!fs::exists(&break_path));
     }
 }
