@@ -95,5 +95,5 @@ kernel/tools/img.sh                              # test.img with the example pro
 kernel/tools/run.sh "init=/bin/selftest" 60 -initrd $CARGO_TARGET_DIR/test.img
 ```
 
-Kernel arguments: `init=/path` first program, `selftest`, `panic=halt`, `video=1280x720`.
+Kernel arguments: `init=/path` first program, `selftest`, `panic=<seconds>` until the restart after a panic, `video=1280x720`, `profile=1000` samples a second (see `tools/profile.py`). Words after `--` are arguments of the first program.
 The emulator has no caches and no real timing. What works there can still be wrong on the board, so barriers, cache maintenance and reset times need reading, not only testing.

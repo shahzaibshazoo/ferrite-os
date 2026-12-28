@@ -125,7 +125,24 @@ fn exercise(device: &str, kind: &str, place: &str) -> Check {
     Ok(())
 }
 
-/// How fast a file goes to the disk and comes back.
+/// How fast blocks come from the disk. They must not have been read before.
+fn raw_rate(device: &str) -> Check {
+    let f = ok!(fs::File::open(device));
+    let size = ok!(f.metadata()).len();
+    const PART: usize = 256 << 10;
+    let mut data = vec![0; PART];
+    let count = 8;
+    let start = Instant::now();
+    for i in 0..count {
+        let n = ok!(f.read_at(&mut data, size / 2 + (i * PART) as u64));
+        check!(n == PART, "{n}");
+    }
+    let rate = (count * PART) as f64 / 1e6 / start.elapsed().as_secs_f64();
+    println!("  {device}: {rate:.1} MB/s from the disk itself");
+    Ok(())
+}
+
+/// How fast a file goes to the disk and comes back from the cache.
 fn rates(device: &str, kind: &str, place: &str) -> Check {
     ok!(fs::mount(device, place, kind, 0));
     let file = format!("{place}/ktest directory/speed");
@@ -145,24 +162,31 @@ fn rates(device: &str, kind: &str, place: &str) -> Check {
     check!(back == data);
     ok!(fs::remove_file(&file));
     ok!(fs::umount(place));
-    println!("  {device} as {kind}: write {write:.1} MB/s, read {read:.1} MB/s");
+    println!("  {device} as {kind}: write {write:.1} MB/s, read from the cache {read:.1} MB/s");
     Ok(())
 }
 
-pub fn all() -> Check {
+fn every(end: &str, kind: &str) -> Check {
     let mut tested = 0;
     println!();
-    for (end, kind) in [("p1", "fat"), ("p2", "ext2")] {
-        for device in ok!(partitions(end)) {
-            let place = format!("/tmp/{kind}");
-            exercise(&device, kind, &place).map_err(|e| format!("{device}: {e}"))?;
-            rates(&device, kind, &place).map_err(|e| format!("{device}: {e}"))?;
-            tested += 1;
-        }
+    for device in ok!(partitions(end)) {
+        let place = format!("/tmp/{kind}");
+        exercise(&device, kind, &place).map_err(|e| format!("{device}: {e}"))?;
+        rates(&device, kind, &place).map_err(|e| format!("{device}: {e}"))?;
+        raw_rate(&device)?;
+        tested += 1;
     }
     print!("{}", ok!(fs::read_to_string("/proc/disks")));
     if tested == 0 {
-        println!("  no disk with partitions, nothing was tested");
+        println!("  no such partition, nothing was tested");
     }
     Ok(())
+}
+
+pub fn fat() -> Check {
+    every("p1", "fat")
+}
+
+pub fn ext2() -> Check {
+    every("p2", "ext2")
 }

@@ -13,6 +13,7 @@ mod inet;
 mod raw;
 mod sockets;
 mod speed;
+mod terminals;
 
 use fe_ulib::prelude::*;
 use fe_ulib::{env, io, time::Instant};
@@ -60,11 +61,15 @@ const CHECKS: &[(&str, fn() -> Check)] = &[
     ("local-close", sockets::close),
     ("local-names", sockets::names),
     ("local-load", sockets::load),
+    ("terminal", terminals::lines),
+    ("jobs", terminals::jobs),
+    ("hang-up", terminals::hang_up),
     ("tcp", inet::tcp),
     ("net-errors", inet::errors),
     ("net-load", inet::load),
     ("udp", inet::udp),
-    ("disks", disks::all),
+    ("disk-fat", disks::fat),
+    ("disk-ext2", disks::ext2),
     ("bad-pointers", hostile::pointers),
     ("bad-numbers", hostile::numbers),
     ("speed", speed::all),
@@ -78,6 +83,9 @@ fn main() -> i32 {
         return match child {
             "bind" => sockets::bind_child(wanted.get(1).map_or("", |s| s)),
             "port" => inet::port_child(),
+            "job" => terminals::job_child(),
+            "reader" => terminals::reader_child(),
+            "signals" => terminals::signal_child(),
             _ => 2,
         };
     }

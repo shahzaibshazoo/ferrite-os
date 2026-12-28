@@ -892,15 +892,16 @@ pub(crate) fn spawn_thread(
     builder.spawn(main).map(drop).map_err(io_error)
 }
 
-pub(crate) fn gettid() -> i32 {
+/// A number above 0 that tells the threads of this program apart.
+pub(crate) fn thread_token() -> usize {
     std::thread_local! {
-        static TID: core::cell::Cell<i32> = const { core::cell::Cell::new(0) };
+        static TID: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
     // The number is asked for on every lock of standard output, so keep it.
     TID.with(|cached| {
         if cached.get() == 0 {
             // SAFETY: cannot fail.
-            cached.set(unsafe { libc::syscall(libc::SYS_gettid) } as i32);
+            cached.set(unsafe { libc::syscall(libc::SYS_gettid) } as usize);
         }
         cached.get()
     })
@@ -1047,7 +1048,8 @@ const SUN_PATH_MAX: usize = 107;
 /// Where local sockets live on the laptop. The directory is created on first
 /// use and must be ours: /tmp is shared with other users.
 fn runtime_dir() -> Result<String> {
-    let dir = match std::env::var("FERRITE_RUNTIME") {
+    // Through `env`, so that a program that sets it agrees with its children.
+    let dir = match crate::env::var("FERRITE_RUNTIME") {
         Ok(d) if !d.is_empty() => d,
         _ => alloc::format!("/tmp/ferrite-{}", getuid().0),
     };

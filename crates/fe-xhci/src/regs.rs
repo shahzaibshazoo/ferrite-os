@@ -35,7 +35,6 @@ pub const STS_PCD: u32 = 1 << 4;
 pub const STS_CNR: u32 = 1 << 11;
 pub const STS_HCE: u32 = 1 << 12;
 
-pub const CRCR_RCS: u32 = 1 << 0;
 pub const CRCR_CA: u32 = 1 << 2;
 pub const CRCR_CRR: u32 = 1 << 3;
 

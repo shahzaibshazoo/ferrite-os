@@ -1,11 +1,14 @@
 //! A small SSH server for the development machine, to try `fe-ssh` against a
 //! real client. It listens on 127.0.0.1 only and runs commands with `/bin/sh`
-//! as the user who started it. Terminals are not supported.
+//! as the user who started it.
+//!
+//! With `--pty yes` terminals are provided by `script` from util-linux. The
+//! size of such a terminal is set once, later window changes are only logged.
 //!
 //! ```text
 //! cargo run --release -p fe-ssh --example host_server -- \
 //!     --user tester --authorized-keys keys.pub [--port-file PATH] [--lifetime SECONDS] \
-//!     [--rekey-bytes N]
+//!     [--rekey-bytes N] [--host-key FILE] [--banner TEXT] [--keepalive SECONDS] [--pty yes]
 //! ```
 //!
 //! A password login is possible when `FE_SSH_PASSWORD` is set.
@@ -23,7 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use fe_ssh::{
-    AuthMethod, AuthorizedKeys, ChannelId, Config, Event, HostKey, Program, Random, Server,
+    AuthMethod, AuthorizedKeys, ChannelId, Config, Event, HostKey, Program, PtyRequest, Random,
+    Server,
 };
 
 const CHUNK: usize = 64 * 1024;
@@ -36,6 +40,9 @@ struct Options {
     authorized_keys: Option<String>,
     host_key: HostKey,
     rekey_bytes: u64,
+    banner: Option<String>,
+    keepalive: Option<u64>,
+    pty: bool,
 }
 
 /// What the helper threads report to the thread that owns the `Server`.
@@ -77,6 +84,7 @@ struct Pending {
 #[derive(Default)]
 struct State {
     env: Vec<(String, String)>,
+    pty: Option<PtyRequest>,
     input: Option<Sender<Vec<u8>>>,
     child: Option<Child>,
     exit: Option<ExitStatus>,
@@ -101,18 +109,20 @@ fn read_into(
     out: Sender<Message>,
 ) {
     thread::spawn(move || {
-        let (done, wait) = channel();
         let mut buffer = vec![0; CHUNK];
         loop {
             let n = match source.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => n,
             };
+            // One sender per chunk: when the server thread drops the data,
+            // the wait below ends.
+            let (done, wait) = channel();
             let message = Message::Output {
                 channel: channel_id,
                 stderr,
                 data: buffer[..n].to_vec(),
-                done: done.clone(),
+                done,
             };
             if out.send(message).is_err() || wait.recv().is_err() {
                 return;
@@ -192,6 +202,23 @@ impl Session {
             Program::Subsystem(_) => return false,
         };
         let state = self.channels.entry(id).or_default();
+        if let Some(pty) = &state.pty {
+            let line = match &program {
+                Program::Shell => b"exec /bin/sh -i".to_vec(),
+                Program::Exec(line) => line.clone(),
+                Program::Subsystem(_) => return false,
+            };
+            let size = pty.size;
+            let mut script = format!("stty rows {} cols {}\n", size.rows, size.cols).into_bytes();
+            script.extend_from_slice(&line);
+            command = Command::new("script");
+            command
+                .args(["-qfec"])
+                .arg(std::ffi::OsStr::from_bytes(&script))
+                .arg("/dev/null")
+                .env("SHELL", "/bin/sh")
+                .env("TERM", &pty.term);
+        }
         command.envs(state.env.iter().cloned());
         if let Some(original) = original {
             command.env(
@@ -273,8 +300,23 @@ impl Session {
             Event::SessionOpened { channel } => {
                 self.channels.insert(channel, State::default());
             }
-            Event::PtyRequest { channel, .. } => {
-                let _ = self.server.refuse_request(channel);
+            Event::PtyRequest { channel, pty } => {
+                eprintln!(
+                    "terminal {:?} {}x{} with {} modes",
+                    pty.term,
+                    pty.size.cols,
+                    pty.size.rows,
+                    pty.modes.len()
+                );
+                if self.options.pty {
+                    self.channels.entry(channel).or_default().pty = Some(pty);
+                    let _ = self.server.accept_request(channel);
+                } else {
+                    let _ = self.server.refuse_request(channel);
+                }
+            }
+            Event::WindowChange { size, .. } => {
+                eprintln!("window change {}x{}", size.cols, size.rows);
             }
             Event::Env {
                 channel,
@@ -284,6 +326,7 @@ impl Session {
                 if (name == "LANG" || name.starts_with("LC_"))
                     && let Ok(value) = String::from_utf8(value)
                 {
+                    eprintln!("environment {name}={value:?}");
                     self.channels
                         .entry(channel)
                         .or_default()
@@ -319,6 +362,7 @@ impl Session {
                 }
             }
             Event::Signal { channel, name } => {
+                eprintln!("signal {name}");
                 // The standard library can only kill.
                 if matches!(name.as_str(), "KILL" | "TERM" | "INT" | "HUP")
                     && let Some(child) = self
@@ -372,7 +416,10 @@ impl Session {
                     }
                 }
             }
-            Event::CancelForward { port, .. } => self.stop_listening(port),
+            Event::CancelForward { port, .. } => {
+                eprintln!("forward on port {port} cancelled");
+                self.stop_listening(port);
+            }
             Event::Disconnected { reason, message } => {
                 eprintln!("disconnected ({reason}): {message}");
             }
@@ -574,6 +621,7 @@ fn serve(stream: TcpStream, options: Options) -> std::io::Result<()> {
     let mut writer = stream;
     let config = Config {
         rekey_bytes: options.rekey_bytes,
+        banner: options.banner.clone(),
         ..Config::default()
     };
     let server = Server::new(config, urandom(), options.host_key.clone());
@@ -586,6 +634,7 @@ fn serve(stream: TcpStream, options: Options) -> std::io::Result<()> {
         forwards: Vec::new(),
     };
     let started = Instant::now();
+    let mut last_keepalive = Instant::now();
     loop {
         writer.write_all(&session.server.take_output())?;
         if session.server.is_closed() {
@@ -618,6 +667,17 @@ fn serve(stream: TcpStream, options: Options) -> std::io::Result<()> {
             }
         }
         session.server.tick(started.elapsed().as_secs());
+        if let Some(seconds) = session.options.keepalive
+            && session.server.is_authenticated()
+            && last_keepalive.elapsed() >= Duration::from_secs(seconds)
+        {
+            eprintln!(
+                "keepalive, {} unanswered",
+                session.server.unanswered_keepalives()
+            );
+            session.server.send_keepalive();
+            last_keepalive = Instant::now();
+        }
         if !session.server.is_authenticated() && started.elapsed() > LOGIN_TIME {
             session.server.disconnect("Login took too long");
         }
@@ -640,12 +700,39 @@ fn serve(stream: TcpStream, options: Options) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Reads the key in `path`, or makes one and writes it there.
+fn load_host_key(path: Option<&str>) -> std::io::Result<HostKey> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(path) = path else {
+        return Ok(HostKey::generate(&mut urandom()));
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => HostKey::from_openssh(&text).map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let key = HostKey::generate(&mut urandom());
+            let text = key.to_openssh("host", &mut urandom());
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?
+                .write_all(text.as_bytes())?;
+            Ok(key)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let mut user = String::from("tester");
     let mut authorized_keys = None;
     let mut port_file = None;
     let mut lifetime = 3600;
     let mut rekey_bytes = Config::default().rekey_bytes;
+    let mut host_key_file = None;
+    let mut banner = None;
+    let mut keepalive = None;
+    let mut pty = false;
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
         let value = arguments.next();
@@ -655,22 +742,30 @@ fn main() -> std::io::Result<()> {
             ("--port-file", Some(v)) => port_file = Some(v),
             ("--lifetime", Some(v)) => lifetime = v.parse().unwrap_or(lifetime),
             ("--rekey-bytes", Some(v)) => rekey_bytes = v.parse().unwrap_or(rekey_bytes),
+            ("--host-key", Some(v)) => host_key_file = Some(v),
+            ("--banner", Some(v)) => banner = Some(format!("{v}\n")),
+            ("--keepalive", Some(v)) => keepalive = v.parse().ok(),
+            ("--pty", Some(v)) => pty = v == "yes",
             _ => {
                 eprintln!(
                     "usage: host_server [--user NAME] [--authorized-keys FILE] \
-                     [--port-file FILE] [--lifetime SECONDS] [--rekey-bytes N]"
+                     [--port-file FILE] [--lifetime SECONDS] [--rekey-bytes N] \
+                     [--host-key FILE] [--banner TEXT] [--keepalive SECONDS] [--pty yes]"
                 );
                 std::process::exit(2);
             }
         }
     }
-    let host_key = HostKey::generate(&mut urandom());
+    let host_key = load_host_key(host_key_file.as_deref())?;
     let options = Options {
         user,
         password: std::env::var("FE_SSH_PASSWORD").ok(),
         authorized_keys,
         host_key,
         rekey_bytes,
+        banner,
+        keepalive,
+        pty,
     };
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();

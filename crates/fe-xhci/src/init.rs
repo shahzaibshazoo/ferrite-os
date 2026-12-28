@@ -1,7 +1,6 @@
 //! Finding, taking over, resetting and starting the controller, chapter 4.2.
 
 use crate::regs::*;
-use crate::ring::{EventRing, Ring};
 use crate::{Config, XhciError};
 use alloc::vec::Vec;
 use fe_hal::{DmaBuf, Env, Level, Mmio, wait_until};
@@ -291,41 +290,48 @@ pub fn allocate(env: &'static dyn Env, hw: &Hardware) -> Result<Memory, XhciErro
 }
 
 /// Programs a freshly reset controller and lets it run, 4.2. The device context
-/// array holds no slots at this time.
+/// array holds no slots at this time. `commands` is the value for CRCR, `events`
+/// the address of the event ring. Interrupts stay off.
 pub fn start<M: Mmio>(
     env: &'static dyn Env,
     regs: &M,
     hw: &Hardware,
     mem: &Memory,
-    commands: &Ring,
-    events: &EventRing,
+    commands: u64,
+    events: u64,
     moderation: u16,
 ) -> Result<(), XhciError> {
-    let top = mem.dcbaa.phys().max(events.phys()).max(commands.dequeue_value());
+    let top = mem.dcbaa.phys().max(events).max(commands);
     if !hw.addresses_64bit && top > u32::MAX as u64 {
         return Err(XhciError::Unsupported);
     }
     regs.write32(hw.op + CONFIG, hw.max_slots as u32);
     regs.write64(hw.op + DCBAAP, mem.dcbaa.phys());
-    regs.write64(hw.op + CRCR, commands.dequeue_value());
+    regs.write64(hw.op + CRCR, commands);
 
     // One segment. The table entry is base address and size in TRBs, 6.5.
-    mem.erst.write::<u64>(0, events.phys().to_le());
+    mem.erst.write::<u64>(0, events.to_le());
     mem.erst
         .write::<u32>(8, (crate::ring::RING_TRBS as u32).to_le());
     mem.erst.write::<u32>(12, 0);
     env.dma_wmb();
     let rt = hw.runtime;
     regs.write32(rt + ERSTSZ, 1);
-    regs.write64(rt + ERDP, events.phys());
+    regs.write64(rt + ERDP, events);
     // Writing the table address enables the event ring, so it comes last.
     regs.write64(rt + ERSTBA, mem.erst.phys());
     regs.write32(rt + IMOD, moderation as u32);
-    regs.write32(rt + IMAN, IMAN_IP | IMAN_IE);
+    regs.write32(rt + IMAN, IMAN_IP);
     regs.write32(hw.op + USBSTS, STS_HSE | STS_EINT | STS_PCD);
-    regs.write32(hw.op + USBCMD, CMD_RUN | CMD_INTE);
+    regs.write32(hw.op + USBCMD, CMD_RUN);
     if !wait_until(env, 100_000, || regs.read32(hw.op + USBSTS) & STS_HCH == 0) {
         return Err(XhciError::StartFailed);
     }
     Ok(())
+}
+
+/// Lets the controller assert its interrupt line, once the driver is ready for it.
+pub fn enable_interrupts<M: Mmio>(regs: &M, hw: &Hardware) {
+    regs.write32(hw.runtime + IMAN, IMAN_IE);
+    regs.write32(hw.op + USBCMD, CMD_RUN | CMD_INTE);
 }

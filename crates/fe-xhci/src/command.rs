@@ -1,7 +1,7 @@
 //! The command ring, 4.6. One command at a time.
 
 use crate::regs::*;
-use crate::trb::{self, Trb, code};
+use crate::trb::{Trb, code};
 use crate::{CMD_TIMEOUT_US, State, Xhci};
 use fe_hal::{Level, Mmio, RawMutex, wait_until};
 use fe_usb::host::{UsbError, UsbResult};

@@ -36,6 +36,10 @@ pub(crate) struct Packer {
 impl Packer {
     pub fn pack_row(&mut self, row: &Row) -> HistLine {
         let cells = &row.cells[..];
+        debug_assert!(
+            cells[row.extent..].iter().all(|c| *c == Cell::default()),
+            "a row was written beyond the recorded extent"
+        );
         let leading_spacer = cells.last().is_some_and(Cell::is_leading_spacer);
         let mut end = cells.len();
         if leading_spacer {

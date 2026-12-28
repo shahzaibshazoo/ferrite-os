@@ -22,35 +22,87 @@ and the application serves it over the channel.
 
 ## Using it
 
-```rust
-let host_key = HostKey::from_openssh(&text)?;
-let mut server = Server::new(Config::default(), kernel_random, host_key);
+One connection that gives every byte back on every channel:
 
-loop {
-    // Write first: a new server already has something to say.
-    socket.write_all(&server.take_output())?;
-    if server.is_closed() {
-        break;
-    }
-    let n = socket.read(&mut buffer)?; // or wait for the socket and the programs
-    if n == 0 {
-        break;
-    }
-    let _ = server.input(&buffer[..n]); // on error the output holds the last message
+```rust,no_run
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 
-    while let Some(event) = server.poll_event() {
-        match event {
-            Event::Auth(request) => { /* accept_auth or reject_auth */ }
-            Event::Start { channel, program, .. } => { /* spawn, then accept_request */ }
-            Event::Data { channel, data } => { /* write to the program, then consumed */ }
-            _ => {}
+use fe_ssh::{AuthMethod, ChannelId, Config, Event, HostKey, Server};
+
+fn echo(mut socket: TcpStream, host_key: HostKey, password: &[u8]) -> std::io::Result<()> {
+    let mut source = std::fs::File::open("/dev/urandom")?;
+    let random = move |out: &mut [u8]| source.read_exact(out).expect("/dev/urandom");
+    let mut server = Server::new(Config::default(), random, host_key);
+    // Per channel: bytes still to send, and whether the client has finished.
+    let mut channels: HashMap<ChannelId, (Vec<u8>, bool)> = HashMap::new();
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        // Send what fits and write it, for as long as that makes room for more.
+        // The first turn writes the greeting.
+        let mut progress = true;
+        while progress {
+            progress = false;
+            channels.retain(|&channel, (waiting, finished)| {
+                let sent = server.send_data(channel, waiting).unwrap_or(0);
+                waiting.drain(..sent);
+                // The client may send that much again.
+                let _ = server.consumed(channel, sent);
+                progress |= sent > 0;
+                if *finished && waiting.is_empty() {
+                    let _ = server.exit_status(channel, 0);
+                    let _ = server.send_eof(channel);
+                    let _ = server.close_channel(channel);
+                    return false;
+                }
+                true
+            });
+            socket.write_all(&server.take_output())?;
+        }
+        if server.is_closed() {
+            return Ok(());
+        }
+
+        let n = socket.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(());
+        }
+        // After an error the output holds the last message.
+        let _ = server.input(&buffer[..n]);
+        while let Some(event) = server.poll_event() {
+            match event {
+                Event::Auth(request) => {
+                    // A real server compares in constant time and knows its users.
+                    let right = matches!(
+                        &request.method,
+                        AuthMethod::Password(given) if given.expose() == password
+                    );
+                    let _ = if right {
+                        server.accept_auth()
+                    } else {
+                        server.reject_auth()
+                    };
+                }
+                Event::Start { channel, .. } => {
+                    let _ = server.accept_request(channel);
+                }
+                Event::Data { channel, data } => {
+                    channels.entry(channel).or_default().0.extend(data);
+                }
+                Event::Eof { channel } => channels.entry(channel).or_default().1 = true,
+                Event::Closed { channel } => {
+                    channels.remove(&channel);
+                }
+                _ => {}
+            }
         }
     }
-    // Move program output with send_data as far as it fits.
 }
 ```
 
-`examples/host_server.rs` is a complete application for the development machine.
+A server that runs programs has more than one thing to wait for. `examples/host_server.rs` is a complete
+application of that kind for the development machine.
 
 ## Duties of the application
 
@@ -77,7 +129,7 @@ loop {
 | unprocessed input | 4 MiB |
 | output not yet taken | channel data stops at 1 MiB, the connection fails at 8 MiB |
 | messages held back during a key exchange | 1 MiB |
-| unanswered requests per channel | 32 |
+| requests waiting for a reply | 128 per channel, 128 global |
 | environment variables per session | 64 of at most 4 KiB |
 | login attempts | 6 failures, set with `Config::max_auth_tries` |
 | RSA keys | 2048 to 8192 bits |
@@ -89,10 +141,11 @@ machine.
 ## Tests
 
 `cargo test -p fe-ssh` runs known answer tests for the packet ciphers and key derivation, a small client that
-talks to the server through memory, and tests with cut off and damaged input.
+talks to the server through memory, tests with cut off and damaged input, and compiles the example above.
 
-`examples/openssh_test.sh` checks the example server against the OpenSSH client of the machine. It uses its
-own temporary keys and `known_hosts` and never touches the user's SSH files.
+`examples/openssh_test.sh` checks the example server against the OpenSSH client of the machine, and against
+PuTTY when `plink` is installed. It uses its own temporary keys and `known_hosts` and never touches the user's
+SSH files. It needs `python3`, and `script` from util-linux for the terminal checks.
 
 ```sh
 source env.sh <name>

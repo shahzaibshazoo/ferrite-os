@@ -1,7 +1,7 @@
 use super::*;
 use crate::Errno;
 use crate::io::{BufRead, BufReader, Read, Write};
-use crate::poll::{POLLIN, pollfd};
+use crate::poll::{AsFd, OwnedFd, POLLIN, pollfd};
 use crate::thread;
 use crate::time::{Duration, Instant};
 use alloc::string::String;
@@ -212,6 +212,45 @@ fn a_left_over_name_is_taken_over() {
     LocalStream::connect(&name).unwrap();
     drop(again);
     assert!(!crate::fs::exists(&path));
+}
+
+#[test]
+fn a_busy_server_keeps_its_name() {
+    let name = local_name();
+    let listener = LocalListener::bind(&name).unwrap();
+    // More connections than the queue holds, none of them accepted.
+    let waiting: Vec<LocalStream> = (0..129)
+        .map(|_| LocalStream::connect(&name).unwrap())
+        .collect();
+    let (done, answer) = crate::sync::mpsc::channel();
+    let second = name.clone();
+    thread::spawn(move || done.send(LocalListener::bind(&second).err()));
+    // A second server must be turned away, not wait for the queue to move.
+    let answer = answer.recv_timeout(Duration::from_secs(5));
+    drop(waiting);
+    drop(listener);
+    assert_eq!(answer, Ok(Some(Errno::EADDRINUSE)));
+}
+
+#[test]
+fn a_time_limit_does_not_follow_the_descriptor() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    // Handed on, for example to a child, it must block like any other.
+    let fd = OwnedFd::from(client);
+    assert_eq!(nonblocking(&fd), 0);
+    // Unless that was asked for.
+    let client = TcpStream::from(fd);
+    client.set_nonblocking(true).unwrap();
+    assert_ne!(nonblocking(&OwnedFd::from(client)), 0);
+}
+
+fn nonblocking(fd: &OwnedFd) -> u32 {
+    let flags = crate::back::fdflags(fd.as_raw_fd(), 0, 0).unwrap();
+    flags & crate::abi::fs::open::NONBLOCK
 }
 
 #[test]

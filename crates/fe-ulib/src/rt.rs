@@ -112,6 +112,8 @@ mod start {
         "_start:",
         "mov x29, #0",
         "mov x30, #0",
+        // Tells the first thread apart from the others, see `thread_token`.
+        "msr tpidr_el0, xzr",
         "mov x9, sp",
         "and x9, x9, #0xfffffffffffffff0",
         "mov sp, x9",
@@ -158,6 +160,8 @@ mod start {
         // A second panic, from the message itself or from the cleanup, or one
         // in another thread at the same time, just ends the process.
         if PANICKING.swap(true, Ordering::SeqCst) {
+            // Time for another thread to get its message out first.
+            let _ = back::sleep_ns(100_000_000);
             back::exit(101);
         }
         let mut message = Message {

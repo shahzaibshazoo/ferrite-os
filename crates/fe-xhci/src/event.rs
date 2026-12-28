@@ -130,7 +130,7 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
         for slot in st.slots.iter_mut().flatten() {
             for ep in slot.eps.iter_mut().flatten() {
                 if let Some(td) = ep.td.as_mut() {
-                    td.done.get_or_insert(code::DEAD);
+                    td.done.get_or_insert((code::DEAD, 0));
                 }
                 if let Some(poll) = ep.poll.as_mut() {
                     poll.error.get_or_insert(code::DEAD);

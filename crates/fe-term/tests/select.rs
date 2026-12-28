@@ -222,3 +222,30 @@ fn text_dump_is_stable() {
     assert_eq!(t.dump(), "a\n\nb");
     assert_screen(&t, &["a", "", "b"]);
 }
+
+#[test]
+fn positions_out_of_range_are_limited() {
+    let mut t = term(2, 10, "abc");
+    let far = Point {
+        line: u64::MAX,
+        col: usize::MAX,
+    };
+    let start = Point { line: 0, col: 0 };
+    for mode in [
+        SelectMode::Char,
+        SelectMode::Word,
+        SelectMode::Line,
+        SelectMode::Block,
+    ] {
+        t.select_points(start, far, mode);
+        assert!(t.selection_text().unwrap().starts_with('a'));
+        t.select_points(far, far, mode);
+        assert_eq!(t.selection_text(), None);
+    }
+    t.select_start(usize::MAX, usize::MAX, SelectMode::Char);
+    assert_eq!(t.selection_text().unwrap(), "");
+    assert_eq!(t.selected_columns(usize::MAX), None);
+    t.scroll_to_line(u64::MAX);
+    t.scroll_view(isize::MIN);
+    t.scroll_view(isize::MAX);
+}

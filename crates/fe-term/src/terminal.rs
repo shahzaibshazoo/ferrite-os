@@ -18,8 +18,6 @@ pub const MAX_COLS: usize = 1000;
 
 /// Replies kept until [`Terminal::take_replies`] is called.
 const MAX_REPLY_BYTES: usize = 64 * 1024;
-/// Events kept until [`Terminal::take_events`] is called.
-const MAX_EVENTS: usize = 64;
 
 /// Shape of the cursor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -443,12 +441,16 @@ impl Terminal {
     }
 
     pub(crate) fn event(&mut self, event: Event) {
-        // Only the newest title, directory and bell matter.
-        self.events
-            .retain(|e| core::mem::discriminant(e) != core::mem::discriminant(&event));
-        if self.events.len() < MAX_EVENTS {
-            self.events.push(event);
-        }
+        // Only the newest of each kind matters, which also keeps the list short.
+        // The clipboard and the primary selection are two different things.
+        self.events.retain(|e| match (e, &event) {
+            (
+                Event::ClipboardWrite { primary: a, .. },
+                Event::ClipboardWrite { primary: b, .. },
+            ) => a != b,
+            _ => core::mem::discriminant(e) != core::mem::discriminant(&event),
+        });
+        self.events.push(event);
     }
 }
 

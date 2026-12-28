@@ -16,7 +16,7 @@ use fe_abi::Errno;
 const MS: u64 = 1_000_000;
 
 pub fn run() {
-    crate::panic::halt_on_panic();
+    crate::panic::set_wait(0);
     let tests: [(&str, fn()); 11] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),

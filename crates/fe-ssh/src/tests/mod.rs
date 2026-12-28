@@ -4,3 +4,4 @@ mod client;
 mod hostile;
 mod keys;
 mod protocol;
+mod zz_fuzz_tmp;

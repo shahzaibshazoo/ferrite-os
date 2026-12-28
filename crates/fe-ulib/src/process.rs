@@ -338,7 +338,6 @@ impl Command {
         // Descriptors that only have to live until the child has them.
         let mut hold: Vec<OwnedFd> = Vec::new();
         let mut ours: [Option<OwnedFd>; 3] = [None, None, None];
-        let mut inherits_output = false;
         let streams = [&self.stdin, &self.stdout, &self.stderr];
         for (number, (stream, mine)) in streams.iter().zip(&mut ours).enumerate() {
             let child = number as RawFd;
@@ -356,7 +355,6 @@ impl Command {
                     if back::fdflags(child, 0, 0).is_err() {
                         continue;
                     }
-                    inherits_output |= number > 0;
                     child
                 }
                 Stdio::Null => {
@@ -391,8 +389,9 @@ impl Command {
         if self.foreground {
             flags |= SPAWN_FOREGROUND;
         }
-        // What we have printed comes before what the child prints.
-        if inherits_output {
+        // What we have printed comes before what the child prints, however it
+        // was given our output.
+        if fds.iter().any(|m| matches!(m.parent, 1 | 2)) {
             io::stdio::flush_stdout();
         }
         let pid = back::spawn(&SpawnSpec {

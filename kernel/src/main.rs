@@ -67,8 +67,8 @@ extern "C" fn kmain(device_tree: u64) -> ! {
 /// The rest of the start, in a thread that may sleep.
 fn main_thread() {
     let boot = boot_info();
-    if boot.arg("panic") == Some("halt") {
-        panic::halt_on_panic();
+    if let Some(seconds) = boot.arg("panic").and_then(|v| v.parse().ok()) {
+        panic::set_wait(seconds);
     }
     if boot.has_flag("selftest") {
         selftest::run();

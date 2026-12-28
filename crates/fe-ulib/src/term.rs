@@ -108,6 +108,12 @@ impl Drop for RawMode {
         let mut list = SAVED.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = list.iter().position(|(t, ..)| *t == self.token) {
             let (_, fd, mode) = list.remove(at);
+            // A newer guard of the same terminal keeps it raw and takes over
+            // the mode to go back to.
+            if let Some(newer) = list[at..].iter_mut().find(|(_, f, _)| *f == fd) {
+                newer.2 = mode;
+                return;
+            }
             // The terminal may have gone away, and then there is nothing left
             // to restore.
             let _ = back::restore_mode(fd, &mode);
@@ -190,6 +196,26 @@ mod tests {
         assert_eq!(attributes(&pty.slave), Ok(modes));
         (&pty.slave).write_all(b"b\n").unwrap();
         assert_eq!(read_some(&pty.master), b"b\r\n");
+    }
+
+    #[test]
+    fn guards_dropped_in_any_order_end_in_the_first_mode() {
+        let pty = Pty::open().unwrap();
+        let cooked = attributes(&pty.slave).unwrap();
+        for first_goes_first in [true, false] {
+            let first = RawMode::enable(&pty.slave).unwrap();
+            let second = RawMode::enable(&pty.slave).unwrap();
+            if first_goes_first {
+                drop(first);
+                assert_eq!(attributes(&pty.slave).unwrap().lflag, 0, "still wanted");
+                drop(second);
+            } else {
+                drop(second);
+                assert_eq!(attributes(&pty.slave).unwrap().lflag, 0, "still wanted");
+                drop(first);
+            }
+            assert_eq!(attributes(&pty.slave), Ok(cooked), "{first_goes_first}");
+        }
     }
 
     #[test]

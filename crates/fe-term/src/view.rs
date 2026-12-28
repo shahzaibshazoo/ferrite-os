@@ -73,7 +73,7 @@ impl Terminal {
 
     /// The number of the line at view row `row`.
     pub fn line_number(&self, row: usize) -> u64 {
-        self.view_top() + row as u64
+        self.view_top().saturating_add(row as u64)
     }
 
     /// Number of the oldest line that is still kept and of the newest one.

@@ -7,9 +7,11 @@
 #![no_std]
 
 use fe_ulib::io::{self, stdin, stdout};
+use fe_ulib::net::LocalListener;
 use fe_ulib::prelude::*;
 use fe_ulib::process::{self, Command, Stdio};
-use fe_ulib::{env, fs, path, poll::AsFd, shm::SharedMemory, term};
+use fe_ulib::sync::mpsc;
+use fe_ulib::{env, fs, path, poll::AsFd, shm::SharedMemory, term, thread};
 
 fe_ulib::entry!(start);
 
@@ -76,6 +78,40 @@ fn child(mode: &str) -> i32 {
                 println!("{line}");
             }
             0
+        }
+        // Another thread is printing just as the program ends.
+        "exit-while-printing" => {
+            print!("not lost");
+            let (holding, held) = mpsc::channel();
+            thread::spawn(move || {
+                let out = stdout();
+                let _held = out.lock();
+                let _ = holding.send(());
+                thread::sleep(Duration::from_millis(100));
+            });
+            i32::from(held.recv().is_err())
+        }
+        // The same stream under its number instead of by inheritance.
+        "order-by-number" => {
+            println!("first");
+            // Nothing else is shared with the child.
+            let status = Command::new("echo")
+                .arg("second")
+                .fd(1, &stdout())
+                .stderr(Stdio::null())
+                .status();
+            println!("third");
+            i32::from(!status.is_ok_and(|s| s.success()))
+        }
+        "local-name" => {
+            let Some(dir) = env::args().nth(2) else {
+                return 2;
+            };
+            env::set_var("FERRITE_RUNTIME", &dir);
+            let Ok(_listener) = LocalListener::bind("ulib-runtime") else {
+                return 1;
+            };
+            i32::from(!fs::exists(&path::join(&dir, "ulib-runtime")))
         }
         "raw-then-exit" => {
             let Ok(_raw) = term::RawMode::enable(&0) else {
@@ -144,6 +180,25 @@ fn parent(program: &str) {
     let out = run(program, "order");
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout, b"first\nsecond\nthird\n");
+
+    let out = run(program, "exit-while-printing");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"not lost");
+
+    let out = run(program, "order-by-number");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"first\nsecond\nthird\n");
+
+    let dir = path::join(&env::temp_dir(), &format!("ulib-name-{}", process::id()));
+    let status = Command::new(program)
+        .args(["child:local-name", &dir])
+        .status()
+        .expect("cannot run");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        status.success(),
+        "FERRITE_RUNTIME set by the program was ignored"
+    );
 
     let mut reverse = Command::new(program)
         .arg("child:reverse")

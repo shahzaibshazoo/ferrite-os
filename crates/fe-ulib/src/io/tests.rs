@@ -277,3 +277,51 @@ fn copy_moves_everything() {
         Ok("text".into())
     );
 }
+
+/// Hands out its pieces one by one. An empty piece is a time limit running out.
+struct Pieces(Vec<&'static [u8]>);
+
+impl Read for Pieces {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if self.0.is_empty() {
+            return Ok(0);
+        }
+        let piece = self.0.remove(0);
+        if piece.is_empty() {
+            return Err(Errno::EAGAIN);
+        }
+        buf[..piece.len()].copy_from_slice(piece);
+        Ok(piece.len())
+    }
+}
+
+#[test]
+fn a_line_that_is_cut_off_by_an_error_is_not_lost() {
+    let mut reader = BufReader::new(Pieces([&b"hel"[..], b"", b"lo\nx"].into()));
+    let mut line = String::from("> ");
+    assert_eq!(reader.read_line(&mut line), Err(Errno::EAGAIN));
+    assert_eq!(line, "> hel");
+    assert_eq!(reader.read_line(&mut line), Ok(3));
+    assert_eq!(line, "> hello\n");
+
+    // Half a character is not text. What was there before stays.
+    let mut reader = BufReader::new(Pieces([&b"\xc3"[..], b"", b"\xa9\n"].into()));
+    let mut line = String::from("kept");
+    assert_eq!(reader.read_line(&mut line), Err(Errno::EAGAIN));
+    assert_eq!(line, "kept");
+
+    let mut reader = BufReader::new(Pieces([&b"\xff\n"[..], b"ok\n"].into()));
+    assert_eq!(reader.read_line(&mut line), Err(Errno::EINVAL));
+    assert_eq!(line, "kept");
+    assert_eq!(reader.read_line(&mut line), Ok(3));
+    assert_eq!(line, "keptok\n");
+
+    // The same for reading to the end.
+    let mut text = String::from("a");
+    let mut reader = Pieces([&b"bc"[..], b""].into());
+    assert_eq!(reader.read_to_string(&mut text), Err(Errno::EAGAIN));
+    assert_eq!(text, "abc");
+    let mut reader = Pieces([&b"\xff"[..]].into());
+    assert_eq!(reader.read_to_string(&mut text), Err(Errno::EINVAL));
+    assert_eq!(text, "abc");
+}

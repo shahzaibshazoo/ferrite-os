@@ -84,6 +84,20 @@ impl Socket {
         })
     }
 
+    /// Give up the settings that live here and return the descriptor. One
+    /// that only waits with `poll` because of a time limit blocks again, unless
+    /// another handle still relies on it.
+    fn into_fd(self) -> OwnedFd {
+        if let Some(o) = Arc::into_inner(self.options)
+            && !o.nonblocking.into_inner()
+            && (o.read_limit.into_inner() != 0 || o.write_limit.into_inner() != 0)
+        {
+            // It works as it is, only not as a program expects it.
+            let _ = crate::poll::set_nonblocking(&self.fd, false);
+        }
+        self.fd
+    }
+
     fn update_mode(&self) -> Result<()> {
         let o = &self.options;
         let nonblocking = o.nonblocking.load(Ordering::Relaxed)
@@ -265,6 +279,10 @@ macro_rules! stream_common {
                 back::shutdown(self.0.raw(), how.raw())
             }
             /// How long a read may wait, `None` for ever. Zero is `EINVAL`.
+            ///
+            /// While a limit is set the descriptor itself is nonblocking, so
+            /// take the limits off before handing it to a child with
+            /// [`Command::fd`](crate::process::Command::fd).
             pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
                 self.0.set_read_timeout(timeout)
             }
@@ -335,7 +353,7 @@ macro_rules! stream_common {
 
         impl From<$name> for OwnedFd {
             fn from(stream: $name) -> OwnedFd {
-                stream.0.fd
+                stream.0.into_fd()
             }
         }
     };
@@ -655,6 +673,27 @@ impl LocalStream {
     }
 }
 
+/// A server that ended without cleaning up leaves its file behind on the
+/// laptop. Nobody answering there shows that.
+#[cfg(not(target_os = "none"))]
+fn left_behind(addr: &SockAddr) -> bool {
+    Socket::new(AF_LOCAL, SOCK_STREAM).is_ok_and(|probe| {
+        // A server with a full queue must not be waited for.
+        probe.set_nonblocking(true).is_ok()
+            && matches!(
+                back::connect(probe.raw(), addr),
+                Err(Errno::ECONNREFUSED | Errno::ENOENT)
+            )
+    })
+}
+
+/// On Ferrite a name goes away with its socket, and a probe would only hand the
+/// server a connection from nobody.
+#[cfg(target_os = "none")]
+fn left_behind(_addr: &SockAddr) -> bool {
+    false
+}
+
 /// Removes the name when the last handle of a listener goes.
 #[derive(Debug)]
 struct Name(SockAddr);
@@ -678,11 +717,7 @@ impl LocalListener {
         let addr = local_address(name)?;
         let socket = Socket::new(AF_LOCAL, SOCK_STREAM)?;
         if let Err(e) = back::bind(socket.raw(), &addr) {
-            // A server that ended without cleaning up leaves its file behind
-            // on the laptop. Nobody answering there shows that.
-            if e != Errno::EADDRINUSE
-                || LocalStream::connect(name).err() != Some(Errno::ECONNREFUSED)
-            {
+            if e != Errno::EADDRINUSE || !left_behind(&addr) {
                 return Err(e);
             }
             back::release_local_name(name);

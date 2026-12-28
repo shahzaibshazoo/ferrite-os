@@ -1,15 +1,17 @@
 //! Checks the library on the machine it runs on. The host tests cannot run on
 //! Ferrite, so this program does: run `selftest` there. It prints one line per
-//! check and exits with 1 if any failed. It writes below /tmp only.
+//! check and exits with 1 if any failed. It writes files below /tmp only, and
+//! the screen check draws nothing.
 
 #![no_std]
 #![cfg_attr(not(test), no_main)]
 
+use fe_ulib::display::{Framebuffer, InputDevice, InputEvent, Rect};
 use fe_ulib::io::{self, Seek, SeekFrom};
 use fe_ulib::net::{LocalListener, LocalStream, TcpListener, TcpStream, UdpSocket};
 use fe_ulib::prelude::*;
 use fe_ulib::process::{Command, Stdio};
-use fe_ulib::sync::{Mutex, mpsc};
+use fe_ulib::sync::{Condvar, Mutex, OnceLock, RwLock, mpsc};
 use fe_ulib::time::{Instant, SystemTime};
 use fe_ulib::{Errno, Result, env, fs, poll, rand, shm, signal, sys, term, thread};
 
@@ -22,26 +24,27 @@ type Check = fn(&str) -> Result<()>;
 fn main() -> i32 {
     let mut args = env::args();
     let program = args.next().unwrap_or_default();
-    match args.next().as_deref() {
-        Some("child") => {
-            println!("{}", env::var("SELFTEST").unwrap_or_default());
-            return 7;
-        }
-        Some("panic") => panic!("deliberate"),
-        _ => {}
+    if let Some(role) = args.next() {
+        return child(&role);
     }
-    let checks: [(&str, Check); 11] = [
+    let checks: [(&str, Check); 17] = [
         ("memory", memory),
         ("files", files),
+        ("file details", details),
         ("threads", threads),
+        ("locks", locks),
         ("pipes and poll", pipes),
         ("processes", processes),
+        ("standard streams", streams),
         ("time", time),
         ("signals", signals),
         ("shared memory", shared),
         ("local sockets", local),
         ("loopback network", loopback),
-        ("terminal and system", terminal),
+        ("terminal", terminal),
+        ("program on a terminal", session),
+        ("system lists", system),
+        ("screen and input", screen),
     ];
     let mut failed = 0;
     for (name, check) in checks {
@@ -60,9 +63,83 @@ fn main() -> i32 {
     i32::from(failed > 0)
 }
 
-/// A check that is not an error number.
+const LINE: &str = "abcdefghij klmnopqrst uvwxyz";
+
+/// What the program does when a check starts it again.
+fn child(role: &str) -> i32 {
+    match role {
+        "child" => {
+            println!("{}", env::var("SELFTEST").unwrap_or_default());
+            7
+        }
+        "panic" => {
+            print!("kept");
+            panic!("deliberate")
+        }
+        "shout" => {
+            let threads: Vec<_> = (0..8)
+                .map(|_| thread::spawn(|| (0..200).for_each(|_| println!("{LINE}"))))
+                .collect();
+            i32::from(threads.into_iter().any(|t| t.join().is_err()))
+        }
+        // Another thread is printing just as the program ends.
+        "late" => {
+            print!("late");
+            let (holding, held) = mpsc::channel();
+            thread::spawn(move || {
+                let out = io::stdout();
+                let _held = out.lock();
+                let _ = holding.send(());
+                thread::sleep(Duration::from_millis(100));
+            });
+            i32::from(held.recv().is_err())
+        }
+        "flood" => loop {
+            println!("{LINE}");
+        },
+        "mirror" => {
+            let mut all = Vec::new();
+            let done = io::stdin().read_to_end(&mut all).is_ok()
+                && io::stdout().write_all(&all).is_ok()
+                && io::stderr().write_all(&all).is_ok();
+            i32::from(!done)
+        }
+        "where" => {
+            println!("{}", env::current_dir().unwrap_or_default());
+            0
+        }
+        "sleep" => {
+            thread::sleep(Duration::from_secs(60));
+            0
+        }
+        "tty" => {
+            let size = term::size(&io::stdin()).unwrap_or_default();
+            let own = fs::File::open("/dev/tty").is_ok_and(|f| term::is_terminal(&f));
+            println!("tty {}x{} {own}", size.cols, size.rows);
+            0
+        }
+        _ => 2,
+    }
+}
+
+/// A check that is not an error number. A failure says where it was.
+#[track_caller]
 fn require(ok: bool) -> Result<()> {
-    if ok { Ok(()) } else { Err(Errno::EPROTO) }
+    if ok {
+        return Ok(());
+    }
+    print!("line {}: ", core::panic::Location::caller().line());
+    Err(Errno::EPROTO)
+}
+
+/// The laptop refuses some things that a program on Ferrite, running as root,
+/// must be able to do.
+fn refused_here(e: Errno) -> bool {
+    !cfg!(target_os = "none")
+        && matches!(
+            e,
+            Errno::ENODEV | Errno::EPERM | Errno::EACCES | Errno::EOPNOTSUPP
+        )
 }
 
 fn memory(_: &str) -> Result<()> {
@@ -102,6 +179,34 @@ fn files(_: &str) -> Result<()> {
     fs::create_dir_all(DIR)
 }
 
+fn details(_: &str) -> Result<()> {
+    let a = format!("{DIR}/a");
+    let b = format!("{DIR}/b");
+    let c = format!("{DIR}/c");
+    fs::write(&a, "abc")?;
+    fs::hard_link(&a, &b)?;
+    fs::rename(&b, &c)?;
+    require(fs::metadata(&c)?.len() == 3 && !fs::exists(&b))?;
+    require(fs::copy(&a, &b)? == 3 && fs::read(&b)? == b"abc")?;
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o640))?;
+    require(fs::metadata(&a)?.permissions().mode() & 0o777 == 0o640)?;
+    let then = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fs::set_times(&a, Some(then), Some(then))?;
+    require(fs::metadata(&a)?.modified()? == then)?;
+    let me = (fe_ulib::process::getuid(), fe_ulib::process::getgid());
+    fs::chown(&a, Some(me.0), Some(me.1))?;
+    let space = fs::statfs(DIR)?;
+    require(space.total_bytes >= space.free_bytes && space.total_bytes > 0)?;
+    require(fs::create_dir(DIR) == Err(Errno::EEXIST))?;
+    require(fs::remove_dir(DIR) == Err(Errno::ENOTEMPTY))?;
+    require(fs::read(&format!("{DIR}/none")) == Err(Errno::ENOENT))?;
+    require(fs::read(&format!("{a}/x")) == Err(Errno::ENOTDIR))?;
+    for path in [a, b, c] {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
 fn threads(_: &str) -> Result<()> {
     let total = Arc::new(Mutex::new(0u64));
     let (tx, rx) = mpsc::sync_channel(4);
@@ -130,6 +235,50 @@ fn threads(_: &str) -> Result<()> {
     Ok(())
 }
 
+fn locks(_: &str) -> Result<()> {
+    let pair = Arc::new((Mutex::new(0u32), Condvar::new()));
+    let lock = |m: &Mutex<u32>| *m.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+    let start = Instant::now();
+    let (guard, waited) = pair
+        .1
+        .wait_timeout(guard, Duration::from_millis(30))
+        .unwrap_or_else(|e| e.into_inner());
+    require(waited.timed_out() && start.elapsed() >= Duration::from_millis(30))?;
+    drop(guard);
+    let other = pair.clone();
+    let waiter = thread::Builder::new().spawn(move || {
+        let mut value = other.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *value == 0 {
+            value = other.1.wait(value).unwrap_or_else(|e| e.into_inner());
+        }
+        *value
+    })?;
+    thread::sleep(Duration::from_millis(10));
+    *pair.0.lock().unwrap_or_else(|e| e.into_inner()) = 3;
+    pair.1.notify_all();
+    require(waiter.join().ok() == Some(3) && lock(&pair.0) == 3)?;
+
+    let shared = Arc::new(RwLock::new(0u64));
+    let writers: Vec<_> = (0..4)
+        .map(|_| {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                for _ in 0..500 {
+                    *shared.write().unwrap_or_else(|e| e.into_inner()) += 1;
+                    let _ = *shared.read().unwrap_or_else(|e| e.into_inner());
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        require(writer.join().is_ok())?;
+    }
+    require(*shared.read().unwrap_or_else(|e| e.into_inner()) == 2000)?;
+    static ONCE: OnceLock<u32> = OnceLock::new();
+    require(*ONCE.get_or_init(|| 4) == 4 && *ONCE.get_or_init(|| 5) == 4)
+}
+
 fn pipes(_: &str) -> Result<()> {
     let (mut reader, mut writer) = io::pipe()?;
     require(!poll::wait_readable(
@@ -153,11 +302,52 @@ fn processes(program: &str) -> Result<()> {
         .output()?;
     require(out.status.code() == Some(7) && out.stdout == b"passed on\n")?;
     let out = Command::new(program).arg("panic").output()?;
-    require(out.status.code() == Some(101) && !out.stderr.is_empty())?;
+    require(out.status.code() == Some(101) && out.stdout == b"kept")?;
+    require(String::from_utf8_lossy(&out.stderr).contains("deliberate"))?;
+    let out = Command::new(program)
+        .arg("where")
+        .current_dir("/tmp")
+        .output()?;
+    require(out.stdout == b"/tmp\n")?;
+    // More than a pipe holds in all three directions.
+    let data = vec![b'm'; 300_000];
+    let mut child = Command::new(program)
+        .arg("mirror")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or(Errno::EBADF)?;
+    let sent = data.clone();
+    let feeder = thread::Builder::new().spawn(move || input.write_all(&sent))?;
+    let out = child.wait_with_output()?;
+    require(feeder.join().ok() == Some(Ok(())))?;
+    require(out.status.success() && out.stdout == data && out.stderr == data)?;
+    let mut sleeper = Command::new(program).arg("sleep").spawn()?;
+    require(sleeper.try_wait()?.is_none())?;
+    sleeper.kill()?;
+    require(sleeper.wait()?.signal() == Some(signal::SIGKILL))?;
     let missing = Command::new("/no/such/program")
         .stdin(Stdio::null())
         .spawn();
     require(missing.err() == Some(Errno::ENOENT))
+}
+
+fn streams(program: &str) -> Result<()> {
+    let out = Command::new(program).arg("shout").output()?;
+    let text = String::from_utf8(out.stdout).map_err(|_| Errno::EINVAL)?;
+    require(out.status.success() && text.lines().count() == 1600)?;
+    require(text.lines().all(|line| line == LINE))?;
+    let out = Command::new(program).arg("late").output()?;
+    require(out.status.success() && out.stdout == b"late")?;
+    let mut child = Command::new(program)
+        .arg("flood")
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut out = child.stdout.take().ok_or(Errno::EBADF)?;
+    out.read_exact(&mut [0; 4000])?;
+    drop(out);
+    require(child.wait()?.code() == Some(141))
 }
 
 fn time(_: &str) -> Result<()> {
@@ -195,6 +385,12 @@ fn local(_: &str) -> Result<()> {
     let mut client = LocalStream::connect("ulib-selftest")?;
     let (mut server, _) = listener.accept()?;
     require(server.peer_uid()? == fe_ulib::process::getuid())?;
+    require(LocalListener::bind("ulib-selftest").err() == Some(Errno::EADDRINUSE))?;
+    // On Ferrite the refused server must not have knocked at the first one.
+    if cfg!(target_os = "none") {
+        listener.set_nonblocking(true)?;
+        require(listener.accept().err() == Some(Errno::EAGAIN))?;
+    }
     client.write_all(b"hi")?;
     let mut two = [0; 2];
     server.read_exact(&mut two)?;
@@ -220,13 +416,117 @@ fn loopback(_: &str) -> Result<()> {
 
 fn terminal(_: &str) -> Result<()> {
     let mut pty = term::Pty::open()?;
-    {
-        let _raw = term::RawMode::enable(&pty.slave)?;
-        pty.master.write_all(b"z")?;
-        let mut one = [0];
-        pty.slave.read_exact(&mut one)?;
-        require(one == *b"z")?;
+    let outer = term::RawMode::enable(&pty.slave)?;
+    let _raw = term::RawMode::enable(&pty.slave)?;
+    // The terminal stays raw: one byte arrives without the end of a line.
+    drop(outer);
+    pty.master.write_all(b"z")?;
+    require(poll::wait_readable(
+        &pty.slave,
+        Some(Duration::from_secs(2)),
+    )?)?;
+    let mut one = [0];
+    pty.slave.read_exact(&mut one)?;
+    require(one == *b"z" && term::is_terminal(&pty.slave))
+}
+
+/// What a terminal window and a login over the network do.
+fn session(program: &str) -> Result<()> {
+    let mut pty = term::Pty::open()?;
+    let size = term::WinSize {
+        cols: 91,
+        rows: 33,
+        ..term::WinSize::default()
+    };
+    term::set_size(&pty.slave, size)?;
+    let mut child = Command::new(program)
+        .arg("tty")
+        .fd(0, &pty.slave)
+        .fd(1, &pty.slave)
+        .fd(2, &pty.slave)
+        .new_session()
+        .controlling_terminal(0)
+        .spawn()?;
+    let mut said = Vec::new();
+    let mut byte = [0];
+    while byte[0] != b'\n' {
+        require(poll::wait_readable(
+            &pty.master,
+            Some(Duration::from_secs(5)),
+        )?)?;
+        pty.master.read_exact(&mut byte)?;
+        said.push(byte[0]);
     }
-    require(sys::info()?.mem_total > 0 && !sys::processes()?.is_empty())?;
-    require(!sys::uname()?.sysname.is_empty())
+    require(child.wait()?.success())?;
+    require(said.starts_with(b"tty 91x33 true"))
+}
+
+fn system(_: &str) -> Result<()> {
+    let info = sys::info()?;
+    require(info.mem_total >= info.mem_free && info.mem_total > 0)?;
+    let me = fe_ulib::process::id();
+    require(sys::processes()?.iter().any(|p| p.pid as u32 == me))?;
+    require(!sys::uname()?.sysname.is_empty())?;
+    sys::hostname()?;
+    match sys::kernel_log() {
+        Ok(log) => require(!log.is_empty())?,
+        Err(e) => require(refused_here(e))?,
+    }
+    require(!fe_ulib::net::interfaces()?.is_empty())?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    require(
+        fe_ulib::net::socket_list()?
+            .iter()
+            .any(|s| s.local.port == port),
+    )
+}
+
+fn screen(_: &str) -> Result<()> {
+    match Framebuffer::open() {
+        Ok(mut screen) => {
+            let info = screen.info();
+            let pixels = screen.map()?;
+            require(pixels.len() as u64 * 4 == info.size)?;
+            // Read and write back, so that nothing on the screen changes.
+            let first = pixels[0];
+            pixels[0] = first;
+            let all = Rect {
+                x: 0,
+                y: 0,
+                w: info.width as i32,
+                h: info.height as i32,
+            };
+            screen.flush(&[all])?;
+            let again = screen.set_mode(info.width, info.height)?;
+            require((again.width, again.height) == (info.width, info.height))?;
+            require(screen.map()?.len() as u64 * 4 == again.size)?;
+        }
+        Err(e) => require(refused_here(e))?,
+    }
+    let listener = match InputDevice::open() {
+        Ok(device) => device,
+        Err(e) => return require(refused_here(e)),
+    };
+    listener.set_nonblocking(true)?;
+    // A lone end of group, which changes nothing for whoever else listens.
+    let mark = InputEvent {
+        value: 0x5e1f,
+        ..InputEvent::default()
+    };
+    InputDevice::open()?.inject(&[mark])?;
+    let mut events = [InputEvent::default(); 8];
+    let start = Instant::now();
+    loop {
+        match listener.read_events(&mut events) {
+            Ok(n) => {
+                if events[..n].iter().any(|e| e.value == mark.value) {
+                    return Ok(());
+                }
+            }
+            Err(Errno::EAGAIN) => thread::sleep(Duration::from_millis(5)),
+            Err(e) => return Err(e),
+        }
+        require(start.elapsed() < Duration::from_secs(2))?;
+    }
 }

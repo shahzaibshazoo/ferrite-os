@@ -9,3 +9,6 @@ description = "Colours, icons, logo and wallpapers"
 fe-gfx = { workspace = true }
 fe-font = { workspace = true }
 libm = "0.2"
+
+[dev-dependencies]
+fe-image = { workspace = true }

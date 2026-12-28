@@ -674,7 +674,8 @@ pub(crate) fn spawn_thread(
                 thread_entry as *const () as usize,
                 start as usize,
                 base as usize + len,
-                0,
+                // The thread register, see `thread_token`.
+                base as usize,
                 0,
             ],
         )
@@ -688,8 +689,17 @@ pub(crate) fn spawn_thread(
     Ok(())
 }
 
-pub(crate) fn gettid() -> i32 {
-    plain(nr::GETTID, 0, 0, 0).map_or(0, |v| v as i32)
+/// A number above 0 that tells the threads of this program apart. It costs no
+/// system call, which matters because every print asks for it: the thread
+/// register holds the address of the thread's stack, and `_start` clears it for
+/// the first thread.
+pub(crate) fn thread_token() -> usize {
+    let register: usize;
+    // SAFETY: reading the thread register touches nothing else.
+    unsafe {
+        asm!("mrs {}, tpidr_el0", out(reg) register, options(nomem, nostack, preserves_flags))
+    };
+    register | 1
 }
 
 pub(crate) fn yield_now() {

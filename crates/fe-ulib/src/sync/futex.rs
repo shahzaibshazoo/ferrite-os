@@ -1,9 +1,11 @@
 //! The two locks everything else is built from.
 
 use core::cell::Cell;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::time::Duration;
 
 use crate::back;
+use crate::time::Instant;
 
 const FREE: u32 = 0;
 const HELD: u32 = 1;
@@ -51,6 +53,23 @@ impl RawMutex {
         }
     }
 
+    /// [`RawMutex::lock`] that gives up after `limit`.
+    pub(crate) fn lock_within(&self, limit: Duration) -> bool {
+        if self.try_lock() {
+            return true;
+        }
+        let start = Instant::now();
+        while self.state.swap(CONTENDED, Ordering::Acquire) != FREE {
+            let left = limit.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            let ns = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX - 1);
+            back::futex_wait(&self.state, CONTENDED, ns);
+        }
+        true
+    }
+
     /// # Safety
     /// The caller holds the lock.
     pub(crate) unsafe fn unlock(&self) {
@@ -67,7 +86,8 @@ impl RawMutex {
 /// It only gives shared access, the data brings its own interior mutability.
 pub(crate) struct ReentrantMutex<T> {
     lock: RawMutex,
-    owner: AtomicI32,
+    /// The token of the holding thread, 0 for none.
+    owner: AtomicUsize,
     depth: Cell<u32>,
     value: T,
 }
@@ -86,15 +106,15 @@ impl<T> ReentrantMutex<T> {
     pub(crate) const fn new(value: T) -> Self {
         ReentrantMutex {
             lock: RawMutex::new(),
-            owner: AtomicI32::new(0),
+            owner: AtomicUsize::new(0),
             depth: Cell::new(0),
             value,
         }
     }
 
     pub(crate) fn lock(&self) -> ReentrantGuard<'_, T> {
-        let me = back::gettid();
-        // Only this thread can have stored its own number, so a relaxed load
+        let me = back::thread_token();
+        // Only this thread can have stored its own token, so a relaxed load
         // is enough to recognise it.
         if self.owner.load(Ordering::Relaxed) != me {
             self.lock.lock();
@@ -103,10 +123,11 @@ impl<T> ReentrantMutex<T> {
         self.enter()
     }
 
-    pub(crate) fn try_lock(&self) -> Option<ReentrantGuard<'_, T>> {
-        let me = back::gettid();
+    /// Take the lock, waiting for at most `limit`.
+    pub(crate) fn lock_within(&self, limit: Duration) -> Option<ReentrantGuard<'_, T>> {
+        let me = back::thread_token();
         if self.owner.load(Ordering::Relaxed) != me {
-            if !self.lock.try_lock() {
+            if !self.lock.lock_within(limit) {
                 return None;
             }
             self.owner.store(me, Ordering::Relaxed);

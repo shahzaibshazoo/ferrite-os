@@ -59,7 +59,9 @@ start_server() { # log name, extra arguments...
     local log=$work/$1
     shift
     rm -f "$work/port"
-    FE_SSH_PASSWORD=$password "$server_bin" --user tester \
+    # A script starts background jobs with interrupts ignored, which programs
+    # under the server would inherit. Ctrl-C has to work in them.
+    FE_SSH_PASSWORD=$password env --default-signal=INT,QUIT "$server_bin" --user tester \
         --authorized-keys "$work/authorized_keys" --port-file "$work/port" \
         --lifetime 900 "$@" >"$log.out" 2>"$log.err" &
     server_pid=$!
@@ -319,6 +321,147 @@ fi
 
 kill "$server_pid" 2>/dev/null
 wait "$server_pid" 2>/dev/null
+
+# Terminals, environment, banner, keepalives and the host key file.
+start_server features --pty yes --banner 'Test banner line' --keepalive 1 \
+    --host-key "$work/server_key"
+ssh-keygen -y -f "$work/server_key" >"$work/server_key.pub" 2>/dev/null
+check "ssh-keygen reads the written host key" test \
+    "$(cut -d' ' -f1,2 <"$work/server_key.pub")" = "$(sed -n 's/^host key: //p' "$work/features.out" | cut -d' ' -f1,2)"
+got=$(run tester@127.0.0.1 true </dev/null 2>&1)
+check "banner is shown" test "${got%$'\r'}" = 'Test banner line'
+got=$(run -o LogLevel=ERROR -o SetEnv=LC_FERRITE=on tester@127.0.0.1 'echo "$LC_FERRITE"' </dev/null)
+check "environment variable arrives" test "$got" = on
+run -v tester@127.0.0.1 'sleep 3.5' </dev/null 2>"$work/alive.log"
+check "server keepalives are answered" test \
+    "$(grep -c '^keepalive, 0 unanswered' "$work/features.err")" -ge 3
+if grep -q '^keepalive, [1-9]' "$work/features.err"; then
+    fail "no keepalive is left unanswered"
+else
+    pass "no keepalive is left unanswered"
+fi
+got=$(run -o ServerAliveInterval=1 -o ServerAliveCountMax=2 tester@127.0.0.1 'sleep 3.5; echo alive' </dev/null 2>/dev/null)
+check "client keepalives are answered" test "$got" = alive
+
+# An interactive session in a real terminal on the client side.
+if command -v script >/dev/null; then
+    cat >"$work/tty.py" <<'PY'
+import fcntl, os, pty, select, signal, struct, sys, termios, time
+
+def size(fd, rows, cols):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+pid, fd = pty.fork()
+if pid == 0:
+    size(0, 33, 101)
+    os.environ["TERM"] = "xterm-256color"
+    os.execvp(sys.argv[1], sys.argv[1:])
+
+seen = bytearray()
+
+def expect(text, seconds=15):
+    end = time.time() + seconds
+    while text not in seen:
+        if time.time() > end:
+            sys.exit("missing %r in %r" % (text, bytes(seen[-400:])))
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                seen.extend(os.read(fd, 4096))
+            except OSError:
+                sys.exit("closed before %r: %r" % (text, bytes(seen[-400:])))
+    del seen[: seen.index(text) + len(text)]
+
+def type_line(text):
+    # One key at a time, so that the client hides the timing with pings.
+    for key in text + "\r":
+        os.write(fd, key.encode())
+        time.sleep(0.01)
+
+expect(b"$ ")
+type_line("stty size; echo term=$TERM")
+expect(b"33 101")
+expect(b"term=xterm-256color")
+size(fd, 40, 120)
+time.sleep(0.5)
+type_line("sleep 30; echo not-interrupted")
+time.sleep(0.5)
+os.write(fd, b"\x03")
+type_line("echo back-$((6*7))")
+expect(b"back-42")
+type_line("exit 9")
+_, status = os.waitpid(pid, 0)
+print("status", os.waitstatus_to_exitcode(status))
+PY
+    got=$(timeout 60 python3 -I "$work/tty.py" ssh "${opts[@]}" -i "$work/id_ed25519" \
+        -o BatchMode=yes tester@127.0.0.1 2>&1)
+    check "interactive shell with a terminal and Ctrl-C" test "$got" = "status 9"
+    [ "$got" = "status 9" ] || echo "      $got"
+    check "terminal request is parsed" grep -q '^terminal "xterm-256color" 101x33 with [1-9]' "$work/features.err"
+    check "window change arrives" grep -q '^window change 120x40' "$work/features.err"
+fi
+
+# from= in authorized_keys.
+ssh-keygen -q -t ed25519 -N '' -C from -f "$work/id_from"
+printf 'from="192.0.2.0/24" %s\n' "$(cat "$work/id_from.pub")" >>"$work/authorized_keys"
+timeout 30 ssh "${opts[@]}" -i "$work/id_from" -o BatchMode=yes tester@127.0.0.1 true \
+    >/dev/null 2>"$work/from.err" </dev/null
+check "from= refuses another address" grep -q 'Permission denied' "$work/from.err"
+printf 'from="127.0.0.0/8" %s\n' "$(cat "$work/id_from.pub")" >>"$work/authorized_keys"
+got=$(timeout 30 ssh "${opts[@]}" -i "$work/id_from" -o BatchMode=yes -o LogLevel=ERROR \
+    tester@127.0.0.1 echo from-ok 2>/dev/null </dev/null)
+check "from= allows a matching address" test "$got" = from-ok
+
+# Adding and cancelling forwards on a running connection.
+control=$work/control2
+"${client[@]}" -o ControlMaster=yes -o "ControlPath=$control" -o ControlPersist=no -N tester@127.0.0.1 </dev/null 2>/dev/null &
+master=$!
+pids+=("$master")
+for _ in $(seq 100); do
+    [ -S "$control" ] && break
+    sleep 0.05
+done
+remote_port=$(run -o "ControlPath=$control" -O forward -R "0:127.0.0.1:$echo_port" tester@127.0.0.1)
+got=$(timeout 60 python3 -I "$work/push.py" "${remote_port:-1}" "$work/blob" 2>/dev/null)
+check "forward added to a running connection" test "$got" = "$sum"
+run -o "ControlPath=$control" -O cancel -R "0:127.0.0.1:$echo_port" tester@127.0.0.1 >/dev/null 2>&1
+sleep 0.5
+if timeout 10 python3 -I "$work/push.py" "${remote_port:-1}" "$work/blob" >/dev/null 2>&1; then
+    fail "cancelled forward stops listening"
+else
+    pass "cancelled forward stops listening"
+fi
+check "cancel reaches the server" grep -q "^forward on port ${remote_port:-none} cancelled" "$work/features.err"
+kill "$master" 2>/dev/null
+wait "$master" 2>/dev/null
+kill "$server_pid" 2>/dev/null
+wait "$server_pid" 2>/dev/null
+
+# A host key made by ssh-keygen.
+ssh-keygen -q -t ed25519 -N '' -C made-elsewhere -f "$work/made_key"
+start_server imported --host-key "$work/made_key"
+check "host key of ssh-keygen is loaded" test \
+    "$(sed -n 's/^host key: //p' "$work/imported.out" | cut -d' ' -f1,2)" = "$(cut -d' ' -f1,2 <"$work/made_key.pub")"
+got=$(run -o LogLevel=ERROR tester@127.0.0.1 echo imported </dev/null)
+check "login with that host key" test "$got" = imported
+kill "$server_pid" 2>/dev/null
+wait "$server_pid" 2>/dev/null
+
+# Other clients, when the machine has them.
+if command -v plink >/dev/null && command -v puttygen >/dev/null; then
+    start_server putty
+    fingerprint=$(ssh-keygen -lf "$work/known_hosts" | awk '{print $2}')
+    for type in ed25519 ecdsa rsa; do
+        puttygen "$work/id_$type" -O private -o "$work/$type.ppk" 2>/dev/null
+        got=$(HOME=$work timeout 30 plink -batch -noagent -P "$port" -hostkey "$fingerprint" \
+            -i "$work/$type.ppk" tester@127.0.0.1 "echo putty" 2>/dev/null </dev/null)
+        check "PuTTY login with $type" test "$got" = putty
+    done
+    got=$(HOME=$work timeout 90 plink -batch -noagent -P "$port" -hostkey "$fingerprint" \
+        -i "$work/ed25519.ppk" tester@127.0.0.1 cat <"$work/medium" 2>/dev/null | sha256sum)
+    check "PuTTY moves 20 MB each way" test "$got" = "$medium"
+    kill "$server_pid" 2>/dev/null
+    wait "$server_pid" 2>/dev/null
+fi
 
 # Rekeying started by the server.
 start_server rekeying --rekey-bytes 1048576

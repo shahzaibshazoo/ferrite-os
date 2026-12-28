@@ -97,7 +97,9 @@ impl Terminal {
     }
 
     /// Select between two positions.
-    pub fn select_points(&mut self, anchor: Point, head: Point, mode: SelectMode) {
+    pub fn select_points(&mut self, mut anchor: Point, mut head: Point, mode: SelectMode) {
+        anchor.col = anchor.col.min(self.cols - 1);
+        head.col = head.col.min(self.cols - 1);
         self.selection = Some(Selection { mode, anchor, head });
         self.damage.mark_all();
     }

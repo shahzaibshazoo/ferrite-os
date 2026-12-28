@@ -9,6 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
+use core::time::Duration;
 
 use super::{BufRead, BufReader, Lines, Read, Result, Write};
 use crate::poll::{AsFd, RawFd};
@@ -20,6 +21,10 @@ const BROKEN_PIPE_EXIT: i32 = 141;
 
 /// How many bytes standard output holds back at most.
 const OUTPUT_BUFFER: usize = 8 * 1024;
+
+/// How long the end of the program waits for a thread that is printing. One
+/// that is stuck writing must not keep the program alive.
+const EXIT_PATIENCE: Duration = Duration::from_millis(500);
 
 fn broken_pipe() -> ! {
     crate::exit::cleanup();
@@ -68,6 +73,21 @@ impl Output {
         // the buffer without limit.
         self.buf.clear();
         self.note(result)
+    }
+
+    /// Write what can be written after a panic. A closed pipe must not turn
+    /// the exit code into that of a broken pipe.
+    #[cfg(target_os = "none")]
+    fn flush_quietly(&mut self) {
+        let mut data = &self.buf[..];
+        while !data.is_empty() {
+            match back::write(1, data) {
+                Ok(n) if n > 0 => data = &data[n.min(data.len())..],
+                Err(Errno::EINTR) => {}
+                _ => break,
+            }
+        }
+        self.buf.clear();
     }
 
     fn note(&mut self, result: Result<()>) -> Result<()> {
@@ -145,8 +165,7 @@ pub(crate) fn flush_stdout() {
 /// Flush at the end of the program. If output was lost, say so and do not
 /// report success.
 pub(crate) fn flush_at_exit(code: i32) -> i32 {
-    // Another thread that is blocked writing must not block the exit.
-    let Some(guard) = OUTPUT.try_lock() else {
+    let Some(guard) = OUTPUT.lock_within(EXIT_PATIENCE) else {
         return code;
     };
     let Ok(mut out) = guard.try_borrow_mut() else {
@@ -156,7 +175,9 @@ pub(crate) fn flush_at_exit(code: i32) -> i32 {
     match out.failed.take() {
         Some(e) => {
             let name = crate::env::program_name();
-            _eprint(format_args!("{name}: write error: {e}\n"));
+            // Without the lock: a thread that holds it must not stop the exit.
+            let text = alloc::format!("{name}: write error: {e}\n");
+            let _ = write_stream(2, text.as_bytes());
             if code == 0 { 1 } else { code }
         }
         None => code,
@@ -166,10 +187,10 @@ pub(crate) fn flush_at_exit(code: i32) -> i32 {
 /// Save what can be saved of the output after a panic.
 #[cfg(target_os = "none")]
 pub(crate) fn flush_after_panic() {
-    if let Some(guard) = OUTPUT.try_lock()
+    if let Some(guard) = OUTPUT.lock_within(EXIT_PATIENCE)
         && let Ok(mut out) = guard.try_borrow_mut()
     {
-        let _ = out.flush();
+        out.flush_quietly();
     }
 }
 

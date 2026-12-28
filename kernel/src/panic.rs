@@ -6,14 +6,14 @@ use crate::time::{delay_ns, now_ns};
 use crate::{irq, log, sched};
 use core::fmt;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use fe_hal::{Mmio, RawMmio};
 
 /// Core that panics plus one, 0 when all is well.
 static PANICKING: AtomicUsize = AtomicUsize::new(0);
 static STOPPED: AtomicU32 = AtomicU32::new(0);
-/// Set by the self test, so that a failure ends the emulator instead of starting again.
-static HALT: AtomicBool = AtomicBool::new(false);
+/// How long the report stays on the screen before the machine starts again.
+static SECONDS: AtomicU64 = AtomicU64::new(10);
 
 struct Writer;
 
@@ -118,19 +118,16 @@ pub fn lock_stuck(address: usize) -> ! {
     panic!("spin lock at {address:x} is never released")
 }
 
-/// Keeps the machine stopped after a panic, for tests.
-pub fn halt_on_panic() {
-    HALT.store(true, Ordering::Relaxed);
+/// Changes the time between a panic and the restart.
+pub fn set_wait(seconds: u64) {
+    SECONDS.store(seconds, Ordering::Relaxed);
 }
 
 fn restart() -> ! {
-    if HALT.load(Ordering::Relaxed) {
-        log::write_panic(format_args!("halted\n"));
-        reset();
-    }
     // Time to read the message on a screen.
-    log::write_panic(format_args!("restart in 10 seconds\n"));
-    for _ in 0..10 {
+    let seconds = SECONDS.load(Ordering::Relaxed);
+    log::write_panic(format_args!("restart in {seconds} seconds\n"));
+    for _ in 0..seconds {
         delay_ns(1_000_000_000);
     }
     reset()

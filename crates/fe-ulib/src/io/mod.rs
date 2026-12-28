@@ -33,6 +33,35 @@ pub type Result<T> = core::result::Result<T, Errno>;
 /// Bytes moved at once by [`copy`].
 const COPY_BUFFER: usize = 64 * 1024;
 
+/// Let `read` collect bytes and append them to `text` if they are UTF-8, also
+/// when it then failed.
+fn append_text(
+    text: &mut String,
+    read: impl FnOnce(&mut Vec<u8>) -> Result<usize>,
+) -> Result<usize> {
+    // An empty string lends its memory, so that reading lines into the same
+    // one again and again does not allocate.
+    let direct = text.is_empty();
+    let mut bytes = if direct {
+        core::mem::take(text).into_bytes()
+    } else {
+        Vec::new()
+    };
+    let result = read(&mut bytes);
+    if direct {
+        match String::from_utf8(bytes) {
+            Ok(new) => *text = new,
+            Err(_) => return result.and(Err(Errno::EINVAL)),
+        }
+    } else {
+        match core::str::from_utf8(&bytes) {
+            Ok(new) => text.push_str(new),
+            Err(_) => return result.and(Err(Errno::EINVAL)),
+        }
+    }
+    result
+}
+
 /// A source of bytes.
 pub trait Read {
     /// Read at most `buf.len()` bytes. 0 means the end.
@@ -87,13 +116,9 @@ pub trait Read {
     }
 
     /// Append everything up to the end to `buf`. Nothing is appended if the
-    /// bytes are not UTF-8.
+    /// bytes are not UTF-8. After an error, what had arrived is in `buf`.
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize> {
-        let mut bytes = Vec::new();
-        let read = self.read_to_end(&mut bytes);
-        let text = core::str::from_utf8(&bytes).map_err(|_| Errno::EINVAL)?;
-        buf.push_str(text);
-        read
+        append_text(buf, |bytes| self.read_to_end(bytes))
     }
 
     /// Fill `buf` completely.
@@ -267,12 +292,11 @@ pub trait BufRead: Read {
     }
 
     /// Append the next line with its newline to `buf`. Returns 0 at the end.
-    /// A line that is not UTF-8 is used up and reported as `EINVAL`.
+    /// A line that is not UTF-8 is used up and reported as `EINVAL`. After an
+    /// error, such as a time limit, the part of the line that had arrived is
+    /// in `buf`.
     fn read_line(&mut self, buf: &mut String) -> Result<usize> {
-        let mut bytes = Vec::new();
-        let n = self.read_until(b'\n', &mut bytes)?;
-        buf.push_str(core::str::from_utf8(&bytes).map_err(|_| Errno::EINVAL)?);
-        Ok(n)
+        append_text(buf, |bytes| self.read_until(b'\n', bytes))
     }
 
     /// The parts between delimiters, without the delimiter.

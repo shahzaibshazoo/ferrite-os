@@ -61,6 +61,11 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
+/// Compiles the example of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 pub use authorized::{AuthorizedKey, AuthorizedKeys, Restrictions};
 pub use error::Error;
 pub use event::{
