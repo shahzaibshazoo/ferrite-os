@@ -34,7 +34,7 @@ pub fn create(c: &Call) -> Result<usize> {
     let memory = SharedMemory::new(len)?;
     let id = loop {
         let mut raw = [0; 8];
-        random::fill(&mut raw);
+        random::fill_seeded(&mut raw)?;
         let id = u64::from_le_bytes(raw);
         let mut all = OBJECTS.lock();
         if id != 0 && !all.contains_key(&id) {
