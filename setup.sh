@@ -42,7 +42,7 @@ good_emulator() {
 echo "build directory: $B"
 emulator=; { good_emulator "$B/bin/qemu-pi4" || good_emulator qemu-system-aarch64; } && emulator=1
 need cc:gcc curl:curl tar:tar xz:xz-utils python3:python3 sfdisk:fdisk blkid:util-linux mkfs.vfat:dosfstools \
-  mke2fs:e2fsprogs mcopy:mtools ssh:openssh-client
+  mke2fs:e2fsprogs mkfs.exfat:exfatprogs mkfs.ntfs:ntfs-3g mcopy:mtools ssh:openssh-client
 if [ -z "$emulator" ]; then # for building it
   need ninja:ninja-build pkg-config:pkg-config lib/glib-2.0:libglib2.0-dev lib/pixman-1:libpixman-1-dev lib/slirp:libslirp-dev
   python3 -c 'import ensurepip, venv' 2> /dev/null || want+=(python3-venv)
