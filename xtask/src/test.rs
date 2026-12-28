@@ -3,6 +3,7 @@
 //! Owned by Track 16 after `iface-xtask`.
 
 use std::env;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -20,7 +21,7 @@ use fe_hal::mock::TestLock;
 use fe_hal::{BlockDevice, BlockError};
 use fe_util::args::Command;
 
-use crate::config::{SetupConf, XtaskError};
+use crate::config::{SetupConf, XtaskError, valid_username};
 use crate::paths::{
     MBR_TYPE_FAT32_LBA, SECTOR_SIZE, SETUP_CONF_DONE_NAME, SETUP_CONF_NAME, WorkspacePaths,
 };
@@ -193,14 +194,62 @@ pub struct SerialCredentials {
     pub password: String,
 }
 
+/// Validates a test username against `fe-users` and `/boot/setup.conf` rules.
+pub fn validate_test_username(user: &str) -> Result<(), XtaskError> {
+    if !valid_username(user) {
+        return Err(XtaskError::config(
+            ENV_TEST_USER,
+            format!(
+                "invalid username '{user}': expected [a-z][a-z0-9_-]{{0,31}} and not a reserved account"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks whether a persistence marker token uses only safe ASCII characters
+/// (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`) and is non-empty.
+pub fn valid_marker_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn resolve_ssh_test_user(env_user: Option<&str>) -> Result<String, XtaskError> {
+    match env_user.filter(|v| !v.is_empty()) {
+        Some(user) => {
+            validate_test_username(user)?;
+            Ok(user.to_string())
+        }
+        None => Ok(DEFAULT_EPHEMERAL_TEST_USER.to_string()),
+    }
+}
+
 impl SerialCredentials {
-    /// Loads serial test credentials from `FERRITE_TEST_USER` and `FERRITE_TEST_PASSWORD`.
-    pub fn from_env() -> Option<Self> {
-        let user = env::var(ENV_TEST_USER)
-            .ok()
-            .filter(|v| !v.trim().is_empty())?;
-        let password = env::var(ENV_TEST_PASSWORD).ok().filter(|v| !v.is_empty())?;
-        Some(Self { user, password })
+    /// Parses and validates serial test credentials from optional user and password values.
+    pub fn from_values(
+        user: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<Option<Self>, XtaskError> {
+        let Some(user) = user.filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        validate_test_username(user)?;
+        let Some(password) = password.filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            user: user.to_string(),
+            password: password.to_string(),
+        }))
+    }
+
+    /// Loads and validates serial test credentials from `FERRITE_TEST_USER` and `FERRITE_TEST_PASSWORD`.
+    pub fn from_env() -> Result<Option<Self>, XtaskError> {
+        let user = env::var(ENV_TEST_USER).ok();
+        let password = env::var(ENV_TEST_PASSWORD).ok();
+        Self::from_values(user.as_deref(), password.as_deref())
     }
 }
 
@@ -336,6 +385,7 @@ pub fn run_login_sequence(
     creds: &SerialCredentials,
     timeout: Duration,
 ) -> Result<String, XtaskError> {
+    validate_test_username(&creds.user)?;
     let deadline = Instant::now() + timeout;
     authenticate_serial(session, creds, deadline)?;
 
@@ -419,6 +469,13 @@ pub fn run_persist_sequence<F>(
 where
     F: FnMut(u32) -> Result<QemuSession, XtaskError>,
 {
+    validate_test_username(&creds.user)?;
+    if !valid_marker_token(marker_token) {
+        return Err(XtaskError::config(
+            "marker_token",
+            "marker token must be non-empty and contain only ASCII alphanumeric, '-', '_' or '.' characters",
+        ));
+    }
     let deadline = Instant::now() + timeout;
     let persist_path = format!("/home/{}/ferrite-persist-test.txt", creds.user);
 
@@ -643,19 +700,18 @@ pub fn generate_ephemeral_ed25519_key(
     Ok((priv_path, pub_path))
 }
 
-/// Runs a single command over SSH against `127.0.0.1:<port>` with strict test isolation.
-pub fn run_ssh_command(
+fn build_ssh_command_args(
     port: u16,
     user: &str,
     key_path: &Path,
     remote_cmd: &str,
     timeout: Duration,
-) -> Result<String, XtaskError> {
+) -> Result<Vec<OsString>, XtaskError> {
+    validate_test_username(user)?;
     let connect_secs = timeout.as_secs().clamp(1, 15).to_string();
     let port_str = port.to_string();
     let target = format!("{user}@127.0.0.1");
-    let mut cmd = ProcessCommand::new("ssh");
-    cmd.args([
+    let mut args: Vec<OsString> = [
         "-F",
         "/dev/null",
         "-o",
@@ -671,9 +727,58 @@ pub fn run_ssh_command(
         "-o",
         &format!("ConnectTimeout={connect_secs}"),
         "-i",
-    ])
-    .arg(key_path)
-    .args(["-p", &port_str, &target, remote_cmd]);
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(key_path.as_os_str().to_os_string());
+    args.extend(["-p", &port_str, "--", &target, remote_cmd].map(OsString::from));
+    Ok(args)
+}
+
+fn build_scp_args(
+    port: u16,
+    key_path: &Path,
+    src: &std::ffi::OsStr,
+    dst: &std::ffi::OsStr,
+) -> Vec<OsString> {
+    let port_str = port.to_string();
+    let mut args: Vec<OsString> = [
+        "-F",
+        "/dev/null",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "LogLevel=ERROR",
+        "-i",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(key_path.as_os_str().to_os_string());
+    args.extend(["-P", &port_str, "--"].map(OsString::from));
+    args.push(src.to_os_string());
+    args.push(dst.to_os_string());
+    args
+}
+
+/// Runs a single command over SSH against `127.0.0.1:<port>` with strict test isolation.
+pub fn run_ssh_command(
+    port: u16,
+    user: &str,
+    key_path: &Path,
+    remote_cmd: &str,
+    timeout: Duration,
+) -> Result<String, XtaskError> {
+    let args = build_ssh_command_args(port, user, key_path, remote_cmd, timeout)?;
+    let mut cmd = ProcessCommand::new("ssh");
+    cmd.args(&args);
 
     run_command_with_timeout(cmd, "ssh", timeout)
 }
@@ -686,6 +791,7 @@ pub fn run_scp_roundtrip(
     tmp_dir: &Path,
     timeout: Duration,
 ) -> Result<String, XtaskError> {
+    validate_test_username(user)?;
     let deadline = Instant::now() + timeout;
     let payload: Vec<u8> = (0..16_384u32)
         .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xFF) as u8)
@@ -698,52 +804,26 @@ pub fn run_scp_roundtrip(
         .map_err(|e| XtaskError::io(src_path.display().to_string(), e))?;
     let _ = fs::remove_file(&dst_path);
 
-    let port_str = port.to_string();
-    let remote_spec = format!("{user}@127.0.0.1:/tmp/ferrite-xtask-scp.bin");
+    let remote_spec = OsString::from(format!("{user}@127.0.0.1:/tmp/ferrite-xtask-scp.bin"));
 
     let rem = remaining_budget(deadline, "scp")?;
     let mut up = ProcessCommand::new("scp");
-    up.args([
-        "-F",
-        "/dev/null",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "IdentitiesOnly=yes",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "LogLevel=ERROR",
-        "-i",
-    ])
-    .arg(key_path)
-    .args(["-P", &port_str])
-    .arg(&src_path)
-    .arg(&remote_spec);
+    up.args(build_scp_args(
+        port,
+        key_path,
+        src_path.as_os_str(),
+        remote_spec.as_os_str(),
+    ));
     run_command_with_timeout(up, "scp", rem)?;
 
     let rem = remaining_budget(deadline, "scp")?;
     let mut down = ProcessCommand::new("scp");
-    down.args([
-        "-F",
-        "/dev/null",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "IdentitiesOnly=yes",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "LogLevel=ERROR",
-        "-i",
-    ])
-    .arg(key_path)
-    .args(["-P", &port_str, &remote_spec])
-    .arg(&dst_path);
+    down.args(build_scp_args(
+        port,
+        key_path,
+        remote_spec.as_os_str(),
+        dst_path.as_os_str(),
+    ));
     run_command_with_timeout(down, "scp", rem)?;
 
     let downloaded =
@@ -1195,7 +1275,7 @@ impl<'a> LiveTestContext<'a> {
     }
 
     fn test_login(&self, timeout: Duration) -> Result<(TestStatus, String), XtaskError> {
-        let Some(creds) = SerialCredentials::from_env() else {
+        let Some(creds) = SerialCredentials::from_env()? else {
             let msg = format!(
                 "set {ENV_TEST_USER} and {ENV_TEST_PASSWORD} matching the account in the disk image"
             );
@@ -1220,7 +1300,7 @@ impl<'a> LiveTestContext<'a> {
     }
 
     fn test_persist(&self, timeout: Duration) -> Result<(TestStatus, String), XtaskError> {
-        let Some(creds) = SerialCredentials::from_env() else {
+        let Some(creds) = SerialCredentials::from_env()? else {
             let msg = format!(
                 "set {ENV_TEST_USER} and {ENV_TEST_PASSWORD} matching the account in the disk image"
             );
@@ -1255,10 +1335,7 @@ impl<'a> LiveTestContext<'a> {
         let disk = self.copy_disk_for_test("ssh")?;
         let port = allocate_loopback_port()?;
 
-        let user = env::var(ENV_TEST_USER)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_EPHEMERAL_TEST_USER.to_string());
+        let user = resolve_ssh_test_user(env::var(ENV_TEST_USER).ok().as_deref())?;
 
         let priv_key =
             if let Some(key_env) = env::var_os(ENV_TEST_SSH_KEY).filter(|v| !v.is_empty()) {
@@ -1699,5 +1776,169 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_malicious_usernames_and_unsafe_marker_tokens() {
+        let dir = env::temp_dir().join(format!(
+            "ferrite-inject-{}-{}",
+            std::process::id(),
+            TEST_RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        for bad_user in [
+            "-oProxyCommand=id",
+            "alice; rm -rf /",
+            "root",
+            "admin",
+            "Alice",
+            "alice\nbob",
+            "",
+        ] {
+            let ssh_err = run_ssh_command(
+                2222,
+                bad_user,
+                Path::new("/dev/null"),
+                "echo ok",
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(ssh_err, XtaskError::Config { .. }),
+                "run_ssh_command must reject {bad_user:?} as Config error, got: {ssh_err}"
+            );
+
+            let scp_err = run_scp_roundtrip(
+                2222,
+                bad_user,
+                Path::new("/dev/null"),
+                &dir,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(scp_err, XtaskError::Config { .. }),
+                "run_scp_roundtrip must reject {bad_user:?} as Config error, got: {scp_err}"
+            );
+
+            let bad_creds = SerialCredentials {
+                user: bad_user.to_string(),
+                password: "password123".to_string(),
+            };
+            let persist_err = run_persist_sequence(
+                |_| panic!("spawn_session must not be called for invalid username"),
+                &bad_creds,
+                "safe-token_1.0",
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(persist_err, XtaskError::Config { .. }),
+                "run_persist_sequence must reject {bad_user:?} as Config error, got: {persist_err}"
+            );
+        }
+
+        let good_creds = SerialCredentials {
+            user: "alice".to_string(),
+            password: "password123".to_string(),
+        };
+        for bad_token in [
+            "",
+            "tok\x27 ; rm -rf /",
+            "tok with space",
+            "tok\"quote",
+            "tok\nnewline",
+            "tok$(id)",
+            "tok`id`",
+            "tok\x07bell",
+        ] {
+            let err = run_persist_sequence(
+                |_| panic!("spawn_session must not be called for unsafe marker_token"),
+                &good_creds,
+                bad_token,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, XtaskError::Config { .. }),
+                "run_persist_sequence must reject unsafe marker_token {bad_token:?}, got: {err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serial_credentials_and_ssh_user_validation_and_option_terminators() {
+        assert!(
+            SerialCredentials::from_values(None, Some("secret"))
+                .expect("missing user")
+                .is_none()
+        );
+        assert!(
+            SerialCredentials::from_values(Some("alice"), None)
+                .expect("missing password")
+                .is_none()
+        );
+        let ok = SerialCredentials::from_values(Some("alice"), Some("secret"))
+            .expect("valid credentials")
+            .expect("some");
+        assert_eq!(ok.user, "alice");
+
+        for bad in ["-oProxyCommand=id", "alice; rm -rf /", "root", "admin"] {
+            assert!(matches!(
+                SerialCredentials::from_values(Some(bad), Some("secret")),
+                Err(XtaskError::Config { .. })
+            ));
+            assert!(matches!(
+                resolve_ssh_test_user(Some(bad)),
+                Err(XtaskError::Config { .. })
+            ));
+        }
+
+        assert_eq!(
+            resolve_ssh_test_user(None).expect("default ssh user"),
+            DEFAULT_EPHEMERAL_TEST_USER
+        );
+        assert!(valid_marker_token("ferrite-persist_1.0"));
+        assert!(!valid_marker_token("bad'token"));
+        assert!(!valid_marker_token("bad token"));
+
+        let ssh_args = build_ssh_command_args(
+            2222,
+            "alice",
+            Path::new("/tmp/id_ed25519"),
+            "echo ok",
+            Duration::from_secs(5),
+        )
+        .expect("ssh args");
+        let ssh_strings: Vec<String> = ssh_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let dash_pos = ssh_strings
+            .iter()
+            .position(|a| a == "--")
+            .expect("ssh -- terminator");
+        assert_eq!(ssh_strings[dash_pos + 1], "alice@127.0.0.1");
+        assert_eq!(ssh_strings[dash_pos + 2], "echo ok");
+
+        let scp_args = build_scp_args(
+            2222,
+            Path::new("/tmp/id_ed25519"),
+            std::ffi::OsStr::new("/tmp/src.bin"),
+            std::ffi::OsStr::new("alice@127.0.0.1:/tmp/dst.bin"),
+        );
+        let scp_strings: Vec<String> = scp_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let scp_dash = scp_strings
+            .iter()
+            .position(|a| a == "--")
+            .expect("scp -- terminator");
+        assert_eq!(scp_strings[scp_dash + 1], "/tmp/src.bin");
+        assert_eq!(scp_strings[scp_dash + 2], "alice@127.0.0.1:/tmp/dst.bin");
     }
 }
