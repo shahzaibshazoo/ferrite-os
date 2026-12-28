@@ -197,24 +197,27 @@ impl<L: RawMutex> DirCache<L> {
         let mut owned_name: Option<String> = None;
         loop {
             let mut found = None;
+            let mut held = None;
             let mut old_parent = None;
+            let mut stale = false;
             let mut damaged = false;
             let mut need_name = false;
             let mut over_limit = false;
             {
                 let mut map = self.map.lock();
                 if self.seq() != seq {
-                    drop(map);
-                    return Ok(None);
-                }
-                if let Some(dir) = map.get(&key).and_then(Weak::upgrade) {
-                    let same = dir
-                        .parent()
-                        .is_some_and(|p| Arc::ptr_eq(&p, parent) && dir.link.lock().name == name);
+                    stale = true;
+                } else if let Some(dir) = map.get(&key).and_then(Weak::upgrade) {
+                    let same = {
+                        let link = dir.link.lock();
+                        link.parent.as_ref().is_some_and(|p| Arc::ptr_eq(p, parent))
+                            && link.name == name
+                    };
                     if !same {
                         // A directory below itself would be a loop.
                         if Dir::contains(ino, parent) {
                             damaged = true;
+                            held = Some(dir);
                         } else if let Some(new_name) = owned_name.take() {
                             {
                                 let mut link = dir.link.lock();
@@ -224,6 +227,7 @@ impl<L: RawMutex> DirCache<L> {
                             found = Some(dir);
                         } else {
                             need_name = true;
+                            held = Some(dir);
                         }
                     } else {
                         found = Some(dir);
@@ -236,7 +240,13 @@ impl<L: RawMutex> DirCache<L> {
                 }
             }
             drop(old_parent);
+            drop(held);
+            if stale {
+                drop(fresh);
+                return Ok(None);
+            }
             if damaged {
+                drop(fresh);
                 return Err(Errno::EIO);
             }
             if over_limit {
@@ -285,5 +295,72 @@ impl<L: RawMutex> DirCache<L> {
             }
         }
         drop(found);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::TmpFs;
+    use fe_hal::fs::NewNode;
+    use fe_hal::mock::TestLock;
+    use std::sync::Barrier;
+
+    #[test]
+    fn child_rename_drop_does_not_deadlock() {
+        let root_node = NewNode {
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            now: 0,
+        };
+        let fs: Arc<dyn FileSystem> = Arc::new(TmpFs::<TestLock>::new(1 << 20, root_node));
+        let root_ino = fs.root();
+        let p1_ino = fs.mkdir(root_ino, "p1", root_node).unwrap();
+        let p2_ino = fs.mkdir(root_ino, "p2", root_node).unwrap();
+        let c_ino = fs.mkdir(p1_ino, "c", root_node).unwrap();
+        let sub_ino = fs.mkdir(c_ino, "sub", root_node).unwrap();
+
+        let cache = DirCache::<TestLock>::new();
+        let root = cache.root(&fs, 1).unwrap();
+        let seq = cache.seq();
+        let p1 = cache.child(&root, "p1", p1_ino, seq).unwrap().unwrap();
+        let p2 = cache.child(&root, "p2", p2_ino, seq).unwrap().unwrap();
+
+        // Race a lookup of an already-cached inode under a new parent and name
+        // (hitting the need_name branch in child) against dropping the last
+        // external Arc<Dir> on another thread.
+        for _ in 0..4000 {
+            let dir = cache.child(&p1, "a", c_ino, seq).unwrap().unwrap();
+            let barrier = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    drop(dir);
+                });
+                barrier.wait();
+                let res = cache.child(&p2, "b", c_ino, seq).unwrap().unwrap();
+                drop(res);
+            });
+        }
+
+        // Exercise the damaged loop-detection branch concurrently with drops.
+        for _ in 0..500 {
+            let dir = cache.child(&p1, "a", c_ino, seq).unwrap().unwrap();
+            let sub = cache.child(&dir, "sub", sub_ino, seq).unwrap().unwrap();
+            let barrier = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    drop(dir);
+                });
+                barrier.wait();
+                let err = cache.child(&sub, "loop", c_ino, seq).err();
+                assert_eq!(err, Some(Errno::EIO));
+            });
+            drop(sub);
+        }
     }
 }
