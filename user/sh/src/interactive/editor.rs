@@ -24,8 +24,11 @@ const MAX_MENU_ROWS: usize = 8;
 pub enum ReadOutcome {
     /// A syntactically complete command line (possibly spanning multiple lines).
     Line(String),
-    /// Cancelled by `Ctrl-C` or `SIGINT`.
+    /// Cancelled by `Ctrl-C`.
     Interrupted,
+    /// Interrupted by a notified OS signal other than `SIGWINCH`, returned so
+    /// the REPL can leave raw mode and dispatch any installed trap.
+    Signal(i32),
     /// End of input (`Ctrl-D` on an empty buffer or closed input stream).
     Eof,
 }
@@ -56,7 +59,7 @@ pub enum Key {
     Escape,
     Paste(String),
     Resize,
-    Interrupt,
+    Signal(i32),
     Eof,
     Unknown,
 }
@@ -140,7 +143,7 @@ enum ByteRead {
     Byte(u8),
     Timeout,
     Resize,
-    Interrupt,
+    Signal(i32),
     Eof,
 }
 
@@ -188,9 +191,7 @@ impl InputReader {
                     self.refresh_size();
                     return ByteRead::Resize;
                 }
-                if sig == signal::SIGINT {
-                    return ByteRead::Interrupt;
-                }
+                return ByteRead::Signal(sig);
             }
             if self.refresh_size() {
                 return ByteRead::Resize;
@@ -237,7 +238,7 @@ impl InputReader {
         let first = match self.read_byte(None) {
             ByteRead::Byte(b) => b,
             ByteRead::Resize => return Key::Resize,
-            ByteRead::Interrupt => return Key::Interrupt,
+            ByteRead::Signal(sig) => return Key::Signal(sig),
             ByteRead::Eof | ByteRead::Timeout => return Key::Eof,
         };
 
@@ -269,6 +270,7 @@ impl InputReader {
         for slot in bytes.iter_mut().take(expected).skip(1) {
             match self.read_byte(Some(Duration::from_millis(50))) {
                 ByteRead::Byte(b) => *slot = b,
+                ByteRead::Signal(sig) => return Key::Signal(sig),
                 _ => return Key::Unknown,
             }
         }
@@ -283,7 +285,7 @@ impl InputReader {
             ByteRead::Byte(b) => b,
             ByteRead::Timeout => return Key::Escape,
             ByteRead::Resize => return Key::Resize,
-            ByteRead::Interrupt => return Key::Interrupt,
+            ByteRead::Signal(sig) => return Key::Signal(sig),
             ByteRead::Eof => return Key::Escape,
         };
 
@@ -298,8 +300,10 @@ impl InputReader {
     }
 
     fn read_ss3(&mut self) -> Key {
-        let ByteRead::Byte(b) = self.read_byte(Some(Duration::from_millis(50))) else {
-            return Key::Escape;
+        let b = match self.read_byte(Some(Duration::from_millis(50))) {
+            ByteRead::Byte(b) => b,
+            ByteRead::Signal(sig) => return Key::Signal(sig),
+            _ => return Key::Escape,
         };
         match b {
             b'A' => Key::Up,
@@ -317,8 +321,10 @@ impl InputReader {
     fn read_csi(&mut self) -> Key {
         let mut params = Vec::new();
         loop {
-            let ByteRead::Byte(b) = self.read_byte(Some(Duration::from_millis(50))) else {
-                return Key::Unknown;
+            let b = match self.read_byte(Some(Duration::from_millis(50))) {
+                ByteRead::Byte(b) => b,
+                ByteRead::Signal(sig) => return Key::Signal(sig),
+                _ => return Key::Unknown,
             };
             if (0x40..=0x7e).contains(&b) {
                 return self.decode_csi(&params, b);
@@ -364,7 +370,7 @@ impl InputReader {
                     }
                 }
                 ByteRead::Resize => continue,
-                ByteRead::Interrupt => return Key::Interrupt,
+                ByteRead::Signal(sig) => return Key::Signal(sig),
                 ByteRead::Timeout | ByteRead::Eof => break,
             }
         }
@@ -552,8 +558,8 @@ impl EditState {
             self.adjust_cursor_row_for_resize(term_size.1);
             return StepResult::Continue;
         }
-        if matches!(key, Key::Interrupt) {
-            return self.cancel_line(shell, out_fd, term_size);
+        if let Key::Signal(sig) = key {
+            return self.handle_signal(shell, sig, out_fd, term_size);
         }
         if matches!(key, Key::Eof) {
             let _ = os::write_all(out_fd, b"\r\n");
@@ -709,7 +715,7 @@ impl EditState {
             Key::Escape | Key::Ctrl('g') | Key::BackTab | Key::Unknown => {
                 self.last_action = LastAction::Other;
             }
-            Key::Ctrl(_) | Key::AltChar(_) | Key::Resize | Key::Interrupt | Key::Eof => {
+            Key::Ctrl(_) | Key::AltChar(_) | Key::Resize | Key::Signal(_) | Key::Eof => {
                 self.last_action = LastAction::Other;
             }
         }
@@ -724,6 +730,25 @@ impl EditState {
         self.render_inner(shell, out_fd, term_size, false);
         let _ = os::write_all(out_fd, b"^C\r\n");
         StepResult::Done(ReadOutcome::Interrupted)
+    }
+
+    fn handle_signal(
+        &mut self,
+        shell: &Shell,
+        sig: i32,
+        out_fd: i32,
+        term_size: (u16, u16),
+    ) -> StepResult {
+        self.menu = None;
+        self.rsearch = None;
+        self.cursor = self.buf.len();
+        self.render_inner(shell, out_fd, term_size, false);
+        if sig == signal::SIGINT {
+            let _ = os::write_all(out_fd, b"^C\r\n");
+        } else {
+            let _ = os::write_all(out_fd, b"\r\n");
+        }
+        StepResult::Done(ReadOutcome::Signal(sig))
     }
 
     fn handle_enter(&mut self, shell: &Shell, out_fd: i32, term_size: (u16, u16)) -> StepResult {
@@ -1576,11 +1601,15 @@ pub(crate) fn read_non_tty_command(in_fd: i32, out_fd: i32, shell: &mut Shell) -
             }
         }
 
-        let Some(line) = read_raw_line(in_fd) else {
-            if accumulated.is_empty() {
-                return ReadOutcome::Eof;
+        let line = match read_raw_line(in_fd) {
+            RawLine::Line(line) => line,
+            RawLine::Signal(sig) => return ReadOutcome::Signal(sig),
+            RawLine::Eof => {
+                if accumulated.is_empty() {
+                    return ReadOutcome::Eof;
+                }
+                return ReadOutcome::Line(accumulated);
             }
-            return ReadOutcome::Line(accumulated);
         };
 
         if !first_line {
@@ -1595,14 +1624,20 @@ pub(crate) fn read_non_tty_command(in_fd: i32, out_fd: i32, shell: &mut Shell) -
     }
 }
 
-fn read_raw_line(fd: i32) -> Option<String> {
+enum RawLine {
+    Line(String),
+    Signal(i32),
+    Eof,
+}
+
+fn read_raw_line(fd: i32) -> RawLine {
     let mut bytes = Vec::new();
     let mut b = [0u8; 1];
     loop {
         match os::read(fd, &mut b) {
             Ok(0) => {
                 if bytes.is_empty() {
-                    return None;
+                    return RawLine::Eof;
                 }
                 break;
             }
@@ -1612,10 +1647,17 @@ fn read_raw_line(fd: i32) -> Option<String> {
                 }
                 bytes.push(b[0]);
             }
-            Err(Errno::EINTR) => continue,
+            Err(Errno::EINTR) => {
+                if let Some(sig) = signal::take()
+                    && sig != signal::SIGWINCH
+                {
+                    return RawLine::Signal(sig);
+                }
+                continue;
+            }
             Err(_) => {
                 if bytes.is_empty() {
-                    return None;
+                    return RawLine::Eof;
                 }
                 break;
             }
@@ -1624,7 +1666,7 @@ fn read_raw_line(fd: i32) -> Option<String> {
     if bytes.last() == Some(&b'\r') {
         bytes.pop();
     }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    RawLine::Line(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 // --- UTF-8 grapheme and word boundary helpers ---

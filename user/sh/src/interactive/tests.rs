@@ -5,17 +5,20 @@ use alloc::collections::BTreeMap;
 use fe_ulib::io::{Read, Write};
 use fe_ulib::poll::AsFd;
 use fe_ulib::prelude::*;
+use fe_ulib::sync::RwLock;
 use fe_ulib::term::{self, Pty, WinSize};
-use fe_ulib::{env, fs, io, path, poll, rand, thread, time};
+use fe_ulib::{env, fs, io, path, poll, process, rand, signal, thread, time};
 
 use super::complete::{self, CandidateKind, QuoteMode};
 use super::editor::{self, LineEditor, ReadOutcome};
 use super::highlight;
 use super::history::{DEFAULT_MAX_ENTRIES, History};
 use super::prompt;
-use super::{format_prompt, load_startup_files};
+use super::{format_prompt, load_startup_files, run_repl_loop};
 use crate::ast::{Command, Function, Program};
-use crate::shell::{Opt, Shell};
+use crate::shell::{Flow, Opt, Shell};
+
+static PTY_SIGNAL_LOCK: RwLock<()> = RwLock::new(());
 
 struct TempDir {
     path: String,
@@ -78,9 +81,19 @@ enum MasterAction {
     Send(Vec<u8>),
     SleepMs(u64),
     Resize(u16, u16),
+    SendSignal(i32),
 }
 
 fn run_pty_session(
+    shell: &mut Shell,
+    initial_size: (u16, u16),
+    actions: Vec<MasterAction>,
+) -> (ReadOutcome, String) {
+    let _shared = PTY_SIGNAL_LOCK.read().unwrap();
+    run_pty_session_unlocked(shell, initial_size, actions)
+}
+
+fn run_pty_session_unlocked(
     shell: &mut Shell,
     initial_size: (u16, u16),
     actions: Vec<MasterAction>,
@@ -145,6 +158,11 @@ fn run_pty_session(
                             ypixel: 0,
                         },
                     );
+                    drain(&master, &mut captured, 90);
+                }
+                MasterAction::SendSignal(sig) => {
+                    let me = process::id() as i32;
+                    let _ = process::kill(me, sig);
                     drain(&master, &mut captured, 90);
                 }
             }
@@ -851,4 +869,160 @@ fn history_load_survives_invalid_utf8_lines() {
     let mut hist = History::new(32);
     hist.load(&hist_file).unwrap();
     assert_eq!(hist.entries(), &["echo valid_one", "echo valid_two"]);
+}
+
+struct SignalRestore {
+    sigs: Vec<i32>,
+}
+
+impl Drop for SignalRestore {
+    fn drop(&mut self) {
+        while signal::take().is_some() {}
+        for &sig in &self.sigs {
+            let _ = signal::default(sig);
+        }
+        while signal::take().is_some() {}
+    }
+}
+
+#[test]
+fn pty_signal_propagation_preserves_usr1_and_sigint() {
+    let _exclusive = PTY_SIGNAL_LOCK.write().unwrap();
+    let _restore = SignalRestore {
+        sigs: vec![signal::SIGUSR1, signal::SIGINT],
+    };
+    while signal::take().is_some() {}
+    signal::notify(signal::SIGUSR1).unwrap();
+    signal::notify(signal::SIGINT).unwrap();
+
+    let mut shell = make_test_shell();
+
+    // Delivering SIGUSR1 while polling at the prompt must surface
+    // ReadOutcome::Signal(SIGUSR1) instead of swallowing it.
+    let (outcome_usr1, _out_usr1) = run_pty_session_unlocked(
+        &mut shell,
+        (24, 80),
+        vec![
+            MasterAction::Send(b"echo waiting".to_vec()),
+            MasterAction::SendSignal(signal::SIGUSR1),
+        ],
+    );
+    assert_eq!(outcome_usr1, ReadOutcome::Signal(signal::SIGUSR1));
+
+    // Delivering external SIGINT while polling at the prompt must surface
+    // ReadOutcome::Signal(SIGINT) so installed INT traps can run.
+    let (outcome_int, out_int) = run_pty_session_unlocked(
+        &mut shell,
+        (24, 80),
+        vec![
+            MasterAction::Send(b"echo idle".to_vec()),
+            MasterAction::SendSignal(signal::SIGINT),
+        ],
+    );
+    assert_eq!(outcome_int, ReadOutcome::Signal(signal::SIGINT));
+    assert!(out_int.contains("^C"), "SIGINT marker missing");
+}
+
+#[test]
+fn repl_loop_handles_trap_exit_interrupt_and_signal_dispatch() {
+    // 1. Flow::Exit from run_pending_traps breaks out of the REPL, sets status,
+    //    and persists history.
+    let tmp = TempDir::new("repl-trap-exit");
+    let hist_file = tmp.join(".sh_history");
+    let mut shell = make_test_shell();
+    let _ = shell.vars.set("HISTFILE", hist_file.clone());
+    shell.history.push("echo before_trap".into()).unwrap();
+
+    let mut read_calls = 0usize;
+    let code = run_repl_loop(
+        &mut shell,
+        |_sh| {
+            read_calls += 1;
+            ReadOutcome::Eof
+        },
+        |_sh| Err(Flow::Exit(42)),
+        |_sh, _sig| Ok(()),
+    );
+    assert_eq!(code, 42);
+    assert_eq!(shell.status, 42);
+    assert_eq!(read_calls, 0, "REPL should exit before reading next line");
+    let saved = fs::read_to_string(&hist_file).unwrap();
+    assert!(saved.contains("echo before_trap"));
+
+    // 2. Flow::Interrupt from run_pending_traps sets status 130 and keeps the
+    //    REPL running until EOF.
+    let mut shell2 = make_test_shell();
+    let _ = shell2.vars.set("HISTFILE", tmp.join("hist2"));
+    let mut trap_calls = 0usize;
+    let code2 = run_repl_loop(
+        &mut shell2,
+        |_sh| ReadOutcome::Eof,
+        |_sh| {
+            trap_calls += 1;
+            if trap_calls == 1 {
+                Err(Flow::Interrupt)
+            } else {
+                Ok(())
+            }
+        },
+        |_sh, _sig| Ok(()),
+    );
+    assert_eq!(code2, 130);
+    assert_eq!(shell2.status, 130);
+
+    // 3. ReadOutcome::Signal(SIGUSR1) dispatches the signal trap and honors
+    //    Flow::Exit returned by the trap.
+    let mut shell3 = make_test_shell();
+    let hist3 = tmp.join("hist3");
+    let _ = shell3.vars.set("HISTFILE", hist3.clone());
+    shell3.history.push("echo saved_on_usr1".into()).unwrap();
+    let mut seen_sigs = Vec::new();
+    let mut outcomes = vec![ReadOutcome::Eof, ReadOutcome::Signal(signal::SIGUSR1)];
+    let code3 = run_repl_loop(
+        &mut shell3,
+        |_sh| outcomes.pop().unwrap_or(ReadOutcome::Eof),
+        |_sh| Ok(()),
+        |_sh, sig| {
+            seen_sigs.push(sig);
+            Err(Flow::Exit(17))
+        },
+    );
+    assert_eq!(seen_sigs, vec![signal::SIGUSR1]);
+    assert_eq!(code3, 17);
+    assert_eq!(shell3.status, 17);
+    assert!(
+        fs::read_to_string(&hist3)
+            .unwrap()
+            .contains("echo saved_on_usr1")
+    );
+
+    // 4. Both ReadOutcome::Signal(SIGINT) and ReadOutcome::Interrupted set
+    //    status 130 and invoke signal dispatch so installed INT traps execute.
+    let mut shell4 = make_test_shell();
+    let _ = shell4.vars.set("HISTFILE", tmp.join("hist4"));
+    let mut int_sigs = Vec::new();
+    let mut int_statuses = Vec::new();
+    let mut outcomes4 = vec![
+        ReadOutcome::Eof,
+        ReadOutcome::Interrupted,
+        ReadOutcome::Signal(signal::SIGINT),
+    ];
+    let code4 = run_repl_loop(
+        &mut shell4,
+        |_sh| outcomes4.pop().unwrap_or(ReadOutcome::Eof),
+        |_sh| Ok(()),
+        |sh, sig| {
+            int_sigs.push(sig);
+            int_statuses.push(sh.status);
+            if int_sigs.len() == 2 {
+                Err(Flow::Exit(19))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(int_sigs, vec![signal::SIGINT, signal::SIGINT]);
+    assert_eq!(int_statuses, vec![130, 130]);
+    assert_eq!(code4, 19);
+    assert_eq!(shell4.status, 19);
 }
