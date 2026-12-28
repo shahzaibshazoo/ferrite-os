@@ -553,6 +553,12 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
             return Err(Errno::ENAMETOOLONG);
         }
         let mut inner = self.inner.lock();
+        // Validate name and directory before budget or page-room checks so EEXIST,
+        // ENAMETOOLONG, EINVAL and ENOTDIR take precedence over ENOSPC and ENOMEM.
+        inner.check_free(dir, name)?;
+        if inner.inode_count() >= inner.max_inodes {
+            return Err(Errno::ENOSPC);
+        }
         // Check budget before allocating the target copy.
         let need = INODE_BYTES + target.len() as u64 + name_bytes(name);
         if need > inner.max_bytes - inner.used_bytes {
@@ -670,7 +676,9 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
         if extra > inner.max_bytes - inner.used_bytes {
             return Err(Errno::ENOSPC);
         }
-        if extra > 0 && !inner.pages.has_room() {
+        // Even when extra == 0, inserting into a destination directory can allocate
+        // fresh BTreeMap nodes and name strings on the kernel heap.
+        if !inner.pages.has_room() {
             return Err(Errno::ENOMEM);
         }
         let key = try_string(new_name)?;
