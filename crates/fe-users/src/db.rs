@@ -360,7 +360,7 @@ impl Database {
     /// Create the files with the root account and the groups of the system, or
     /// add what is missing from them. The root account starts locked.
     pub fn init(&self) -> Result<()> {
-        fs::create_dir_all(&self.path("/etc"))?;
+        crate::state::ensure_dir_all(&self.path("/etc"), 0o755)?;
         let lock = self.lock()?;
         let mut groups: Table<Group> = self.table(GROUP)?;
         for (name, gid) in [("root", 0), ("admin", GID_ADMIN), ("video", GID_VIDEO)] {

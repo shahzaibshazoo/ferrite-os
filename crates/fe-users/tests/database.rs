@@ -795,7 +795,15 @@ fn logs_and_last_logins() {
 #[test]
 fn session_environment_and_fallbacks_work_under_any_uid() {
     let root = Root::initialised("session-any");
-    let user = root.add("ada");
+    let host_uid = fs::metadata(&root.dir).unwrap().uid();
+    let user = root
+        .db
+        .add_user(&NewUser {
+            uid: (host_uid != 0).then_some(host_uid),
+            ..NewUser::new("ada")
+        })
+        .unwrap()
+        .user;
     let session = root.db.session(&user, Some("../bad")).unwrap();
     assert_eq!(session.var("TERM"), Some("xterm-256color"));
     assert_eq!(session.shell(), "/bin/sh");

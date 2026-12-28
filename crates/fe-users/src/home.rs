@@ -250,7 +250,7 @@ fn fill(database: &Database, home: &str, user: &User) -> Result<()> {
 pub(crate) fn create(database: &Database, user: &User) -> Result<HomeStatus> {
     let home = location(database, user)?;
     let home_parent = database.path("/home");
-    fs::create_dir_all(&home_parent)?;
+    crate::state::ensure_dir_all(&home_parent, 0o755)?;
     let parent_meta = fs::symlink_metadata(&home_parent)?;
     if parent_meta.is_symlink() || !parent_meta.is_dir() {
         return Err(Error::Insecure);

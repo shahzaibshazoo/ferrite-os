@@ -618,6 +618,9 @@ fn checkpass_verifies_caller_and_throttles_guessing() {
 #[test]
 fn sudo_authorization_env_sanitization_tickets_and_flags() {
     let root = TestRoot::new("sudo");
+    // Create the spawnable user first so a non-root host UID (such as 1000) is
+    // not already claimed by the auto-assigned `plain` account.
+    let ada = root.add_spawnable_user("ada", b"admin secret 99", true);
     let plain = root
         .db
         .add_user(&NewUser {
@@ -627,7 +630,6 @@ fn sudo_authorization_env_sanitization_tickets_and_flags() {
         })
         .unwrap()
         .user;
-    let ada = root.add_spawnable_user("ada", b"admin secret 99", true);
 
     // Non-admin is refused and logged immediately, even when naming a nonexistent -u target.
     let denied = root.run("sudo", plain.uid, &["-u", "nobody", "/bin/true"]);
@@ -1044,6 +1046,14 @@ fn closed_standard_descriptors_and_hostile_umask_are_handled_safely() {
             .mode()
             & 0o7777,
         0o600
+    );
+    assert_eq!(
+        fs::symlink_metadata(root.file("home")).unwrap().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(
+        fs::symlink_metadata(root.file("var/log")).unwrap().mode() & 0o7777,
+        0o755
     );
     assert!(Path::new(&root.file("var/log/auth.log")).exists());
 }

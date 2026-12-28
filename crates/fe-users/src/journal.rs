@@ -48,7 +48,7 @@ impl Database {
     /// that nobody can forge further lines.
     pub fn log(&self, program: &str, message: &str) -> Result<()> {
         let file = self.path(LOG);
-        fs::create_dir_all(path::parent(&file).unwrap_or("."))?;
+        crate::state::ensure_dir_all(path::parent(&file).unwrap_or("."), 0o755)?;
         if fs::metadata(&file).is_ok_and(|m| m.len() >= ROTATE_AT) {
             // Two programs may try at once, the second finds nothing to move.
             match fs::rename(&file, &format!("{file}.1")) {
@@ -99,7 +99,7 @@ impl Database {
             return Ok(());
         }
         let dir = self.path(LAST);
-        fs::create_dir_all(&dir)?;
+        crate::state::ensure_dir_all(&dir, 0o755)?;
         let line = format!("{} {}\n", now_seconds(), printable(from));
         fs::write_atomic_mode(&path::join(&dir, name), line, 0o644)?;
         Ok(())

@@ -16,6 +16,52 @@ use crate::{Error, Result};
 /// State files are tiny.
 const MAX_STATE: usize = 512;
 
+/// Create `dir` and any missing ancestors, setting `mode` explicitly on each
+/// newly created directory so a hostile process `umask` (such as `0777`) never
+/// leaves intermediate directories unusable (`0000`).
+pub(crate) fn ensure_dir_all(dir: &str, mode: u32) -> fe_ulib::Result<()> {
+    if dir.is_empty() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut at = dir;
+    loop {
+        match fs::create_dir(at) {
+            Ok(()) => {
+                fs::set_permissions(at, Permissions::from_mode(mode))?;
+                break;
+            }
+            Err(Errno::ENOENT) => {
+                missing.push(at);
+                match path::parent(at) {
+                    Some(up) if !up.is_empty() && up != at => at = up,
+                    _ => return Err(Errno::ENOENT),
+                }
+            }
+            Err(Errno::EEXIST) => {
+                if fs::metadata(at).is_ok_and(|m| m.is_dir()) {
+                    break;
+                }
+                return Err(Errno::EEXIST);
+            }
+            Err(e) => {
+                if fs::metadata(at).is_ok_and(|m| m.is_dir()) {
+                    break;
+                }
+                return Err(e);
+            }
+        }
+    }
+    while let Some(child) = missing.pop() {
+        match fs::create_dir(child) {
+            Ok(()) => fs::set_permissions(child, Permissions::from_mode(mode))?,
+            Err(Errno::EEXIST) if fs::metadata(child).is_ok_and(|m| m.is_dir()) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn valid_entry(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
 }
@@ -30,7 +76,7 @@ impl StateDir {
     /// [`Error::Insecure`] if it is a link or belongs to somebody else.
     pub fn open(dir: &str) -> Result<StateDir> {
         if let Some(parent) = path::parent(dir) {
-            fs::create_dir_all(parent)?;
+            ensure_dir_all(parent, 0o755)?;
         }
         match fs::create_dir(dir) {
             Ok(()) => fs::set_permissions(dir, Permissions::from_mode(0o700))?,
