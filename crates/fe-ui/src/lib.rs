@@ -3,6 +3,9 @@
 //! Applications implement [`App`] and call [`run`] (or [`run_with_proxy`]) with
 //! [`WindowOptions`]. All widgets draw through recorded [`PaintList`] commands
 //! with incremental [`DamageTracker`] updates and logical pixel coordinates.
+//! The [`testing`] module renders any [`App`] offscreen without a compositor,
+//! replays scripted input, exposes widget rectangles and labels, and dumps PNG
+//! images through `fe-image`.
 #![no_std]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -16,6 +19,7 @@ pub mod geom;
 pub mod id;
 pub mod layout;
 pub mod paint;
+pub mod testing;
 pub mod text;
 pub mod widgets;
 
@@ -48,8 +52,75 @@ pub use widgets::{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{InputScript, TestApp, TestConfig, TestError};
+    use alloc::format;
+    use alloc::string::String;
     use alloc::vec::Vec;
+    use core::time::Duration;
     use fe_gfx::{ShadowCache, Surface};
+
+    struct DemoApp {
+        clicks: u32,
+        checked: bool,
+        toggled: bool,
+        tab: usize,
+        slider: f32,
+        text: String,
+        saved_shortcut: u32,
+        canvas_painted: bool,
+    }
+
+    impl Default for DemoApp {
+        fn default() -> DemoApp {
+            DemoApp {
+                clicks: 0,
+                checked: false,
+                toggled: false,
+                tab: 0,
+                slider: 0.25,
+                text: String::new(),
+                saved_shortcut: 0,
+                canvas_painted: false,
+            }
+        }
+    }
+
+    impl App for DemoApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            if ui.shortcut("Ctrl+S") {
+                self.saved_shortcut += 1;
+            }
+            ui.heading("Ferrite Demo");
+            ui.label(&format!("Clicks: {}", self.clicks));
+            if ui.primary_button("Increment").clicked {
+                self.clicks += 1;
+                ui.set_title("Updated Demo");
+            }
+            ui.checkbox("Enable feature", &mut self.checked);
+            ui.toggle("Dark mode hint", &mut self.toggled);
+            ui.tabs(&["Overview", "Details"], &mut self.tab);
+            ui.slider("Volume", &mut self.slider, 0.0, 1.0);
+            ui.text_field("Name", &mut self.text);
+            ui.progress_bar(self.slider);
+            let accent = ui.colors().accent;
+            ui.canvas(Size::new(80.0, 24.0), |painter, rect, _| {
+                painter.fill_round_rect(rect, 4.0, accent);
+                self.canvas_painted = true;
+            });
+            ui.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn test_fonts() -> FontSet {
+        let mut fonts = FontSet::new();
+        let regular: &[u8] =
+            include_bytes!("../../../third_party/fonts/plex/IBMPlexSans-Regular.ttf");
+        let semibold: &[u8] =
+            include_bytes!("../../../third_party/fonts/plex/IBMPlexSans-SemiBold.ttf");
+        let _ = fonts.add(Family::Sans, regular);
+        let _ = fonts.add(Family::Sans, semibold);
+        fonts
+    }
 
     #[test]
     fn id_hierarchy_is_deterministic() {
@@ -183,18 +254,116 @@ mod tests {
     }
 
     #[test]
-    fn ui_records_widgets_and_handles_tab_focus() {
+    fn testing_harness_runs_input_script_and_verifies_damage() {
+        let cfg = TestConfig::new(420.0, 380.0)
+            .theme_id(ThemeId::CoreLight, Accent::Enamel)
+            .fonts(test_fonts());
+        let mut app = TestApp::new(DemoApp::default(), cfg).expect("test app builds");
+
+        assert!(app.find_by_label("Increment").is_some());
+        assert!(app.app().canvas_painted);
+        assert_eq!(app.repaint_after(), Some(Duration::from_millis(250)));
+
+        let script = InputScript::new()
+            .click_label("Increment")
+            .click_label("Enable feature")
+            .click_label("Dark mode hint")
+            .click_label("Details")
+            .click_label("Name")
+            .type_text("Ferrite OS")
+            .shortcut("Ctrl+S");
+        app.run_script(&script).expect("script succeeds");
+
+        assert_eq!(app.app().clicks, 1);
+        assert!(app.app().checked);
+        assert!(app.app().toggled);
+        assert_eq!(app.app().tab, 1);
+        assert_eq!(app.app().text, "Ferrite OS");
+        assert_eq!(app.app().saved_shortcut, 1);
+        assert!(app.labels().contains(&"Clicks: 1"));
+        assert!(app.assert_damage_matches_full().is_ok());
+
+        // Missing label reports WidgetNotFound instead of panicking.
+        assert_eq!(
+            app.click_label("Does not exist"),
+            Err(TestError::WidgetNotFound(String::from("Does not exist")))
+        );
+    }
+
+    #[test]
+    fn testing_harness_encodes_and_saves_png_across_themes_and_scales() {
+        let cfg = TestConfig::new(360.0, 320.0)
+            .scale(1.5)
+            .theme_id(ThemeId::CoreDark, Accent::Enamel)
+            .fonts(test_fonts());
+        let mut app = TestApp::new(DemoApp::default(), cfg).expect("test app builds");
+
+        assert_eq!(app.surface().width_px(), 540);
+        assert_eq!(app.surface().height_px(), 480);
+
+        let png = app.encode_png().expect("png encoding succeeds");
+        assert_eq!(fe_image::detect(&png), Some(fe_image::Format::Png));
+        let decoded = fe_image::decode(&png, &fe_image::Limits::default()).expect("png decodes");
+        assert_eq!(decoded.image.width, 540);
+        assert_eq!(decoded.image.height, 480);
+        assert!(!decoded.truncated);
+
+        // Save PNG to temporary directory and read back.
+        let tmp_dir = fe_ulib::env::var("CARGO_TARGET_DIR")
+            .map(|d| format!("{d}/tmp"))
+            .unwrap_or_else(|_| String::from("/tmp"));
+        let _ = fe_ulib::fs::create_dir_all(&tmp_dir);
+        let out_path = format!("{tmp_dir}/fe-ui-testing-smoke.png");
+        app.save_png(&out_path).expect("save_png writes file");
+        let on_disk = fe_ulib::fs::read(&out_path).expect("saved png is readable");
+        assert_eq!(on_disk, png);
+        let _ = fe_ulib::fs::remove_file(&out_path);
+
+        // Switch theme and scale dynamically and confirm damage consistency.
+        app.set_theme(Theme::new(ThemeId::HighContrast, Accent::Copper, 13));
+        app.set_scale(1.0).expect("scale change succeeds");
+        assert_eq!(app.surface().width_px(), 360);
+        assert_eq!(app.surface().height_px(), 320);
+        assert!(app.assert_damage_matches_full().is_ok());
+    }
+
+    #[test]
+    fn tab_focus_cycles_across_buttons_and_space_activates() {
+        let cfg = TestConfig::new(320.0, 260.0).fonts(test_fonts());
+        let mut app = TestApp::new(DemoApp::default(), cfg).expect("test app builds");
+
+        // Tab focuses the first focusable control ("Increment").
+        app.press_key(key::KEY_TAB, Modifiers::NONE);
+        let inc_id = app.find_by_label("Increment").expect("button exists").id;
+        assert_eq!(app.focused_id(), Some(inc_id));
+
+        // Space activates the focused button.
+        app.press_key(key::KEY_SPACE, Modifiers::NONE);
+        assert_eq!(app.app().clicks, 1);
+
+        // Tab moves focus to the next control ("Enable feature").
+        app.press_key(key::KEY_TAB, Modifiers::NONE);
+        let chk_id = app
+            .find_by_label("Enable feature")
+            .expect("checkbox exists")
+            .id;
+        assert_eq!(app.focused_id(), Some(chk_id));
+    }
+
+    #[test]
+    fn ui_layout_helpers_split_panels_and_grids() {
         let ctx = ThemeContext::default();
         let fonts = FontSet::new();
         let mut state = StateStore::new();
         let mut paint = PaintList::new();
         let mut widgets = Vec::new();
-        let mut input = InputState::default();
+        let input = InputState::default();
 
-        // First frame registers two buttons.
+        let left_r;
+        let mut grid_cells = Vec::new();
         {
             let mut ui = Ui::new(
-                Size::new(320.0, 200.0),
+                Size::new(600.0, 400.0),
                 &ctx,
                 &input,
                 &mut state,
@@ -202,38 +371,23 @@ mod tests {
                 &fonts,
                 &mut widgets,
             );
-            ui.button("First");
-            ui.button("Second");
+            left_r = ui.panel(PanelSide::Left, 180.0, |p| {
+                p.sidebar_item("Home", "home", true);
+            });
+            let spec = GridSpec {
+                columns: 2,
+                column_gap: 8.0,
+                row_gap: 8.0,
+                row_height: 32.0,
+            };
+            ui.grid(spec, 4, |_u, _idx, cell| {
+                grid_cells.push(cell);
+            });
             let _ = ui.finish();
         }
-        assert_eq!(widgets.len(), 2);
-        assert_eq!(widgets[0].label, "First");
-        assert_eq!(widgets[1].label, "Second");
-
-        // Pressing Tab focuses the first button.
-        input.begin_frame();
-        input.apply_event(UiEvent::Key(KeyEvent {
-            code: key::KEY_TAB,
-            action: KeyAction::Pressed,
-            modifiers: Modifiers::NONE,
-            symbol: None,
-            text: alloc::string::String::new(),
-        }));
-        {
-            let mut ui = Ui::new(
-                Size::new(320.0, 200.0),
-                &ctx,
-                &input,
-                &mut state,
-                &mut paint,
-                &fonts,
-                &mut widgets,
-            );
-            ui.button("First");
-            ui.button("Second");
-            let _ = ui.finish();
-        }
-        assert_eq!(state.focused(), Some(widgets[0].id));
-        assert!(state.is_keyboard_focused(widgets[0].id));
+        assert_eq!(left_r.w, 180.0);
+        assert_eq!(grid_cells.len(), 4);
+        assert!(grid_cells[1].x > grid_cells[0].right());
+        assert!(grid_cells[2].y > grid_cells[0].bottom());
     }
 }

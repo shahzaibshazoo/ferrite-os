@@ -12,7 +12,7 @@ use core::time::Duration;
 use fe_abi::input::{KEY_ENTER, KEY_SPACE, KEY_TAB};
 use fe_display::{Appearance, PointerShape};
 use fe_font::{FontSet, LayoutOptions, TextStyle, layout_text};
-use fe_gfx::{Color, RectF};
+use fe_gfx::{Color, Point, RectF};
 use fe_theme::{Colors, Fonts, Metrics, Shadows, Theme, scaled};
 use fe_util::config::Config;
 
@@ -227,6 +227,13 @@ pub struct WidgetRecord {
     pub enabled: bool,
     /// True if the widget held focus this frame.
     pub focused: bool,
+}
+
+impl WidgetRecord {
+    /// Logical center point of this widget rectangle.
+    pub fn center(&self) -> Point {
+        self.rect.center()
+    }
 }
 
 /// Persistent cross-frame widget state, focus tracking, and interaction memory.

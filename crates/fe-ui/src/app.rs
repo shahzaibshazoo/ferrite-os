@@ -1,5 +1,6 @@
 //! Application trait, window configuration, background thread wake proxy, and compositor loop.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -161,7 +162,7 @@ pub enum WindowCommand {
     /// Post a desktop notification.
     Notify(Notification),
     /// Open an additional application window.
-    OpenWindow(WindowOptions),
+    OpenWindow(Box<WindowOptions>),
     /// Open a floating popup window.
     OpenPopup(PopupSpec),
     /// Open a modal or child dialog window.
@@ -287,9 +288,7 @@ pub fn run_with_proxy<A: App>(
     let mut last_tick = Instant::now();
 
     loop {
-        let timeout = if needs_update && !buffer.is_pending() {
-            Some(Duration::ZERO)
-        } else if proxy.has_pending_wake() {
+        let timeout = if (needs_update && !buffer.is_pending()) || proxy.has_pending_wake() {
             Some(Duration::ZERO)
         } else if let Some(deadline) = next_deadline {
             let now = Instant::now();

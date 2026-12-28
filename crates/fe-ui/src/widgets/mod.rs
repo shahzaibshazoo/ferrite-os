@@ -608,7 +608,7 @@ impl Ui<'_> {
     pub fn slider(&mut self, label: &str, value: &mut f32, min: f32, max: f32) -> Response {
         let metrics = *self.metrics();
         let colors = *self.colors();
-        let width = self.available_size().w.min(220.0).max(120.0);
+        let width = self.available_size().w.clamp(120.0, 220.0);
         let rect = self.allocate(Size::new(width, metrics.control_height));
         let id = self.make_id(("slider", label));
         let mut resp = self.interact(id, rect, true);
@@ -701,7 +701,7 @@ impl Ui<'_> {
     ) -> Response {
         let metrics = *self.metrics();
         let colors = *self.colors();
-        let width = self.available_size().w.min(280.0).max(120.0);
+        let width = self.available_size().w.clamp(120.0, 280.0);
         let rect = self.allocate(Size::new(width, metrics.control_height));
         let id = self.make_id(("text_field", label));
         let mut resp = self.interact(id, rect, true);

@@ -1,18 +1,64 @@
 # fe-ui, the widget toolkit
 
-* State on 29 December 2026: **not started, only a placeholder**
+* State on 29 December 2026: **shared public interface and testing harness implemented**
 * Paths: `crates/fe-ui`
 * Builds on: [gfx](gfx.md), [font](font.md), [theme](theme.md), [display](display.md), [ulib](ulib.md), [image](image.md), [util](util.md)
 
-## Task
+## Ownership boundary
 
-All applications are written with this toolkit, so its interface must be small, clear and pleasant, and its widgets must look and feel finished. It is an immediate mode toolkit: an application implements a trait App { fn update(&mut self, ui: &mut Ui) } which describes the whole window each time something happens, widgets return a Response (clicked, double_clicked, changed, hovered, focused, dragged). State such as scroll positions, text cursors and open menus is kept by the toolkit under stable ids.
-- Drawing is recorded as a list of commands, compared with the previous list, and only the areas that changed are drawn again and committed. Nothing runs while nothing happens. ui.request_repaint_after(duration) for clocks and animations. Background work: a Proxy that other threads use to wake the window.
-- Layout: rows, columns, grids, panels (left, right, top, bottom, centre), fixed, flexible and content sizes, alignment, spacing from the theme, scroll areas in both directions with wheel, dragging, keyboard and kinetic feel, split panes that can be dragged. Virtual lists and tables for a hundred thousand rows.
-- Widgets: label (rich text, selectable, wrapped, ellipsis), heading, button (normal, primary, danger, flat, icon, with menu), icon button with tooltip, toggle switch, check box, radio, segmented control, slider with value, number field, progress bar and spinner, text field with placeholder, icon, clear button and password mode, multi line text area, combo box, list item with icon, sidebar item, table with sortable and resizable columns, tabs, breadcrumbs, menu bar, context menu with submenus, icons, shortcuts and check marks, dialog (modal inside the window, and as real dialog windows), message box, toast, tooltip, card, separator, collapsible section, badge, colour picker, image view, line chart and bar meter for the system monitor, empty state, search field with results, status bar, file chooser dialog (open, save, choose directory).
-- Text editing in fields: cursor movement by character, word, line, selection with mouse and keyboard, double and triple click, clipboard, undo and redo, scrolling to the cursor, right behaviour with UTF-8. Provide the edit buffer as a separate type that the text editor can reuse for large files (rope or gap buffer, tested up to 20 MB).
-- Full keyboard use: tab order, arrow keys in lists and menus, Enter, Escape, Space, mnemonics or shortcuts registered with ui.shortcut("Ctrl+S"). Visible focus ring only for keyboard focus.
-- Popups and menus are real popup windows so that they can leave the window, and stay on the screen. Appearance changes (theme, accent, scale, font size) apply at once. Custom drawing through ui.canvas(size, |painter, rect, response| ...).
-- run(app, options) for programs, several windows per program. testing module: render an application without a compositor into an image at a size, scale and theme, feed it a script of events (move, click by label, type, key), read back labels and widget rectangles for assertions, save PNG. All application authors rely on it.
-Performance goal: an update of a normal window takes below 4 ms on the laptop, drawing below 8 ms for 900 x 600.
-Example "gallery" shows every widget in every state on several pages. Render it in Core Light, Core Dark and High contrast, at scale 1.0 and 1.5, look at them, compare spacing, alignment, baselines, borders and states like a demanding designer, and fix what you see. Repeat until you would ship it. Tests for layout, focus, text editing, list virtualisation, damage calculation (drawing only the damage gives exactly the same picture as drawing everything). README.md with a complete tutorial for application authors.
+The crate is split along a clean directory boundary so parallel tracks do not conflict:
+
+* **Track 18** owns the core toolkit in `crates/fe-ui/src/` outside `widgets/`: `lib.rs`, `app.rs`, `context.rs`, `event.rs`, `geom.rs`, `id.rs`, `layout.rs`, `paint.rs`, `text.rs`, `testing.rs`, plus examples and `README.md`.
+* **Track 19** owns `crates/fe-ui/src/widgets/` (starting from `widgets/mod.rs`), expanding all standard controls, popups, dialogs, visual states, and widget polish while preserving the public method signatures on `Ui`.
+* **Tracks 32 to 39** (desktop and GUI applications) build strictly against the top-level re-exports of `fe_ui` and `fe_ui::testing`.
+
+## Public interface contract
+
+### Application lifecycle (`fe_ui::app`)
+
+* `App` trait: requires `fn update(&mut self, ui: &mut Ui<'_>)`, with optional defaults `on_close_requested(&mut self) -> bool`, `on_event(&mut self, event: &UiEvent)`, and `on_appearance_changed(&mut self, appearance: &Appearance)`.
+* `WindowOptions`: builder for `app_id`, `title`, `icon`, `size`, `min_size`, `max_size`, `kind` (`fe_display::WindowKind`), optional `theme` and `scale`, and `to_window_spec(scale)`.
+* `WindowCommand`: commands queued by `Ui` and executed by the runtime loop (`SetTitle`, `SetPointer`, `SetClipboard`, `RequestClipboard`, `SetState`, `Notify`, `OpenWindow(Box<WindowOptions>)`, `OpenPopup`, `OpenDialog`, `Close`).
+* `Proxy`: cloneable `Send + Sync` wake handle (`wake`, `has_pending_wake`, `take_wake`, `wake_count`) for background worker threads.
+* `run(app, options)` and `run_with_proxy(options, make_app)`: `fe-display` client event loop with shared-memory `WindowBuffer`, incremental damage redraw, and immediate appearance updates.
+* `load_system_fonts() -> FontSet`: loads IBM Plex fonts from `/usr/share/fonts/plex` when present.
+
+### Geometry, IDs, and layout (`fe_ui::geom`, `fe_ui::id`, `fe_ui::layout`)
+
+* `Id`: deterministic 64-bit FNV-1a widget identifier (`Id::NULL`, `Id::new`, `Id::with`, `Id::with_str`, `Id::with_index`, `Id::from_raw`, `Id::raw`).
+* Geometry: `Vec2`, `Size`, `Edges`, `Direction`, `MainAlign`, `CrossAlign`, `Length` (`Auto`, `Fixed`, `Fill`, `Fraction`), `Constraints`, plus re-exports `Color`, `Point`, `Rect`, `RectF`, `Region` from `fe-gfx`, and helpers `scale_rect`, `to_display_rect`, `from_display_rect`.
+* Layout primitives: `PanelSide` (`Left`, `Right`, `Top`, `Bottom`, `Center`), `StackLayout`, `GridSpec`, `ScrollState`, `SplitState`, `VirtualListRange::compute` (constant-time windowing for 100,000+ rows), and `LayoutCursor`.
+
+### Events, focus, and interaction (`fe_ui::event`, `fe_ui::context`)
+
+* `PointerButton`, `PointerState`, `KeyEvent`, `ScrollDelta`, `UiEvent` (with `UiEvent::from_display`), `InputState`, and `Response` (`id`, `rect`, `clicked`, `double_clicked`, `secondary_clicked`, `changed`, `hovered`, `pressed`, `focused`, `keyboard_focused`, `dragged`, `drag_delta`).
+* Re-exports from `fe-display` and `fe-abi`: `Appearance`, `KeyAction`, `Modifiers`, `PointerShape`, `Shortcut`, `WindowState`, and `fe_ui::key` (`fe_abi::input`).
+* `ThemeContext`: holds `Theme`, `scale` (1.0 to 2.0), `reduce_motion`, `clock_24h`, and `wallpaper`. Supports `from_appearance`, `from_config_str` (parses `appearance.conf` via `fe-util`), `apply_appearance`, `scaled_style`, and `motion_ms`.
+* `Style`: scoped visual overrides (`spacing`, `padding`, `radius`, `text_color`, `surface_color`, `border_color`, `enabled`).
+* `StateStore`: typed per-`Id` state storage (`get`, `get_mut`, `get_or_insert_with`, `remove`) plus focus and keyboard tab-order tracking (`focused`, `is_focused`, `is_keyboard_focused`, `request_focus`, `clear_focus`).
+* `Ui`: immediate-mode context providing theme accessors, layout containers (`row`, `row_with`, `column`, `column_with`, `panel`, `grid`, `scroll_area`, `split_pane`, `virtual_list`, `with_rect`), ID scoping (`make_id`, `push_id`), interaction (`interact`, `request_focus`, `shortcut`, `set_pointer`), custom drawing (`painter`, `measure_text`, `canvas`), repaint scheduling (`request_repaint`, `request_repaint_after`), clipboard, popup/dialog commands, and widget recording (`record_widget`).
+
+### Painting, damage, and text editing (`fe_ui::paint`, `fe_ui::text`)
+
+* `PaintCmd`, `PaintList`, and `Painter`: records flat vector primitives, rounded rectangles, crisp 1-pixel lines, shadows, focus rings, laid-out text, `fe-theme` line/app icons, `fe-image` bitmaps, and nested clips.
+* `DamageTracker::diff`: compares consecutive `PaintList` frames to compute minimal damaged pixel regions (`fe_gfx::Region`).
+* `render_paint_list`: software rasterizer using `fe-gfx::Canvas`, `fe-font`, and `fe-theme`, supporting both full redraws and clipped damage passes.
+* `EditBuffer`, `Selection`, and `CursorPos`: reusable UTF-8 editing buffer with char-boundary safety, word and line navigation, selection, and undo/redo (shared by input widgets and `textedit`, designed so Track 18 can upgrade the backing store to a rope or gap buffer up to 20 MB without API changes).
+
+### Widgets (`fe_ui::widgets`, owned by Track 19)
+
+Public widget option and result types: `ButtonStyle`, `LabelStyle`, `BadgeTone`, `ToastKind`, `TextFieldOptions`, `TableColumn`, `SortOrder`, `MenuItem`, `ChartSeries`, `FileChooserMode`, `FileChooserResult`, `MessageBoxButtons`, `MessageBoxResult`.
+
+`Ui` widget methods provided with working baseline implementations for Track 19 to expand: `label`, `label_styled`, `heading`, `section_title`, `caption`, `button`, `primary_button`, `danger_button`, `flat_button`, `button_styled`, `icon_button`, `checkbox`, `toggle`, `radio`, `segmented_control`, `slider`, `number_field`, `progress_bar`, `spinner`, `text_field`, `text_field_with`, `search_field`, `text_area`, `combo_box`, `list_item`, `sidebar_item`, `tabs`, `breadcrumbs`, `separator`, `card`, `collapsible`, `badge`, `status_bar`, `empty_state`, `tooltip`, `toast`, `image_view`, `line_chart`, `bar_meter`, `color_picker`, `table_header`, `menu_bar`, `context_menu`, `message_box`, and `file_chooser`.
+
+### Headless testing (`fe_ui::testing`)
+
+* `TestConfig`: configures logical width, height, display scale (1.0 to 2.0), `Theme` (or `ThemeId` and `Accent`), `reduce_motion`, and `FontSet`.
+* `TestSurface`: offscreen `fe-gfx::Surface` with pixel readback, `to_image`, `encode_png`, and `save_png(path)`.
+* `InputScript` and `TestStep`: deterministic script replay (`move_to`, `click_at`, `double_click_at`, `right_click_at`, `click_label`, `drag`, `scroll`, `type_text`, `press_key`, `shortcut`, `advance`, `resize`, `set_theme`, `set_scale`, `step`).
+* `TestApp<A: App>`: runs any application offscreen without a compositor, exposes `widgets()`, `labels()`, `find_by_label()`, `widget_rect()`, `focused_id()`, `last_damage()`, `last_commands()`, `repaint_after()`, `assert_damage_matches_full()`, `encode_png()`, and `save_png(path)`.
+
+## Remaining work for Tracks 18 and 19
+
+* **Track 18**: multi-window runtime, real compositor popup and dialog windows, kinetic scrolling, 20 MB rope or gap buffer internals for `EditBuffer`, richer layout sizing (flex distribution and intrinsic wrapping), performance profiling (update under 4 ms, 900 x 600 draw under 8 ms), and full `crates/fe-ui/README.md` tutorial.
+* **Track 19**: complete visual polish and interaction for every widget in `crates/fe-ui/src/widgets/`, popup menus with submenus, sortable and resizable tables, full color picker, real filesystem file chooser dialog, and the multi-page `gallery` example rendered in Core Light, Core Dark, and High contrast at scale 1.0 and 1.5.
