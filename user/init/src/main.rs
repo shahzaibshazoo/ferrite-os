@@ -1,4 +1,5 @@
-//! First process (pid 1) of Ferrite OS: mounts, first boot setup and service supervision.
+//! Ferrite OS pid 1 (`init`): mounts, first-boot setup, service supervision, and shutdown.
+
 #![no_std]
 #![cfg_attr(not(test), no_main)]
 #![forbid(unsafe_code)]
@@ -6,20 +7,20 @@
 
 extern crate alloc;
 
-#[cfg(test)]
-extern crate std;
-
 mod log;
 mod mount;
+mod setup;
 mod sys;
-
-use fe_ulib::prelude::*;
 
 fe_ulib::entry!(main);
 
 fn main() -> i32 {
-    let mut system = sys::RealSystem::live();
+    let mut sys = sys::RealSystem::live();
     let mut init_log = log::InitLog::new(true);
-    let _ = mount::mount_system(&mut system, mount::MountOptions::default(), &mut init_log);
+    let _mounts = mount::mount_system(&mut sys, mount::MountOptions::default(), &mut init_log);
+    setup::restore_clock(&mut sys, &mut init_log);
+    setup::ensure_user_database(&sys, &mut init_log);
+    let _ = setup::apply_setup_conf(&mut sys, &mut init_log);
+    let _ = setup::apply_system_settings(&mut sys, &mut init_log);
     0
 }
