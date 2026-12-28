@@ -706,6 +706,12 @@ fn processes_changing_at_once_lose_nothing() {
 fn a_session_starts_clean() {
     let root = Root::initialised("session");
     let me = fs::metadata(&root.dir).unwrap();
+    if me.uid() == 0 {
+        eprintln!(
+            "skipping a_session_starts_clean: running as uid 0 where uid 0 is already held by root"
+        );
+        return;
+    }
     let new = NewUser {
         uid: Some(me.uid()),
         ..NewUser::new("ada")
@@ -784,4 +790,53 @@ fn logs_and_last_logins() {
     root.db.record_login("../../etc/shadow", "x").unwrap();
     assert_eq!(root.db.last_login("../../etc/passwd"), None);
     assert!(root.text("etc/shadow").starts_with("root:"));
+}
+
+#[test]
+fn session_environment_and_fallbacks_work_under_any_uid() {
+    let root = Root::initialised("session-any");
+    let user = root.add("ada");
+    let session = root.db.session(&user, Some("../bad")).unwrap();
+    assert_eq!(session.var("TERM"), Some("xterm-256color"));
+    assert_eq!(session.shell(), "/bin/sh");
+    assert_eq!(session.directory(), root.file("home/ada").to_str().unwrap());
+    assert_eq!(session.groups(), [user.gid]);
+
+    let mut homeless = user.clone();
+    homeless.home = "/home/not-there".into();
+    homeless.shell = String::new();
+    let fallback = root.db.session(&homeless, Some("vt100")).unwrap();
+    assert_eq!(fallback.var("TERM"), Some("vt100"));
+    assert_eq!(fallback.directory(), "/");
+    assert_eq!(fallback.shell(), "/bin/sh");
+
+    // When running as root, spawning a session actually drops to the user's uid and gid.
+    let me = fs::metadata(&root.dir).unwrap();
+    if me.uid() == 0 {
+        let out = session.command("/usr/bin/env").output().unwrap();
+        assert!(out.status.success());
+        let mut lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                "HOME=/home/ada",
+                "LOGNAME=ada",
+                "PATH=/bin",
+                "SHELL=/bin/sh",
+                "TERM=xterm-256color",
+                "USER=ada",
+            ]
+        );
+        let out = session
+            .shell_command()
+            .args(["-c", "echo $0; pwd; id -u; id -g"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("-sh\n{}\n{}\n{}\n", session.directory(), user.uid, user.gid)
+        );
+    }
 }

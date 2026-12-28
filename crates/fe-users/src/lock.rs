@@ -84,7 +84,9 @@ impl Lock {
             .create_new(true)
             .mode(0o600)
             .open(&prepared)?;
-        let written = file.write_all(token.as_bytes());
+        let written = file
+            .write_all(token.as_bytes())
+            .and_then(|()| fs::set_permissions(&prepared, fs::Permissions::from_mode(0o600)));
         drop(file);
         let deadline = Instant::now() + wait;
         let result = written.map_err(Error::Io).and_then(|()| {

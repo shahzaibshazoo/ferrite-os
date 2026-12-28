@@ -57,13 +57,24 @@ impl Database {
             }
         }
         let time = DateTime::from_unix_nanos(SystemTime::now().unix_nanos()).format("%F %T");
-        let line = format!("{time} UTC {program}: {}\n", printable(message));
+        let line = format!(
+            "{time} UTC {}: {}\n",
+            printable(program),
+            printable(message)
+        );
         let mut out = fs::OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
             .custom_flags(open::NOFOLLOW)
             .open(&file)?;
+        let meta = out.metadata()?;
+        if !meta.is_file() {
+            return Err(crate::Error::Insecure);
+        }
+        if meta.mode() != 0o600 {
+            let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+        }
         // One write, so that lines of different programs do not mix.
         out.write_all(line.as_bytes())?;
         Ok(())
