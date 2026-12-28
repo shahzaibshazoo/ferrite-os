@@ -812,8 +812,11 @@ fn proc_status_matches_live_uid(status: &str, uid: u32) -> bool {
     matches_uid && !zombie
 }
 
+/// Account names reserved for system entries created by [`Database::init`].
+const RESERVED_USER_NAMES: [&str; 3] = ["root", "admin", "video"];
+
 fn validate_new_user(new: &NewUser) -> Result<()> {
-    if !valid_name(new.name) {
+    if !valid_name(new.name) || RESERVED_USER_NAMES.contains(&new.name) {
         return Err(Error::InvalidName);
     }
     if !valid_full_name(new.full_name) {

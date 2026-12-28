@@ -28,8 +28,10 @@ const LANES: u32 = 1;
 const SALT_LEN: usize = 16;
 const HASH_LEN: usize = 32;
 
-// Limits on what is read from the file, so that a damaged or hostile entry
-// cannot use up the memory or the processor.
+// Limits on what is read from the file or accepted as a precomputed hash,
+// so that neither a weak nor an overly expensive entry is accepted.
+const MIN_MEMORY_KIB: u32 = 8192;
+const MIN_PASSES: u32 = 2;
 const MAX_MEMORY_KIB: u32 = 64 * 1024;
 const MAX_PASSES: u32 = 8;
 const MAX_LANES: u32 = 4;
@@ -78,8 +80,8 @@ fn parse(text: &str) -> Option<Stored> {
     let lanes = number(params.next()?, "p=")?;
     if params.next().is_some()
         || !(1..=MAX_LANES).contains(&lanes)
-        || !(8 * lanes..=MAX_MEMORY_KIB).contains(&memory)
-        || !(1..=MAX_PASSES).contains(&passes)
+        || !(MIN_MEMORY_KIB.max(8 * lanes)..=MAX_MEMORY_KIB).contains(&memory)
+        || !(MIN_PASSES..=MAX_PASSES).contains(&passes)
     {
         return None;
     }
@@ -459,5 +461,26 @@ mod tests {
         assert!(of("tulip-anvil") >= Strength::Fair);
         assert!(of("Tg7#kq9!Lm2z") >= Strength::Good);
         assert_eq!(of("seven copper kettles on a wire"), Strength::Strong);
+    }
+
+    #[test]
+    fn validate_password_hash_rejects_weak_cost_parameters() {
+        for weak in [
+            "$argon2id$v=19$m=8,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=8,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=4096,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=8192,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=19456,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        ] {
+            assert_eq!(
+                validate_password_hash(weak),
+                Err(Error::InvalidField("password hash")),
+                "{weak}"
+            );
+            assert!(!usable_hash(weak), "{weak}");
+        }
+        let at_floor =
+            "$argon2id$v=19$m=8192,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+        assert_eq!(validate_password_hash(at_floor), Ok(()));
     }
 }

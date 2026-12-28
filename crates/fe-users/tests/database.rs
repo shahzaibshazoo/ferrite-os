@@ -208,8 +208,9 @@ fn bad_requests_change_nothing() {
     assert_eq!(try_add(NewUser::new("Bob")), Err(Error::InvalidName));
     assert_eq!(try_add(NewUser::new("../bob")), Err(Error::InvalidName));
     assert_eq!(try_add(NewUser::new("ada")), Err(Error::Exists));
-    assert_eq!(try_add(NewUser::new("root")), Err(Error::Exists));
-    assert_eq!(try_add(NewUser::new("video")), Err(Error::Exists));
+    assert_eq!(try_add(NewUser::new("root")), Err(Error::InvalidName));
+    assert_eq!(try_add(NewUser::new("admin")), Err(Error::InvalidName));
+    assert_eq!(try_add(NewUser::new("video")), Err(Error::InvalidName));
     assert_eq!(
         try_add(NewUser {
             full_name: "x:0:0",
@@ -936,6 +937,7 @@ fn add_user_with_hash_and_set_password_hash_validate_and_authenticate() {
         "plaintext",
         "$argon2i$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
         "$argon2id$v=19$m=999999,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        "$argon2id$v=19$m=8,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
         "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc:extra",
         "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc\n",
         "$argon2id$v=19$m=19456,t=2,p=1$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
@@ -1274,4 +1276,29 @@ fn session_falls_back_to_root_when_ancestor_is_0700() {
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
     let usable = db.session(&ada, None).unwrap();
     assert_eq!(usable.directory(), ada_home.to_str().unwrap());
+}
+
+#[test]
+fn reserved_usernames_are_rejected_before_init() {
+    let root = Root::new("reserved-before-init");
+    fs::create_dir_all(root.file("etc")).unwrap();
+    fs::create_dir_all(root.file("home")).unwrap();
+    let reference =
+        "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+    for name in ["root", "admin", "video"] {
+        assert_eq!(
+            root.db.add_user(&NewUser::new(name)).err(),
+            Some(Error::InvalidName),
+            "add_user({name})"
+        );
+        assert_eq!(
+            root.db
+                .add_user_with_hash(&NewUser::new(name), reference)
+                .err(),
+            Some(Error::InvalidName),
+            "add_user_with_hash({name})"
+        );
+    }
+    assert!(root.db.users().unwrap().is_empty());
+    assert!(root.db.groups().unwrap().is_empty());
 }
