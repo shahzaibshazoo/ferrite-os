@@ -17,7 +17,7 @@ const MS: u64 = 1_000_000;
 
 pub fn run() {
     crate::panic::set_wait(0);
-    let tests: [(&str, fn()); 25] = [
+    let tests: [(&str, fn()); 26] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),
         ("device memory is aligned and uncached", device_memory),
@@ -63,6 +63,10 @@ pub fn run() {
         (
             "screen mode change rejects mapped buffers and firmware failures",
             screen_mode_change,
+        ),
+        (
+            "clock governor tracks busiest core instead of sum",
+            governor_load,
         ),
     ];
     let mut n = 0;
@@ -1347,4 +1351,8 @@ fn entropy_hashes_outside_lock() {
 
 fn screen_mode_change() {
     crate::dev::screen::selftest_mode_change();
+}
+
+fn governor_load() {
+    crate::dev::board::selftest_governor_load();
 }
