@@ -25,11 +25,50 @@ struct TestRoot {
     host_gid: u32,
 }
 
+fn ancestors_traversable(path: &Path) -> bool {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return false;
+        };
+        cwd.join(path)
+    };
+    let mut probe = abs.as_path();
+    while !probe.exists() {
+        let Some(up) = probe.parent() else {
+            return false;
+        };
+        probe = up;
+    }
+    let Ok(canonical) = fs::canonicalize(probe) else {
+        return false;
+    };
+    let mut cur = canonical.as_path();
+    loop {
+        let Ok(meta) = fs::metadata(cur) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.mode() & 0o001 == 0 {
+            return false;
+        }
+        match cur.parent() {
+            Some(up) if up != cur => cur = up,
+            _ => return true,
+        }
+    }
+}
+
 impl TestRoot {
     fn new(name: &str) -> TestRoot {
-        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+        let candidate = std::env::var_os("CARGO_TARGET_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")));
+        let base = if ancestors_traversable(&candidate) {
+            candidate
+        } else {
+            std::env::temp_dir()
+        };
         let dir = base.join(format!(
             "accounts-int-{name}-{}-{:08x}",
             std::process::id(),

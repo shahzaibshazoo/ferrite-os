@@ -17,11 +17,50 @@ struct Root {
     db: Database,
 }
 
+fn ancestors_traversable(path: &Path) -> bool {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return false;
+        };
+        cwd.join(path)
+    };
+    let mut probe = abs.as_path();
+    while !probe.exists() {
+        let Some(up) = probe.parent() else {
+            return false;
+        };
+        probe = up;
+    }
+    let Ok(canonical) = fs::canonicalize(probe) else {
+        return false;
+    };
+    let mut cur = canonical.as_path();
+    loop {
+        let Ok(meta) = fs::metadata(cur) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.mode() & 0o001 == 0 {
+            return false;
+        }
+        match cur.parent() {
+            Some(up) if up != cur => cur = up,
+            _ => return true,
+        }
+    }
+}
+
 impl Root {
     fn new(name: &str) -> Root {
-        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+        let candidate = std::env::var_os("CARGO_TARGET_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")));
+        let base = if ancestors_traversable(&candidate) {
+            candidate
+        } else {
+            std::env::temp_dir()
+        };
         let dir = base.join(format!("fe-users-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -1206,4 +1245,33 @@ fn removing_home_with_readonly_subdirs_and_symlinks_succeeds() {
 
     assert!(!root.dir.join("home/ada").exists());
     assert_eq!(fs::read_to_string(&outside).unwrap(), "intact");
+}
+
+#[test]
+fn session_falls_back_to_root_when_ancestor_is_0700() {
+    let root = Root::initialised("session-ancestor-0700");
+    let locked = root.dir.join("locked_parent");
+    let nested = locked.join("sysroot");
+    fs::create_dir_all(&nested).unwrap();
+    let db = Database::at(nested.to_str().unwrap());
+    db.init().unwrap();
+    let ada = db
+        .add_user(&NewUser {
+            uid: Some(2000),
+            ..NewUser::new("ada")
+        })
+        .unwrap()
+        .user;
+    let ada_home = nested.join("home/ada");
+    // Leaf directory itself is traversable by everyone, while an ancestor is 0700.
+    fs::set_permissions(&ada_home, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let session = db.session(&ada, None).unwrap();
+    assert_eq!(session.directory(), "/");
+
+    // Once the ancestor grants execute permission, the home directory is usable.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    let usable = db.session(&ada, None).unwrap();
+    assert_eq!(usable.directory(), ada_home.to_str().unwrap());
 }
