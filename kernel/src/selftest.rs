@@ -17,7 +17,7 @@ const MS: u64 = 1_000_000;
 
 pub fn run() {
     crate::panic::set_wait(0);
-    let tests: [(&str, fn()); 24] = [
+    let tests: [(&str, fn()); 25] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),
         ("device memory is aligned and uncached", device_memory),
@@ -59,6 +59,10 @@ pub fn run() {
         (
             "add_entropy hashes outside the key lock",
             entropy_hashes_outside_lock,
+        ),
+        (
+            "screen mode change rejects mapped buffers and firmware failures",
+            screen_mode_change,
         ),
     ];
     let mut n = 0;
@@ -1339,4 +1343,8 @@ fn entropy_hashes_outside_lock() {
         got_fills >= 100,
         "only {got_fills} fills ran during 4x512 KiB add_entropy (key lock held while hashing)"
     );
+}
+
+fn screen_mode_change() {
+    crate::dev::screen::selftest_mode_change();
 }
