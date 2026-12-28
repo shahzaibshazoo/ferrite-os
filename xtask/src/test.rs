@@ -840,7 +840,33 @@ pub fn run_scp_roundtrip(
     Ok(actual_hash)
 }
 
-fn run_command_with_timeout(
+/// Maximum captured bytes per child stream in [`run_command_with_timeout`].
+const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    limit: usize,
+) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let avail = limit.saturating_sub(out.len());
+                    if avail > 0 {
+                        out.extend_from_slice(&chunk[..n.min(avail)]);
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Runs a host child command with a hard timeout while draining stdout and stderr concurrently.
+pub fn run_command_with_timeout(
     mut cmd: ProcessCommand,
     label: &str,
     timeout: Duration,
@@ -853,28 +879,24 @@ fn run_command_with_timeout(
         reason: format!("failed to spawn {label}: {e}"),
     })?;
 
+    let stdout_handle = child
+        .stdout
+        .take()
+        .map(|r| spawn_bounded_reader(r, MAX_COMMAND_OUTPUT_BYTES));
+    let stderr_handle = child
+        .stderr
+        .take()
+        .map(|r| spawn_bounded_reader(r, MAX_COMMAND_OUTPUT_BYTES));
+
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child.wait_with_output().map_err(|e| XtaskError::Process {
-                    program: label.to_string(),
-                    reason: format!("failed collecting {label} output: {e}"),
-                })?;
-                if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    return Err(XtaskError::Process {
-                        program: label.to_string(),
-                        reason: format!("exited with {}: {stderr}", out.status),
-                    });
-                }
-                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
-            }
+            Ok(Some(status)) => break Ok(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(XtaskError::Process {
+                    break Err(XtaskError::Process {
                         program: label.to_string(),
                         reason: format!("timed out after {:.1}s", timeout.as_secs_f64()),
                     });
@@ -884,10 +906,27 @@ fn run_command_with_timeout(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(XtaskError::io(label, e));
+                break Err(XtaskError::io(label, e));
             }
         }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    let status = status?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        return Err(XtaskError::Process {
+            program: label.to_string(),
+            reason: format!("exited with {status}: {stderr}"),
+        });
     }
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
 /// Computes the lowercase hex SHA-256 digest of `data` (FIPS 180-4, pure Rust).

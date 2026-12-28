@@ -26,8 +26,8 @@ use xtask::run::{
     resolve_qemu_binary, unique_qmp_socket_path, validate_screenshot_bytes,
 };
 use xtask::test::{
-    SerialCredentials, format_test_list, run_boot_check, run_login_sequence, run_persist_sequence,
-    run_screenshot_sequence, wait_for_ssh_banner,
+    SerialCredentials, format_test_list, run_boot_check, run_command_with_timeout,
+    run_login_sequence, run_persist_sequence, run_screenshot_sequence, wait_for_ssh_banner,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -177,6 +177,17 @@ fn mock_guest_helper() {
             let _ = writeln!(out, "[    0.050000] kernel panic: framebuffer init failed");
             let _ = out.flush();
             thread::sleep(Duration::from_secs(5));
+        }
+        "large_output" => {
+            let chunk = vec![b'A'; 4096];
+            let err_chunk = vec![b'E'; 4096];
+            let mut err = std::io::stderr();
+            for _ in 0..48 {
+                let _ = out.write_all(&chunk);
+                let _ = err.write_all(&err_chunk);
+            }
+            let _ = out.flush();
+            let _ = err.flush();
         }
         _ => {}
     }
@@ -732,4 +743,27 @@ fn screenshot_sequence_detects_panic_during_settle_before_qmp() {
     );
     let _ = session.kill_and_reap();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_command_with_timeout_drains_large_stdout_and_stderr_without_deadlock() {
+    let exe = env::current_exe().expect("current test executable");
+    let mut cmd = ProcessCommand::new(exe);
+    cmd.args([
+        "--exact",
+        "mock_guest_helper",
+        "--ignored",
+        "--nocapture",
+        "--quiet",
+    ]);
+    cmd.env("FERRITE_MOCK_GUEST_MODE", "large_output");
+
+    let output = run_command_with_timeout(cmd, "large-output-mock", Duration::from_secs(2))
+        .expect("large output command must complete without pipe deadlock");
+    assert!(
+        output.len() >= 192 * 1024,
+        "expected at least 192 KiB stdout, got {} bytes",
+        output.len()
+    );
+    assert!(output.contains("AAAA"));
 }
