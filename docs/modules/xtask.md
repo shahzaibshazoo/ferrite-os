@@ -71,14 +71,21 @@ Format: plain UTF-8 `key = value` lines with `#` comments parsed by `fe-util::co
 
 | Key | Required | Default | Validation and semantics |
 |---|---|---|---|
-| `user` | Yes | None | Primary administrator username matching `[a-z][a-z0-9_-]{0,31}` and not `root` |
+| `user` | Yes | None | Primary administrator username matching `[a-z][a-z0-9_-]{0,31}` and not a reserved system user or group name created by `fe_users::Database::init` (`root`, `admin`, `video`) |
 | `password_hash` | One of `password_hash`, `password` or `ssh_key` | None | Argon2id PHC string `$argon2id$v=19$m=<mem>,t=<passes>,p=<lanes>$<salt>$<hash>` within `fe-users` bounds (`p` in `1..=4`, `m` in `8*p..=65536`, `t` in `1..=8`, unpadded base64 salt 8..=64 B and hash 16..=64 B) |
 | `password` | Never written by `xtask` | None | Accepted only when `init` parses hand-authored files (8 chars to 512 bytes, no control chars, mutually exclusive with `password_hash`). `xtask` rejects writing plaintext passwords |
-| `ssh_key` | One of `password_hash`, `password` or `ssh_key` | None | Single-line OpenSSH public key (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp*`, `sk-*`, max 4096 bytes) installed to `/home/<user>/.ssh/authorized_keys` (dir `0700`, file `0600`) |
+| `ssh_key` | One of `password_hash`, `password` or `ssh_key` | None | Single-line OpenSSH public key accepted by `fe-ssh` (`ssh-ed25519` with 32-byte key, `ecdsa-sha2-nistp256` with `nistp256` curve and 65-byte uncompressed `0x04` point, or `ssh-rsa` with odd exponent >= 3 and 2048 to 8192 bit modulus, max 4096 bytes) installed to `/home/<user>/.ssh/authorized_keys` (dir `0700`, file `0600`) |
 | `hostname` | No | `ferrite` | RFC 1123 label, 1 to 63 ASCII letters, digits or hyphens, cannot start or end with `-`, written to `/etc/ferrite.conf` |
 | `timezone` | No | `UTC` | Valid IANA zone accepted by `fe_util::tz::TimeZone::find`, written to `/etc/ferrite.conf` |
 | `keyboard` | No | `us` | Layout matching `[a-z][a-z0-9_-]{0,31}`, written to `/etc/ferrite.conf` |
 | `theme` | No | `core-light` | One of `core-light`, `core-dark`, `basalt`, `paper`, `moss`, `high-contrast` (normalized to lowercase hyphenated id), written to `/home/<user>/.config/appearance.conf` |
+
+`ImageConfig` and `xtask image` password prompting contract:
+
+* Whenever `--user` is supplied without `--password-hash`, `image::parse_args` sets `ImageConfig::prompt_password = true`, even when `--ssh-key` is also provided. That ensures the initial administrator account gets a password and `sudo` works on the board.
+* To write a key-only `/boot/setup.conf` without prompting for a password, pass `--no-password` together with `--ssh-key` (`ImageConfig::prompt_password = false`). In that mode `sudo` cannot authenticate until a password is set.
+* `--no-password` requires `--ssh-key` and is rejected when combined with `--password` or `--password-hash`.
+* Reserved usernames created by `fe_users::Database::init` (`root`, `admin`, `video`) are rejected by `valid_username` and `SetupConf::validate`.
 
 First-boot lifecycle in `user/init`:
 
@@ -98,7 +105,7 @@ Host build outputs live in `$CARGO_TARGET_DIR`: `kernel8.img`, `system.img`, and
 
 * Track 15 (`build.rs`, `image.rs`, `flash.rs`, `update.rs`, `assets/`):
   * `build`: compile kernel and user programs in release mode, convert kernel ELF to `kernel8.img` with a small pure-Rust ELF reader, strip and validate user ELFs (entry point, no W^X segments, no Cortex-A72 crypto extension encodings), collect applet lists via `--list` (adding `--list` to `accounts`), and pack `system.img` with `fe-vfs::romfs::build`
-  * `image`: create sparse MBR `ferrite.img` via `fe-fat` and `fe-ext2`, populate firmware, `config.txt`, `kernel8.img`, `system.img` and optional `/boot/setup.conf` (prompting without echo and hashing with argon2id when `--password` is needed), and verify with `fsck.vfat -n`, `e2fsck -fn`, `sfdisk -l` and `mdir`
+  * `image`: create sparse MBR `ferrite.img` via `fe-fat` and `fe-ext2`, populate firmware, `config.txt`, `kernel8.img`, `system.img` and optional `/boot/setup.conf` (prompting without echo and hashing with argon2id whenever `ImageConfig::prompt_password` is true (default with `--user` unless `--password-hash` or `--ssh-key --no-password` is given)), and verify with `fsck.vfat -n`, `e2fsck -fn`, `sfdisk -l` and `mdir`
   * `flash`: inspect removable USB/MMC device model, serial, size and partitions, reject root/build disks and disks above 256 GB, require typing the serial number, write and verify by reading back, support `--dry-run`
   * `update`: upload `kernel8.img` and `system.img` over SFTP to `/tmp`, verify checksums, move into `/boot` via `sudo` keeping `.prev` backups, and reboot
 * Track 16 (`run.rs`, `test.rs`):

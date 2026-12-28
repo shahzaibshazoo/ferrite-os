@@ -48,6 +48,13 @@ pub const VALID_THEMES: &[&str] = &[
     "high-contrast",
 ];
 
+/// Built-in user and system group names created by `fe_users::Database::init`.
+///
+/// These names cannot be used for the initial administrator account because
+/// `Database::add_user` creates a primary group matching the username and
+/// fails with `Exists` on any pre-existing system user or group.
+pub const RESERVED_USERNAMES: &[&str] = &["root", "admin", "video"];
+
 /// Recognized keys in `/boot/setup.conf`.
 pub const SETUP_CONF_KEYS: &[&str] = &[
     "user",
@@ -60,15 +67,17 @@ pub const SETUP_CONF_KEYS: &[&str] = &[
     "theme",
 ];
 
-/// Supported OpenSSH public key algorithm prefixes for `ssh_key`.
-const SSH_KEY_TYPES: &[&str] = &[
-    "ssh-ed25519",
-    "ssh-rsa",
-    "ecdsa-sha2-nistp256",
-    "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp521",
-    "sk-ssh-ed25519@openssh.com",
-    "sk-ecdsa-sha2-nistp256@openssh.com",
+/// Supported OpenSSH public key algorithm prefixes matching `fe-ssh`.
+const SSH_KEY_TYPES: &[&str] = &["ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa"];
+
+/// RSA public key modulus bit length bounds matching `fe-ssh`.
+const RSA_MIN_BITS: usize = 2048;
+const RSA_MAX_BITS: usize = 8192;
+
+/// Prime field modulus `p` for NIST P-256 in big-endian byte order.
+const P256_FIELD_PRIME: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 
 /// Minimum plaintext password length in characters (matches `fe-users`).
@@ -263,7 +272,7 @@ impl DisplayResolution {
 /// to `/boot/setup.conf.done` and removes `/boot/setup.conf`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SetupConf {
-    /// Primary administrator username (`[a-z][a-z0-9_-]{0,31}`, not `"root"`).
+    /// Primary administrator username (`[a-z][a-z0-9_-]{0,31}`, not in [`RESERVED_USERNAMES`]).
     pub user: String,
     /// Argon2id PHC hash (`$argon2id$v=19$m=...,t=...,p=...$salt$hash`).
     pub password_hash: Option<String>,
@@ -383,10 +392,14 @@ impl SetupConf {
 
     /// Validates all fields for reading by `init` (allows `password_hash`, `password`, or `ssh_key`).
     pub fn validate(&self) -> Result<(), XtaskError> {
+        self.validate_inner(true)
+    }
+
+    fn validate_inner(&self, require_auth: bool) -> Result<(), XtaskError> {
         if !valid_username(&self.user) {
             return Err(XtaskError::config(
                 "setup.conf user",
-                "must match [a-z][a-z0-9_-]{0,31} and cannot be root",
+                "must match [a-z][a-z0-9_-]{0,31} and cannot be a reserved name (root, admin, video)",
             ));
         }
         if self.password_hash.is_some() && self.password.is_some() {
@@ -416,10 +429,14 @@ impl SetupConf {
         {
             return Err(XtaskError::config(
                 "setup.conf ssh_key",
-                "invalid single-line OpenSSH public key",
+                "invalid OpenSSH public key, expected ssh-ed25519, ecdsa-sha2-nistp256 or 2048 to 8192 bit ssh-rsa",
             ));
         }
-        if self.password_hash.is_none() && self.password.is_none() && self.ssh_key.is_none() {
+        if require_auth
+            && self.password_hash.is_none()
+            && self.password.is_none()
+            && self.ssh_key.is_none()
+        {
             return Err(XtaskError::config(
                 "setup.conf",
                 "at least one of password_hash or ssh_key is required",
@@ -527,6 +544,10 @@ pub struct ImageConfig {
     /// Optional first-boot configuration written to `/boot/setup.conf`.
     pub setup: Option<SetupConf>,
     /// Prompt on the terminal without echo to hash a password into `setup`.
+    ///
+    /// Set by default whenever `--user` is given without `--password-hash`
+    /// (including with `--ssh-key` so `sudo` works on the board), unless
+    /// `--no-password` is explicitly passed alongside `--ssh-key`.
     pub prompt_password: bool,
     /// Whether to write a sparse image file when supported by the host OS.
     pub sparse: bool,
@@ -585,12 +606,7 @@ impl ImageConfig {
                         "xtask never writes plaintext passwords",
                     ));
                 }
-                if !valid_username(&setup.user) {
-                    return Err(XtaskError::config(
-                        "setup.conf user",
-                        "must match [a-z][a-z0-9_-]{0,31} and cannot be root",
-                    ));
-                }
+                setup.validate_inner(false)?;
             } else {
                 setup.validate_for_write()?;
             }
@@ -631,9 +647,11 @@ pub fn parse_byte_size(text: &str) -> Result<u64, XtaskError> {
         .ok_or_else(|| XtaskError::config("size", "size overflows 64 bits"))
 }
 
-/// Checks whether a username matches `fe-users` rules and is not `"root"`.
+/// Checks whether a username matches `fe-users` rules and is not a reserved
+/// system account or group name created by `fe_users::Database::init`
+/// (`root`, `admin`, `video`).
 pub fn valid_username(name: &str) -> bool {
-    if name == "root" || name.is_empty() || name.len() > 32 {
+    if RESERVED_USERNAMES.contains(&name) || name.is_empty() || name.len() > 32 {
         return false;
     }
     let mut bytes = name.bytes();
@@ -727,7 +745,8 @@ pub fn valid_argon2id_phc(text: &str) -> bool {
         && (MIN_ARGON2_HASH_BYTES..=MAX_ARGON2_RAW_BYTES).contains(&hash_len)
 }
 
-/// Validates a single-line OpenSSH public key (`<type> <base64> [comment]`).
+/// Validates a single-line OpenSSH public key (`<type> <base64> [comment]`)
+/// matching the key types and wire structure accepted by `fe-ssh`.
 pub fn valid_ssh_public_key(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty()
@@ -737,13 +756,110 @@ pub fn valid_ssh_public_key(text: &str) -> bool {
         return false;
     }
     let mut parts = trimmed.split_whitespace();
-    let (Some(kind), Some(blob)) = (parts.next(), parts.next()) else {
+    let (Some(kind), Some(blob_b64)) = (parts.next(), parts.next()) else {
         return false;
     };
     if !SSH_KEY_TYPES.contains(&kind) {
         return false;
     }
-    decoded_base64_len(blob, true).is_some_and(|n| n >= 16)
+    let Some(blob) = decode_base64(blob_b64, true) else {
+        return false;
+    };
+    valid_ssh_key_blob(kind, &blob)
+}
+
+struct SshWireReader<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> SshWireReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data }
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let (head, tail) = self.data.split_at_checked(4)?;
+        self.data = tail;
+        let bytes: [u8; 4] = head.try_into().ok()?;
+        Some(u32::from_be_bytes(bytes))
+    }
+
+    fn read_string(&mut self) -> Option<&'a [u8]> {
+        let len = usize::try_from(self.read_u32()?).ok()?;
+        let (head, tail) = self.data.split_at_checked(len)?;
+        self.data = tail;
+        Some(head)
+    }
+
+    /// Reads a non-negative RFC 4251 mpint and strips leading zero bytes.
+    fn read_mpint(&mut self) -> Option<&'a [u8]> {
+        let mut raw = self.read_string()?;
+        if raw.first().is_some_and(|b| b & 0x80 != 0) {
+            return None;
+        }
+        while let Some((0, rest)) = raw.split_first() {
+            raw = rest;
+        }
+        Some(raw)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+}
+
+fn valid_ssh_key_blob(expected_kind: &str, blob: &[u8]) -> bool {
+    let mut reader = SshWireReader::new(blob);
+    let Some(inner_kind) = reader.read_string() else {
+        return false;
+    };
+    if inner_kind != expected_kind.as_bytes() {
+        return false;
+    }
+    let ok = match expected_kind {
+        "ssh-ed25519" => reader.read_string().is_some_and(|key| key.len() == 32),
+        "ecdsa-sha2-nistp256" => {
+            let curve_ok = reader.read_string() == Some(b"nistp256".as_slice());
+            let point_ok = reader
+                .read_string()
+                .is_some_and(valid_p256_uncompressed_point);
+            curve_ok && point_ok
+        }
+        "ssh-rsa" => {
+            let (Some(e), Some(n)) = (reader.read_mpint(), reader.read_mpint()) else {
+                return false;
+            };
+            valid_rsa_params(e, n)
+        }
+        _ => false,
+    };
+    ok && reader.is_empty()
+}
+
+fn valid_p256_uncompressed_point(point: &[u8]) -> bool {
+    if point.len() != 65 || point[0] != 0x04 {
+        return false;
+    }
+    let x = &point[1..33];
+    let y = &point[33..65];
+    if x.iter().all(|&b| b == 0) && y.iter().all(|&b| b == 0) {
+        return false;
+    }
+    x < P256_FIELD_PRIME.as_slice() && y < P256_FIELD_PRIME.as_slice()
+}
+
+fn valid_rsa_params(e: &[u8], n: &[u8]) -> bool {
+    if e.is_empty() || e.len() > 8 {
+        return false;
+    }
+    let e_val = e.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+    if e_val < 3 || e_val.is_multiple_of(2) {
+        return false;
+    }
+    let bits = n
+        .first()
+        .map_or(0, |top| n.len() * 8 - top.leading_zeros() as usize);
+    (RSA_MIN_BITS..=RSA_MAX_BITS).contains(&bits)
 }
 
 fn parse_u32_param(field: &str, prefix: &str) -> Option<u32> {
@@ -765,8 +881,8 @@ fn b64_digit(b: u8) -> Option<u8> {
     }
 }
 
-/// Validates standard base64 and returns the decoded byte count.
-fn decoded_base64_len(text: &str, allow_padding: bool) -> Option<usize> {
+/// Decodes strict standard base64, rejecting invalid padding or non-zero trailing bits.
+fn decode_base64(text: &str, allow_padding: bool) -> Option<Vec<u8>> {
     if text.is_empty() {
         return None;
     }
@@ -784,7 +900,7 @@ fn decoded_base64_len(text: &str, allow_padding: bool) -> Option<usize> {
         0
     };
     let core = &bytes[..bytes.len() - pad];
-    if core.is_empty() || !core.iter().all(|&b| b64_digit(b).is_some()) {
+    if core.is_empty() {
         return None;
     }
     let rem = core.len() % 4;
@@ -794,18 +910,6 @@ fn decoded_base64_len(text: &str, allow_padding: bool) -> Option<usize> {
     if pad > 0 && rem + pad != 4 {
         return None;
     }
-    // Check canonical zero trailing bits in the final base64 character.
-    if rem == 2 {
-        let last = b64_digit(*core.last()?)?;
-        if last & 0x0F != 0 {
-            return None;
-        }
-    } else if rem == 3 {
-        let last = b64_digit(*core.last()?)?;
-        if last & 0x03 != 0 {
-            return None;
-        }
-    }
     let full_groups = core.len() / 4;
     let tail = match rem {
         0 => 0,
@@ -813,7 +917,45 @@ fn decoded_base64_len(text: &str, allow_padding: bool) -> Option<usize> {
         3 => 2,
         _ => return None,
     };
-    Some(full_groups * 3 + tail)
+    let mut out = Vec::with_capacity(full_groups * 3 + tail);
+    let (chunks, remainder) = core.as_chunks::<4>();
+    for chunk in chunks {
+        let d0 = b64_digit(chunk[0])?;
+        let d1 = b64_digit(chunk[1])?;
+        let d2 = b64_digit(chunk[2])?;
+        let d3 = b64_digit(chunk[3])?;
+        out.push((d0 << 2) | (d1 >> 4));
+        out.push(((d1 & 0x0F) << 4) | (d2 >> 2));
+        out.push(((d2 & 0x03) << 6) | d3);
+    }
+    match remainder {
+        [] => {}
+        [c0, c1] => {
+            let d0 = b64_digit(*c0)?;
+            let d1 = b64_digit(*c1)?;
+            if d1 & 0x0F != 0 {
+                return None;
+            }
+            out.push((d0 << 2) | (d1 >> 4));
+        }
+        [c0, c1, c2] => {
+            let d0 = b64_digit(*c0)?;
+            let d1 = b64_digit(*c1)?;
+            let d2 = b64_digit(*c2)?;
+            if d2 & 0x03 != 0 {
+                return None;
+            }
+            out.push((d0 << 2) | (d1 >> 4));
+            out.push(((d1 & 0x0F) << 4) | (d2 >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Validates standard base64 and returns the decoded byte count.
+fn decoded_base64_len(text: &str, allow_padding: bool) -> Option<usize> {
+    decode_base64(text, allow_padding).map(|v| v.len())
 }
 
 #[cfg(test)]
@@ -957,5 +1099,262 @@ mod tests {
             DisplayResolution::Fhd1080
         );
         assert!(DisplayResolution::parse("800x600").is_err());
+    }
+
+    fn test_put_string(out: &mut Vec<u8>, data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(data);
+    }
+
+    fn test_put_mpint(out: &mut Vec<u8>, mut data: &[u8]) {
+        while let Some((0, rest)) = data.split_first() {
+            data = rest;
+        }
+        let pad = data.first().is_some_and(|b| b & 0x80 != 0);
+        let len = data.len() + usize::from(pad);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+        if pad {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+    }
+
+    fn test_b64_encode(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let mut v = 0u32;
+            for (i, &b) in chunk.iter().enumerate() {
+                v |= u32::from(b) << (16 - 8 * i);
+            }
+            let chars = chunk.len() + 1;
+            for i in 0..4 {
+                if i < chars {
+                    out.push(TABLE[((v >> (18 - 6 * i)) & 0x3F) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    fn make_rsa_key_line(
+        outer: &str,
+        inner: &str,
+        e: &[u8],
+        mod_bits: usize,
+        extra: &[u8],
+    ) -> String {
+        let mut n = vec![0u8; mod_bits.div_ceil(8)];
+        let top_bit = (mod_bits - 1) % 8;
+        n[0] = 1u8 << top_bit;
+        if let Some(last) = n.last_mut() {
+            *last |= 1;
+        }
+        let mut blob = Vec::new();
+        test_put_string(&mut blob, inner.as_bytes());
+        test_put_mpint(&mut blob, e);
+        test_put_mpint(&mut blob, &n);
+        blob.extend_from_slice(extra);
+        format!("{outer} {} rsa-test", test_b64_encode(&blob))
+    }
+
+    fn make_ed25519_key_line(outer: &str, inner: &str, key_bytes: &[u8], extra: &[u8]) -> String {
+        let mut blob = Vec::new();
+        test_put_string(&mut blob, inner.as_bytes());
+        test_put_string(&mut blob, key_bytes);
+        blob.extend_from_slice(extra);
+        format!("{outer} {} ed-test", test_b64_encode(&blob))
+    }
+
+    fn make_ecdsa_key_line(
+        outer: &str,
+        inner: &str,
+        curve: &str,
+        point: &[u8],
+        extra: &[u8],
+    ) -> String {
+        let mut blob = Vec::new();
+        test_put_string(&mut blob, inner.as_bytes());
+        test_put_string(&mut blob, curve.as_bytes());
+        test_put_string(&mut blob, point);
+        blob.extend_from_slice(extra);
+        format!("{outer} {} ec-test", test_b64_encode(&blob))
+    }
+
+    #[test]
+    fn ssh_public_key_accepts_valid_ed25519_ecdsa_p256_and_rsa_2048_4096() {
+        let ed_real = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGjVQ9ftb6+nDoGjEy8aXKb0l7ipjo0mpBVUG5770qGD test-key";
+        let ec_real = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGdMM5FL6sLKXz6mgnlunZSKwUIyK0moa2tTsFkfUcNUDnWIyfxho7Gm6u7qihSebobeaAb++xQYDRnekWC2R/k= ec-test";
+        let rsa_2048_real = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCxtNeT5Lbc6NwQSZ24A8C4YJPNCN6kTEubpXP5ksPWRIFgG075Pj5XhBGEZiRt4yCCQkCqdmpbR555ZjM1c+BAWKaSeegxZ7pMkVKquChqdR2830YNlNaH6fUz0n6BlptEUsJwVXLq0aNL0vSuF37ezAsWLoelMUH9fbpAqInbJA6BuzcdhANOcNZZlcjAe43ZGFxnLrUAM4POuo5LlrsQY7cEX0+43+mIpClzebRI5rgLBaXkFQLwuLSQheuRwYvzdtwVb90EIjS2Ua74cEA1S25JbuJTm9o7JqnXwoi8kxgBQwS/WP4rOgxYKRiuLQLEhfVU324Minqq8aiwDMvX rsa-test";
+        let rsa_4096 = make_rsa_key_line("ssh-rsa", "ssh-rsa", &[0x01, 0x00, 0x01], 4096, &[]);
+        let rsa_8192 = make_rsa_key_line("ssh-rsa", "ssh-rsa", &[0x01, 0x00, 0x01], 8192, &[]);
+        let rsa_e3 = make_rsa_key_line("ssh-rsa", "ssh-rsa", &[3], 2048, &[]);
+
+        for key in [
+            SAMPLE_SSH_KEY,
+            ed_real,
+            ec_real,
+            rsa_2048_real,
+            &rsa_4096,
+            &rsa_8192,
+            &rsa_e3,
+        ] {
+            assert!(valid_ssh_public_key(key), "expected valid key: {key}");
+        }
+    }
+
+    #[test]
+    fn ssh_public_key_rejects_unsupported_and_malformed_keys() {
+        let mut valid_p256_point = [0u8; 65];
+        valid_p256_point[0] = 0x04;
+        valid_p256_point[1] = 0x01;
+        valid_p256_point[33] = 0x02;
+
+        let mut p384_point = [0u8; 97];
+        p384_point[0] = 0x04;
+        p384_point[1] = 0x01;
+        let ecdsa_p384 = make_ecdsa_key_line(
+            "ecdsa-sha2-nistp384",
+            "ecdsa-sha2-nistp384",
+            "nistp384",
+            &p384_point,
+            &[],
+        );
+        let sk_ed = make_ed25519_key_line(
+            "sk-ssh-ed25519@openssh.com",
+            "sk-ssh-ed25519@openssh.com",
+            &[7u8; 32],
+            &[],
+        );
+
+        let rsa_1024_real = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDuowJQoEbAwHT0c9F0MFk3COjBFEp0MBvLaZP2jLFN25dlM7WLnRyV60ZQ0NU1bh9mRwq9sf+h6VjGxcGcQBcS5qtiFaXe2PJ5uYvbQNvh4YH2UrELYKxgttJU6Wn6fodvOkHK2Su8whFrBh3axE5wiMrS64uBwpciSEXta4gEdw== short";
+        let rsa_2047 = make_rsa_key_line("ssh-rsa", "ssh-rsa", &[0x01, 0x00, 0x01], 2047, &[]);
+        let rsa_8193 = make_rsa_key_line("ssh-rsa", "ssh-rsa", &[0x01, 0x00, 0x01], 8193, &[]);
+        let rsa_e2 = make_rsa_key_line("ssh-rsa", "ssh-rsa", &[2], 2048, &[]);
+        let rsa_e1 = make_rsa_key_line("ssh-rsa", "ssh-rsa", &[1], 2048, &[]);
+        let rsa_e_even = make_rsa_key_line("ssh-rsa", "ssh-rsa", &[6], 2048, &[]);
+        let rsa_trailing = make_rsa_key_line("ssh-rsa", "ssh-rsa", &[0x01, 0x00, 0x01], 2048, &[0]);
+
+        let ed_short = make_ed25519_key_line("ssh-ed25519", "ssh-ed25519", &[1u8; 31], &[]);
+        let ed_long = make_ed25519_key_line("ssh-ed25519", "ssh-ed25519", &[1u8; 33], &[]);
+        let ed_trailing = make_ed25519_key_line("ssh-ed25519", "ssh-ed25519", &[1u8; 32], &[9]);
+        let ed_mismatch = make_ed25519_key_line("ssh-ed25519", "ssh-rsa", &[1u8; 32], &[]);
+        let rsa_mismatch = make_ed25519_key_line("ssh-rsa", "ssh-ed25519", &[1u8; 32], &[]);
+
+        let ec_wrong_curve = make_ecdsa_key_line(
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp256",
+            "nistp384",
+            &valid_p256_point,
+            &[],
+        );
+        let mut compressed = [0u8; 33];
+        compressed[0] = 0x02;
+        let ec_compressed = make_ecdsa_key_line(
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp256",
+            "nistp256",
+            &compressed,
+            &[],
+        );
+        let mut bad_prefix = valid_p256_point;
+        bad_prefix[0] = 0x02;
+        let ec_bad_prefix = make_ecdsa_key_line(
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp256",
+            "nistp256",
+            &bad_prefix,
+            &[],
+        );
+        let ec_trailing = make_ecdsa_key_line(
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp256",
+            "nistp256",
+            &valid_p256_point,
+            &[0],
+        );
+
+        let mut neg_rsa = Vec::new();
+        test_put_string(&mut neg_rsa, b"ssh-rsa");
+        test_put_string(&mut neg_rsa, &[0x83]); // negative mpint for e
+        test_put_mpint(&mut neg_rsa, &[0x01; 256]);
+        let rsa_neg_e = format!("ssh-rsa {} neg", test_b64_encode(&neg_rsa));
+
+        let mut zero_point = [0u8; 65];
+        zero_point[0] = 0x04;
+        let ec_zero_point = make_ecdsa_key_line(
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp256",
+            "nistp256",
+            &zero_point,
+            &[],
+        );
+
+        let mut max_point = [0xffu8; 65];
+        max_point[0] = 0x04;
+        let ec_out_of_field = make_ecdsa_key_line(
+            "ecdsa-sha2-nistp256",
+            "ecdsa-sha2-nistp256",
+            "nistp256",
+            &max_point,
+            &[],
+        );
+
+        let truncated_blob = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA";
+        let header_only = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5";
+        let short_junk = "ssh-ed25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        for bad in [
+            rsa_neg_e.as_str(),
+            ec_zero_point.as_str(),
+            ec_out_of_field.as_str(),
+            ecdsa_p384.as_str(),
+            sk_ed.as_str(),
+            rsa_1024_real,
+            rsa_2047.as_str(),
+            rsa_8193.as_str(),
+            rsa_e2.as_str(),
+            rsa_e1.as_str(),
+            rsa_e_even.as_str(),
+            rsa_trailing.as_str(),
+            ed_short.as_str(),
+            ed_long.as_str(),
+            ed_trailing.as_str(),
+            ed_mismatch.as_str(),
+            rsa_mismatch.as_str(),
+            ec_wrong_curve.as_str(),
+            ec_compressed.as_str(),
+            ec_bad_prefix.as_str(),
+            ec_trailing.as_str(),
+            truncated_blob,
+            header_only,
+            short_junk,
+        ] {
+            assert!(!valid_ssh_public_key(bad), "expected rejection for: {bad}");
+        }
+    }
+
+    #[test]
+    fn valid_username_rejects_all_database_init_reserved_names() {
+        for reserved in ["root", "admin", "video"] {
+            assert!(
+                !valid_username(reserved),
+                "expected reserved name '{reserved}' to be rejected"
+            );
+            let conf = format!("user = {reserved}\npassword_hash = {SAMPLE_HASH}\n");
+            assert!(
+                SetupConf::parse(&conf).is_err(),
+                "expected setup.conf with user '{reserved}' to be rejected"
+            );
+        }
+        for allowed in ["alice", "bob", "admin1", "video0", "rooter"] {
+            assert!(
+                valid_username(allowed),
+                "expected username '{allowed}' to be accepted"
+            );
+        }
     }
 }
