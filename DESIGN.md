@@ -84,6 +84,8 @@ The Pi firmware reads the FAT32 boot partition of a USB stick or SD card and loa
 `system.img` contains the empty directories that others are mounted on: dev, proc, tmp, run, data, etc, home, var, boot. Wallpapers and icons are computed
 by `fe-theme` and need no files.
 
+Host build outputs live in `$CARGO_TARGET_DIR`: `kernel8.img`, `system.img`, and the default MBR disk image `ferrite.img` (partition 1: 256 MiB FAT32 LBA labelled `BOOT` mounted at `/boot`, partition 2: ext2 labelled `ferrite-data` mounted at `/data`). Inside `system.img`, defaults live at `/usr/share/defaults/etc` (with service definitions in `/usr/share/defaults/etc/services`), `/usr/share/defaults/home` (user home skeleton), and `/usr/share/defaults/version`. For unattended first boot, `xtask image` writes `/boot/setup.conf` as top-level `key = value` pairs with `user`, at least one of `password_hash` (argon2id PHC, never plaintext `password`) or `ssh_key`, and optional `hostname` (`ferrite`), `timezone` (`UTC`), `keyboard` (`us`), and `theme` (`core-light`, one of `core-light`, `core-dark`, `basalt`, `paper`, `moss`, `high-contrast`). On first boot `init` applies `/boot/setup.conf`, strips `password_hash` and `password`, writes the non-secret fields to `/boot/setup.conf.done`, and removes `/boot/setup.conf`.
+
 Pid 1 is `/bin/init`. It mounts everything, fills `/data` on the first boot, then starts the services. The compositor and the SSH server get a negative nice
 value, sessions of users get 0. When memory runs out, the kernel ends the program that uses most, and those with a negative nice value last.
 
