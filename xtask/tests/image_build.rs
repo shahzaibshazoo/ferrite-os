@@ -233,3 +233,18 @@ fn fe_users_password_hashing_produces_valid_argon2id_phc() {
         "expected valid argon2id PHC string, got: {hash}"
     );
 }
+
+#[test]
+fn fe_users_password_hashing_is_safe_under_concurrent_invocations() {
+    let p1 = WorkspacePaths::discover();
+    let p2 = p1.clone();
+    let t1 =
+        std::thread::spawn(move || hash_password_with_fe_users(&p1, "concurrent-pass-one-123"));
+    let t2 =
+        std::thread::spawn(move || hash_password_with_fe_users(&p2, "concurrent-pass-two-456"));
+    let h1 = t1.join().expect("thread 1 panicked").expect("hash 1");
+    let h2 = t2.join().expect("thread 2 panicked").expect("hash 2");
+    assert!(valid_argon2id_phc(&h1), "invalid hash 1: {h1}");
+    assert!(valid_argon2id_phc(&h2), "invalid hash 2: {h2}");
+    assert_ne!(h1, h2);
+}

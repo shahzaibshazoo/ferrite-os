@@ -7,6 +7,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -35,6 +36,22 @@ const MIN_DATA_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Chunk size for non-sparse zero initialization and FAT file writes (1 MiB).
 const WRITE_CHUNK: usize = 1024 * 1024;
+
+/// Monotonic counter keeping temporary `fe-users-hasher` build files unique across threads.
+static HASHER_BUILD_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Source of the host Argon2id helper compiled against `libfe_users.rlib`.
+const FE_USERS_HASHER_SRC: &str = concat!(
+    "use std::io::Read;\n",
+    "fn main() {\n",
+    "    let root = std::env::var(\"FERRITE_HASH_ROOT\").expect(\"FERRITE_HASH_ROOT\");\n",
+    "    let mut pw = fe_users::Zeroizing::new(String::new());\n",
+    "    std::io::stdin().read_to_string(&mut pw).expect(\"read stdin\");\n",
+    "    while pw.ends_with(['\\n', '\\r']) { pw.pop(); }\n",
+    "    let db = fe_users::Database::at(&root);\n",
+    "    db.set_password(\"root\", pw.as_bytes()).expect(\"set_password\");\n",
+    "}\n"
+);
 
 /// Parsed options for `cargo xtask image`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -570,7 +587,41 @@ impl Drop for EchoGuard {
     }
 }
 
-fn read_password_no_echo(prompt: &str) -> Result<String, XtaskError> {
+/// Scrubs the full allocated byte buffer of `bytes` without `unsafe`.
+fn scrub_bytes(bytes: &mut Vec<u8>) {
+    let cap = bytes.capacity();
+    bytes.resize(cap, 0);
+    bytes.fill(0);
+    std::hint::black_box(bytes.as_slice());
+}
+
+/// Plaintext password buffer whose heap bytes are zeroed on drop without `unsafe`.
+struct SecretString(String);
+
+impl SecretString {
+    fn new() -> Self {
+        Self(String::new())
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    fn trim_line_endings(&mut self) {
+        while self.0.ends_with(['\n', '\r']) {
+            self.0.pop();
+        }
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        scrub_bytes(&mut bytes);
+    }
+}
+
+fn read_password_no_echo(prompt: &str) -> Result<SecretString, XtaskError> {
     let mut err_out = io::stderr();
     write!(err_out, "{prompt}").map_err(|e| XtaskError::io("stderr", e))?;
     err_out.flush().map_err(|e| XtaskError::io("stderr", e))?;
@@ -597,23 +648,21 @@ fn read_password_no_echo(prompt: &str) -> Result<String, XtaskError> {
         None
     };
 
-    let mut line = String::new();
+    let mut line = SecretString::new();
     if let Ok(tty_in) = File::open(&tty_path) {
         let mut reader = BufReader::new(tty_in);
         reader
-            .read_line(&mut line)
+            .read_line(&mut line.0)
             .map_err(|e| XtaskError::io("/dev/tty", e))?;
     } else {
         io::stdin()
-            .read_line(&mut line)
+            .read_line(&mut line.0)
             .map_err(|e| XtaskError::io("stdin", e))?;
     }
     drop(_guard);
     let _ = writeln!(io::stderr());
 
-    while line.ends_with(['\n', '\r']) {
-        line.pop();
-    }
+    line.trim_line_endings();
     Ok(line)
 }
 
@@ -623,6 +672,27 @@ struct TempDirGuard(PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Drop guard removing a temporary file unless disarmed (for example after atomic rename).
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -709,20 +779,15 @@ fn ensure_fe_users_hasher_binary(paths: &WorkspacePaths) -> Result<PathBuf, Xtas
 
     let tmp_base = paths.tmp_dir();
     fs::create_dir_all(&tmp_base).map_err(|e| XtaskError::io(tmp_base.display().to_string(), e))?;
-    let src_path = tmp_base.join("fe-users-hasher.rs");
+    let seq = HASHER_BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tag = format!("{}-{seq}", std::process::id());
+    let src_path = tmp_base.join(format!("fe-users-hasher-{tag}.rs"));
+    let staged_bin = tmp_base.join(format!("fe-users-hasher-{tag}.tmp"));
     let bin_path = tmp_base.join("fe-users-hasher");
-    let helper_src = concat!(
-        "use std::io::Read;\n",
-        "fn main() {\n",
-        "    let root = std::env::var(\"FERRITE_HASH_ROOT\").expect(\"FERRITE_HASH_ROOT\");\n",
-        "    let mut pw = String::new();\n",
-        "    std::io::stdin().read_to_string(&mut pw).expect(\"read stdin\");\n",
-        "    while pw.ends_with(['\\n', '\\r']) { pw.pop(); }\n",
-        "    let db = fe_users::Database::at(&root);\n",
-        "    db.set_password(\"root\", pw.as_bytes()).expect(\"set_password\");\n",
-        "}\n"
-    );
-    fs::write(&src_path, helper_src)
+    let _src_guard = TempFileGuard::new(src_path.clone());
+    let mut staged_guard = TempFileGuard::new(staged_bin.clone());
+
+    fs::write(&src_path, FE_USERS_HASHER_SRC)
         .map_err(|e| XtaskError::io(src_path.display().to_string(), e))?;
 
     let mut cmd = ProcessCommand::new(&rustc);
@@ -734,7 +799,7 @@ fn ensure_fe_users_hasher_binary(paths: &WorkspacePaths) -> Result<PathBuf, Xtas
         .arg(format!("fe_users={}", rlib.display()))
         .arg(&src_path)
         .arg("-o")
-        .arg(&bin_path);
+        .arg(&staged_bin);
     let rc_out = cmd
         .output()
         .map_err(|e| XtaskError::io("rustc fe-users-hasher", e))?;
@@ -745,6 +810,17 @@ fn ensure_fe_users_hasher_binary(paths: &WorkspacePaths) -> Result<PathBuf, Xtas
             reason: format!("compiling fe-users-hasher failed: {}", stderr.trim()),
         });
     }
+    fs::rename(&staged_bin, &bin_path).map_err(|e| {
+        XtaskError::io(
+            format!(
+                "renaming {} to {}",
+                staged_bin.display(),
+                bin_path.display()
+            ),
+            e,
+        )
+    })?;
+    staged_guard.disarm();
     Ok(bin_path)
 }
 
@@ -831,17 +907,17 @@ pub fn hash_password_with_fe_users(
 /// PHC hash computed via `fe-users`.
 pub fn prompt_and_hash_password(paths: &WorkspacePaths, user: &str) -> Result<String, XtaskError> {
     let first = read_password_no_echo(&format!("Password for {user}: "))?;
-    if !valid_plaintext_password(&first) {
+    if !valid_plaintext_password(first.as_str()) {
         return Err(XtaskError::config(
             "password",
             "password must be 8 characters to 512 bytes with no control characters",
         ));
     }
     let second = read_password_no_echo(&format!("Confirm password for {user}: "))?;
-    if first != second {
+    if first.as_str() != second.as_str() {
         return Err(XtaskError::config("password", "passwords do not match"));
     }
-    hash_password_with_fe_users(paths, &first)
+    hash_password_with_fe_users(paths, first.as_str())
 }
 
 fn read_ssh_key_file(path: &Path) -> Result<String, XtaskError> {
@@ -998,8 +1074,47 @@ pub fn build_disk_image(config: &ImageConfig, inputs: &BootInputs) -> Result<(),
     Ok(())
 }
 
-/// Executes `xtask image`.
-pub fn execute(paths: &WorkspacePaths, opts: &ImageOptions) -> Result<(), XtaskError> {
+fn check_readable_boot_file(path: &Path, label: String) -> Result<(), XtaskError> {
+    let meta = fs::metadata(path).map_err(|e| XtaskError::io(label.clone(), e))?;
+    if !meta.is_file() {
+        return Err(XtaskError::Message {
+            subject: label,
+            reason: "path is not a regular file".to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_boot_inputs(inputs: &BootInputs) -> Result<(), XtaskError> {
+    for fw_name in BOOT_FIRMWARE_FILES {
+        let src = inputs.firmware_dir.join(fw_name);
+        check_readable_boot_file(&src, src.display().to_string())?;
+    }
+    check_readable_boot_file(
+        &inputs.kernel_image,
+        format!(
+            "{} (run 'cargo xtask build' first)",
+            inputs.kernel_image.display()
+        ),
+    )?;
+    check_readable_boot_file(
+        &inputs.system_image,
+        format!(
+            "{} (run 'cargo xtask build' first)",
+            inputs.system_image.display()
+        ),
+    )?;
+    Ok(())
+}
+
+fn execute_with_password_prompt<F>(
+    paths: &WorkspacePaths,
+    opts: &ImageOptions,
+    prompt_fn: F,
+) -> Result<(), XtaskError>
+where
+    F: FnOnce(&WorkspacePaths, &str) -> Result<String, XtaskError>,
+{
     let mut config = opts.config.clone();
 
     if let Some(ssh_path) = &opts.ssh_key_file {
@@ -1009,13 +1124,20 @@ pub fn execute(paths: &WorkspacePaths, opts: &ImageOptions) -> Result<(), XtaskE
         }
     }
 
+    // Validate configuration (including loaded SSH key), partition layout, and
+    // required boot inputs before prompting for a password on the terminal.
+    config.validate()?;
+    compute_partition_layout(config.size_bytes, config.boot_size_bytes)?;
+    let inputs = BootInputs::from_paths(paths);
+    validate_boot_inputs(&inputs)?;
+
     if config.prompt_password {
         let user = config
             .setup
             .as_ref()
             .map(|s| s.user.clone())
             .ok_or_else(|| XtaskError::config("user", "missing user for password prompt"))?;
-        let hash = prompt_and_hash_password(paths, &user)?;
+        let hash = prompt_fn(paths, &user)?;
         if let Some(setup) = &mut config.setup {
             setup.password_hash = Some(hash);
             setup.password = None;
@@ -1023,8 +1145,12 @@ pub fn execute(paths: &WorkspacePaths, opts: &ImageOptions) -> Result<(), XtaskE
         config.prompt_password = false;
     }
 
-    let inputs = BootInputs::from_paths(paths);
     build_disk_image(&config, &inputs)
+}
+
+/// Executes `xtask image`.
+pub fn execute(paths: &WorkspacePaths, opts: &ImageOptions) -> Result<(), XtaskError> {
+    execute_with_password_prompt(paths, opts, prompt_and_hash_password)
 }
 
 /// Parses arguments and runs `xtask image`.
@@ -1258,5 +1384,74 @@ mod tests {
         assert_eq!(read_back, payload);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn password_scrubbing_zeroes_buffer_and_helper_uses_fe_users_zeroizing() {
+        let mut buf = b"super-secret-password".to_vec();
+        buf.reserve(32);
+        scrub_bytes(&mut buf);
+        assert!(buf.iter().all(|&b| b == 0));
+        assert!(FE_USERS_HASHER_SRC.contains("fe_users::Zeroizing::new"));
+    }
+
+    #[test]
+    fn execute_validates_ssh_key_and_boot_files_before_prompting_for_password() {
+        let base = std::env::temp_dir().join(format!(
+            "ferrite-image-precheck-{}-{}",
+            std::process::id(),
+            random_nonzero_u32()
+        ));
+        let _guard = TempDirGuard(base.clone());
+        let repo = base.join("repo");
+        let target = base.join("target");
+        let fw_dir = repo.join("third_party/firmware");
+        fs::create_dir_all(&fw_dir).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        for fw in BOOT_FIRMWARE_FILES {
+            fs::write(fw_dir.join(fw), b"fw").unwrap();
+        }
+        let ws = WorkspacePaths::new(&repo, &target);
+
+        // 1. Invalid SSH key fails before prompting for password.
+        let bad_key = base.join("bad.pub");
+        fs::write(
+            &bad_key,
+            "not-a-valid-openssh-key
+",
+        )
+        .unwrap();
+        fs::write(ws.kernel_image(), b"kern").unwrap();
+        fs::write(ws.system_image(), b"sys").unwrap();
+        let opts_bad_key = parse_args(
+            &ws,
+            &args(&["--user", "alice", "--ssh-key", bad_key.to_str().unwrap()]),
+        )
+        .unwrap();
+        assert!(opts_bad_key.config.prompt_password);
+        let err = execute_with_password_prompt(&ws, &opts_bad_key, |_, _| {
+            panic!("password prompt must not run when --ssh-key is invalid");
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("OpenSSH public key"), "{err}");
+
+        // 2. Missing kernel8.img fails before prompting for password.
+        fs::remove_file(ws.kernel_image()).unwrap();
+        let opts_no_kernel = parse_args(&ws, &args(&["--user", "alice"])).unwrap();
+        assert!(opts_no_kernel.config.prompt_password);
+        let err = execute_with_password_prompt(&ws, &opts_no_kernel, |_, _| {
+            panic!("password prompt must not run when kernel8.img is missing");
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("kernel8.img"), "{err}");
+
+        // 3. Missing system.img fails before prompting for password.
+        fs::write(ws.kernel_image(), b"kern").unwrap();
+        fs::remove_file(ws.system_image()).unwrap();
+        let err = execute_with_password_prompt(&ws, &opts_no_kernel, |_, _| {
+            panic!("password prompt must not run when system.img is missing");
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("system.img"), "{err}");
     }
 }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
 use fe_util::args::Command;
-use fe_vfs::romfs::{Entry as RomEntry, Romfs, build as build_romfs};
+use fe_vfs::romfs::{Content as RomContent, Entry as RomEntry, Romfs, build as build_romfs};
 
 use crate::config::XtaskError;
 use crate::paths::{
@@ -625,7 +625,21 @@ fn is_placeholder_crate(crate_dir: &Path) -> bool {
     text.contains("fn main() {}") && text.contains("loop {}")
 }
 
-/// Parses package name and explicit `[[bin]]` names from a crate's `Cargo.toml`.
+#[derive(Default)]
+struct ManifestBin {
+    name: Option<String>,
+    path: Option<String>,
+}
+
+fn normalize_manifest_path(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s
+}
+
+/// Parses package name and explicit `[[bin]]` targets from a crate's `Cargo.toml`.
 fn parse_manifest_binaries(crate_dir: &Path) -> Result<Option<UserPackage>, XtaskError> {
     let manifest_path = crate_dir.join("Cargo.toml");
     let text = fs::read_to_string(&manifest_path)
@@ -633,7 +647,8 @@ fn parse_manifest_binaries(crate_dir: &Path) -> Result<Option<UserPackage>, Xtas
 
     let mut section = String::new();
     let mut package_name: Option<String> = None;
-    let mut explicit_bins = Vec::new();
+    let mut autobins = true;
+    let mut explicit_bins: Vec<ManifestBin> = Vec::new();
 
     for raw_line in text.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -642,22 +657,34 @@ fn parse_manifest_binaries(crate_dir: &Path) -> Result<Option<UserPackage>, Xtas
         }
         if line.starts_with("[[") && line.ends_with("]]") {
             section = line[2..line.len() - 2].trim().to_string();
+            if section == "bin" {
+                explicit_bins.push(ManifestBin::default());
+            }
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
             section = line[1..line.len() - 1].trim().to_string();
             continue;
         }
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim() == "name"
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim().trim_matches('"').to_string();
+        if section == "package" {
+            if key == "name" && package_name.is_none() && !val.is_empty() {
+                package_name = Some(val);
+            } else if key == "autobins" && val == "false" {
+                autobins = false;
+            }
+        } else if section == "bin"
+            && let Some(cur) = explicit_bins.last_mut()
+            && !val.is_empty()
         {
-            let val = v.trim().trim_matches('"').to_string();
-            if !val.is_empty() {
-                if section == "package" && package_name.is_none() {
-                    package_name = Some(val);
-                } else if section == "bin" {
-                    explicit_bins.push(val);
-                }
+            if key == "name" {
+                cur.name = Some(val);
+            } else if key == "path" {
+                cur.path = Some(normalize_manifest_path(&val));
             }
         }
     }
@@ -666,15 +693,40 @@ fn parse_manifest_binaries(crate_dir: &Path) -> Result<Option<UserPackage>, Xtas
         return Ok(None);
     };
 
+    let named_explicit: Vec<&ManifestBin> = explicit_bins
+        .iter()
+        .filter(|b| b.name.as_deref().is_some_and(|n| !n.is_empty()))
+        .collect();
+    let claimed_paths: BTreeSet<String> = named_explicit
+        .iter()
+        .filter_map(|b| b.path.clone())
+        .collect();
+    let main_rs_overridden = named_explicit.iter().any(|b| {
+        if let Some(p) = &b.path {
+            p == "src/main.rs"
+        } else if let Some(name) = &b.name {
+            let bin_rs = crate_dir.join("src/bin").join(format!("{name}.rs"));
+            let bin_dir_main = crate_dir.join("src/bin").join(name).join("main.rs");
+            !bin_rs.is_file() && !bin_dir_main.is_file()
+        } else {
+            false
+        }
+    });
+
     let mut binaries = BTreeSet::new();
-    if crate_dir.join("src").join("main.rs").is_file() {
+    if autobins
+        && crate_dir.join("src").join("main.rs").is_file()
+        && (named_explicit.is_empty() || !main_rs_overridden)
+    {
         binaries.insert(package.clone());
     }
-    for name in explicit_bins {
-        binaries.insert(name);
+    for bin in &named_explicit {
+        if let Some(name) = &bin.name {
+            binaries.insert(name.clone());
+        }
     }
     let bin_dir = crate_dir.join("src").join("bin");
-    if bin_dir.is_dir() {
+    if autobins && bin_dir.is_dir() {
         for entry in
             fs::read_dir(&bin_dir).map_err(|e| XtaskError::io(bin_dir.display().to_string(), e))?
         {
@@ -684,12 +736,18 @@ fn parse_manifest_binaries(crate_dir: &Path) -> Result<Option<UserPackage>, Xtas
                 && path.extension().is_some_and(|e| e == "rs")
                 && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             {
-                binaries.insert(stem.to_string());
+                let rel = format!("src/bin/{stem}.rs");
+                if !claimed_paths.contains(&rel) {
+                    binaries.insert(stem.to_string());
+                }
             } else if path.is_dir()
                 && path.join("main.rs").is_file()
                 && let Some(name) = path.file_name().and_then(|s| s.to_str())
             {
-                binaries.insert(name.to_string());
+                let rel = format!("src/bin/{name}/main.rs");
+                if !claimed_paths.contains(&rel) {
+                    binaries.insert(name.to_string());
+                }
             }
         }
     }
@@ -1139,6 +1197,13 @@ fn build_kernel(paths: &WorkspacePaths, opts: &BuildOptions) -> Result<(), Xtask
     Ok(())
 }
 
+fn count_romfs_symlinks(entries: &[RomEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|entry| matches!(entry.content, RomContent::Symlink(_)))
+        .count()
+}
+
 fn build_user_and_system(paths: &WorkspacePaths, opts: &BuildOptions) -> Result<(), XtaskError> {
     let packages = discover_user_packages(&paths.repo_root)?;
     if packages.is_empty() {
@@ -1209,7 +1274,7 @@ fn build_user_and_system(paths: &WorkspacePaths, opts: &BuildOptions) -> Result<
     let out_path = opts.output_dir.join(SYSTEM_IMAGE_NAME);
     fs::write(&out_path, &romfs_bytes)
         .map_err(|e| XtaskError::io(out_path.display().to_string(), e))?;
-    let link_count: usize = applets.iter().map(|(_, list)| list.len()).sum();
+    let link_count = count_romfs_symlinks(&entries);
     println!(
         "build: wrote {} ({} bytes, {} binaries, {} applet links)",
         out_path.display(),
@@ -1477,5 +1542,69 @@ mod tests {
         assert!(names.contains(&"coreutils"));
         assert!(names.contains(&"sh"));
         assert!(names.contains(&"sysutils"));
+    }
+
+    #[test]
+    fn parse_manifest_binaries_respects_explicit_bin_override_and_counts_actual_symlinks() {
+        let base = std::env::temp_dir().join(format!("ferrite-build-bins-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // 1. Explicit [[bin]] overriding src/main.rs must NOT also emit default package binary.
+        let c1 = base.join("override_path");
+        fs::create_dir_all(c1.join("src")).unwrap();
+        fs::write(c1.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(
+            c1.join("Cargo.toml"),
+            "[package]\nname = \"my-pkg\"\n\n[[bin]]\nname = \"custom-bin\"\npath = \"src/main.rs\"\n",
+        )
+        .unwrap();
+        let pkg1 = parse_manifest_binaries(&c1).unwrap().unwrap();
+        assert_eq!(pkg1.binaries, vec!["custom-bin"]);
+
+        // 2. Pathless [[bin]] when no src/bin/<name>.rs exists binds to src/main.rs.
+        let c2 = base.join("override_implicit");
+        fs::create_dir_all(c2.join("src")).unwrap();
+        fs::write(c2.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(
+            c2.join("Cargo.toml"),
+            "[package]\nname = \"my-pkg\"\n\n[[bin]]\nname = \"renamed\"\n",
+        )
+        .unwrap();
+        let pkg2 = parse_manifest_binaries(&c2).unwrap().unwrap();
+        assert_eq!(pkg2.binaries, vec!["renamed"]);
+
+        // 3. Extra [[bin]] with a distinct source file keeps default src/main.rs binary too.
+        let c3 = base.join("extra_bin");
+        fs::create_dir_all(c3.join("src")).unwrap();
+        fs::write(c3.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(c3.join("src/helper.rs"), "fn main() {}").unwrap();
+        fs::write(
+            c3.join("Cargo.toml"),
+            "[package]\nname = \"main-pkg\"\n\n[[bin]]\nname = \"helper\"\npath = \"src/helper.rs\"\n",
+        )
+        .unwrap();
+        let pkg3 = parse_manifest_binaries(&c3).unwrap().unwrap();
+        assert_eq!(pkg3.binaries, vec!["helper", "main-pkg"]);
+
+        // 4. count_romfs_symlinks counts only actual inserted symlinks (skipping self-links and existing binaries).
+        let paths = WorkspacePaths::discover();
+        let bins = vec![
+            ("accounts".to_string(), b"ELF_A".to_vec()),
+            ("sh".to_string(), b"ELF_S".to_vec()),
+        ];
+        let applets = vec![(
+            "accounts".to_string(),
+            vec![
+                "accounts".to_string(),
+                "sh".to_string(),
+                "sudo".to_string(),
+                "passwd".to_string(),
+            ],
+        )];
+        let entries = build_romfs_entries(&paths, &bins, &applets).unwrap();
+        assert_eq!(count_romfs_symlinks(&entries), 2);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
