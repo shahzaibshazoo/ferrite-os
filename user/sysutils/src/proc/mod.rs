@@ -98,12 +98,7 @@ pub fn state_letter(state: ProcState) -> char {
 /// Processor time as `HH:MM:SS`, with days in front when needed.
 pub fn cpu_time(ns: u64) -> String {
     let secs = ns / 1_000_000_000;
-    let (days, h, m, s) = (
-        secs / 86_400,
-        secs / 3600 % 24,
-        secs / 60 % 60,
-        secs % 60,
-    );
+    let (days, h, m, s) = (secs / 86_400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
     if days > 0 {
         format!("{days}-{h:02}:{m:02}:{s:02}")
     } else {

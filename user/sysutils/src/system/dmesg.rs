@@ -134,9 +134,22 @@ pub fn main(args: &[String]) -> i32 {
     let command = Command::new("dmesg")
         .about("Print the messages of the kernel.")
         .flag('w', "follow", "Wait for new messages and print them too")
-        .flag('W', "follow-new", "Print only messages that arrive from now on")
-        .option('l', "level", "LIST", "Only these levels: error, warn, info, debug")
-        .flag('T', "ctime", "Show dates instead of seconds since the start")
+        .flag(
+            'W',
+            "follow-new",
+            "Print only messages that arrive from now on",
+        )
+        .option(
+            'l',
+            "level",
+            "LIST",
+            "Only these levels: error, warn, info, debug",
+        )
+        .flag(
+            'T',
+            "ctime",
+            "Show dates instead of seconds since the start",
+        )
         .optional_value('L', "color", "WHEN", "Colours: auto, always or never");
     let m = match common::parse(&command, args) {
         Ok(m) => m,
