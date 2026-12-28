@@ -11,8 +11,8 @@ use alloc::vec::Vec;
 use fe_abi::process::{SIGCHLD, SIGCONT, SIGHUP, WNOHANG, WUNTRACED, WaitStatus};
 use fe_abi::{Errno, Result};
 
-const MAX_PROCESSES: usize = 1024;
-const MAX_USER_PROCESSES: usize = 400;
+pub(crate) const MAX_PROCESSES: usize = 1024;
+pub(crate) const MAX_USER_PROCESSES: usize = 400;
 
 /// Processes that share a controlling terminal.
 pub struct Session {
@@ -49,55 +49,131 @@ struct Record {
     news: Option<WaitStatus>,
 }
 
-static TABLE: SpinLock<BTreeMap<i32, Record>> = SpinLock::new(BTreeMap::new());
+struct ProcessTable {
+    records: BTreeMap<i32, Record>,
+    reserved_total: usize,
+    /// Reserved places per non-root real user id, sorted by uid.
+    reserved_user: Vec<(u32, usize)>,
+}
+
+impl ProcessTable {
+    const fn new() -> ProcessTable {
+        ProcessTable {
+            records: BTreeMap::new(),
+            reserved_total: 0,
+            reserved_user: Vec::new(),
+        }
+    }
+
+    fn unreserve(&mut self, uid: u32) {
+        self.reserved_total -= 1;
+        if uid != 0
+            && let Ok(i) = self.reserved_user.binary_search_by_key(&uid, |&(u, _)| u)
+        {
+            self.reserved_user[i].1 -= 1;
+            if self.reserved_user[i].1 == 0 {
+                self.reserved_user.remove(i);
+            }
+        }
+    }
+}
+
+static TABLE: SpinLock<ProcessTable> = SpinLock::new(ProcessTable::new());
+
+/// A reserved place in the process table, returned on drop unless [`ProcessSlot::insert`] consumes it.
+pub struct ProcessSlot {
+    uid: u32,
+    active: bool,
+}
+
+impl ProcessSlot {
+    pub(super) fn insert(
+        mut self,
+        process: Arc<Process>,
+        parent: i32,
+        group: i32,
+        session: Arc<Session>,
+    ) {
+        let record = Record {
+            parent,
+            group,
+            session,
+            end: None,
+            news: None,
+            process,
+        };
+        let mut t = TABLE.lock();
+        self.active = false;
+        t.unreserve(self.uid);
+        t.records.insert(record.process.pid, record);
+    }
+}
+
+impl Drop for ProcessSlot {
+    fn drop(&mut self) {
+        if self.active {
+            TABLE.lock().unreserve(self.uid);
+        }
+    }
+}
 
 /// Numbers of groups and sessions are not reused as process ids either.
 pub fn id_in_use(id: i32) -> bool {
     let t = TABLE.lock();
-    t.contains_key(&id) || t.values().any(|r| r.group == id || r.session.id == id)
+    t.records.contains_key(&id)
+        || t.records
+            .values()
+            .any(|r| r.group == id || r.session.id == id)
 }
 
-/// Whether one more process of this user is allowed.
-pub fn has_room(uid: u32) -> bool {
-    let t = TABLE.lock();
-    t.len() < MAX_PROCESSES
-        && (uid == 0
-            || t.values()
-                .filter(|r| r.process.identity().real_uid == uid)
-                .count()
-                < MAX_USER_PROCESSES)
-}
-
-pub(super) fn insert(process: Arc<Process>, parent: i32, group: i32, session: Arc<Session>) {
-    let record = Record {
-        parent,
-        group,
-        session,
-        end: None,
-        news: None,
-        process,
-    };
-    TABLE.lock().insert(record.process.pid, record);
+/// Reserves a place for one more process of this user before creation begins.
+pub fn reserve(uid: u32) -> Result<ProcessSlot> {
+    let mut t = TABLE.lock();
+    if t.records.len() + t.reserved_total >= MAX_PROCESSES {
+        return Err(Errno::EAGAIN);
+    }
+    if uid != 0 {
+        let existing = t
+            .records
+            .values()
+            .filter(|r| r.process.identity().real_uid == uid)
+            .count();
+        let pos = t.reserved_user.binary_search_by_key(&uid, |&(u, _)| u);
+        let pending = pos.map_or(0, |i| t.reserved_user[i].1);
+        if existing + pending >= MAX_USER_PROCESSES {
+            return Err(Errno::EAGAIN);
+        }
+        match pos {
+            Ok(i) => t.reserved_user[i].1 += 1,
+            Err(i) => {
+                t.reserved_user.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                t.reserved_user.insert(i, (uid, 1));
+            }
+        }
+    }
+    t.reserved_total += 1;
+    Ok(ProcessSlot { uid, active: true })
 }
 
 /// A process that has not ended.
 pub fn find(pid: i32) -> Option<Arc<Process>> {
     let t = TABLE.lock();
-    t.get(&pid)
+    t.records
+        .get(&pid)
         .filter(|r| r.end.is_none())
         .map(|r| r.process.clone())
 }
 
 pub fn parent_of(pid: i32) -> i32 {
-    TABLE.lock().get(&pid).map_or(0, |r| r.parent)
+    TABLE.lock().records.get(&pid).map_or(0, |r| r.parent)
 }
 
 pub fn group_of(pid: i32) -> Option<i32> {
-    TABLE.lock().get(&pid).map(|r| r.group)
+    TABLE.lock().records.get(&pid).map(|r| r.group)
 }
 
 pub fn session_of(pid: i32) -> Option<Arc<Session>> {
-    TABLE.lock().get(&pid).map(|r| r.session.clone())
+    TABLE.lock().records.get(&pid).map(|r| r.session.clone())
 }
 
 /// Processes of a group that have not ended.
@@ -111,7 +187,8 @@ pub fn all() -> Vec<Arc<Process>> {
 
 fn select(which: impl Fn(&Record) -> bool) -> Vec<Arc<Process>> {
     let t = TABLE.lock();
-    t.values()
+    t.records
+        .values()
         .filter(|r| r.end.is_none() && which(r))
         .map(|r| r.process.clone())
         .collect()
@@ -120,7 +197,8 @@ fn select(which: impl Fn(&Record) -> bool) -> Vec<Arc<Process>> {
 /// Whether the group exists in this session.
 pub fn group_in_session(group: i32, session: i32) -> bool {
     let t = TABLE.lock();
-    t.values()
+    t.records
+        .values()
         .any(|r| r.group == group && r.session.id == session && r.end.is_none())
 }
 
@@ -128,10 +206,11 @@ pub fn group_in_session(group: i32, session: i32) -> bool {
 /// its terminal, because nobody would continue it.
 pub fn is_orphaned(group: i32) -> bool {
     let t = TABLE.lock();
-    !t.values().any(|r| {
+    !t.records.values().any(|r| {
         r.group == group
             && r.end.is_none()
-            && t.get(&r.parent)
+            && t.records
+                .get(&r.parent)
                 .is_some_and(|p| p.group != group && p.session.id == r.session.id)
     })
 }
@@ -141,8 +220,8 @@ pub fn set_group(caller: i32, pid: i32, group: i32) -> Result<()> {
     let mut t = TABLE.lock();
     let pid = if pid == 0 { caller } else { pid };
     let group = if group == 0 { pid } else { group };
-    let session = t.get(&caller).ok_or(Errno::ESRCH)?.session.id;
-    let r = t.get(&pid).ok_or(Errno::ESRCH)?;
+    let session = t.records.get(&caller).ok_or(Errno::ESRCH)?.session.id;
+    let r = t.records.get(&pid).ok_or(Errno::ESRCH)?;
     if pid != caller && r.parent != caller {
         return Err(Errno::ESRCH);
     }
@@ -150,12 +229,13 @@ pub fn set_group(caller: i32, pid: i32, group: i32) -> Result<()> {
         return Err(Errno::EPERM);
     }
     let exists = t
+        .records
         .values()
         .any(|r| r.group == group && r.session.id == session);
     if group != pid && !exists {
         return Err(Errno::EPERM);
     }
-    if let Some(r) = t.get_mut(&pid) {
+    if let Some(r) = t.records.get_mut(&pid) {
         r.group = group;
     }
     Ok(())
@@ -164,11 +244,11 @@ pub fn set_group(caller: i32, pid: i32, group: i32) -> Result<()> {
 /// The caller becomes the leader of a new session without a terminal.
 pub fn new_session(pid: i32) -> Result<i32> {
     let mut t = TABLE.lock();
-    if t.values().any(|r| r.group == pid) {
+    if t.records.values().any(|r| r.group == pid) {
         return Err(Errno::EPERM);
     }
     let old = {
-        let r = t.get_mut(&pid).ok_or(Errno::ESRCH)?;
+        let r = t.records.get_mut(&pid).ok_or(Errno::ESRCH)?;
         r.group = pid;
         core::mem::replace(&mut r.session, Session::new(pid))
     };
@@ -181,10 +261,12 @@ pub fn new_session(pid: i32) -> Result<i32> {
 pub(super) fn report(pid: i32, news: WaitStatus) {
     let parent = {
         let mut t = TABLE.lock();
-        let Some(r) = t.get_mut(&pid) else { return };
+        let Some(r) = t.records.get_mut(&pid) else {
+            return;
+        };
         r.news = Some(news);
         let parent = r.parent;
-        t.get(&parent).map(|r| r.process.clone())
+        t.records.get(&parent).map(|r| r.process.clone())
     };
     if let Some(p) = parent {
         signal::send(&p, SIGCHLD);
@@ -197,16 +279,18 @@ pub(super) fn finish(pid: i32, status: WaitStatus) {
     let (parent, init, session) = {
         let mut t = TABLE.lock();
         let mut orphans = false;
-        for r in t.values_mut().filter(|r| r.parent == pid) {
+        for r in t.records.values_mut().filter(|r| r.parent == pid) {
             r.parent = 1;
             orphans |= r.end.is_some();
         }
-        let Some(r) = t.get_mut(&pid) else { return };
+        let Some(r) = t.records.get_mut(&pid) else {
+            return;
+        };
         r.end = Some(status);
         r.news = None;
         let parent = r.parent;
         let session = (r.session.id == pid).then(|| r.session.clone());
-        let process = |id: i32| t.get(&id).map(|r| r.process.clone());
+        let process = |id: i32| t.records.get(&id).map(|r| r.process.clone());
         (
             process(parent),
             orphans.then(|| process(1)).flatten(),
@@ -219,7 +303,7 @@ pub(super) fn finish(pid: i32, status: WaitStatus) {
     if let Some(p) = parent {
         if p.ignores(SIGCHLD) {
             // The parent has said that it will never ask.
-            let gone = TABLE.lock().remove(&pid);
+            let gone = TABLE.lock().records.remove(&pid);
             drop(gone);
         } else {
             signal::send(&p, SIGCHLD);
@@ -264,7 +348,7 @@ pub(super) fn wait(me: &Process, which: i32, flags: u32) -> Result<Option<(i32, 
         let mut t = TABLE.lock();
         let mut any = false;
         let mut ended = None;
-        for (&pid, r) in t.iter_mut() {
+        for (&pid, r) in t.records.iter_mut() {
             let fits = match which {
                 -1 => true,
                 0 => r.group == own_group,
@@ -286,7 +370,7 @@ pub(super) fn wait(me: &Process, which: i32, flags: u32) -> Result<Option<(i32, 
             }
         }
         if let Some((pid, status)) = ended {
-            let record = t.remove(&pid);
+            let record = t.records.remove(&pid);
             drop(t);
             drop(record);
             return Some(Ok((pid, status)));
@@ -311,7 +395,8 @@ pub struct Relations {
 /// All processes including those that have ended and wait for their parent.
 pub fn list() -> Vec<Relations> {
     let t = TABLE.lock();
-    t.values()
+    t.records
+        .values()
         .map(|r| Relations {
             process: r.process.clone(),
             parent: r.parent,
@@ -323,5 +408,5 @@ pub fn list() -> Vec<Relations> {
 }
 
 pub fn count() -> usize {
-    TABLE.lock().len()
+    TABLE.lock().records.len()
 }

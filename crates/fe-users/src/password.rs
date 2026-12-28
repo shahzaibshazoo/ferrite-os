@@ -28,8 +28,10 @@ const LANES: u32 = 1;
 const SALT_LEN: usize = 16;
 const HASH_LEN: usize = 32;
 
-// Limits on what is read from the file, so that a damaged or hostile entry
-// cannot use up the memory or the processor.
+// Limits on what is read from the file or accepted as a precomputed hash,
+// so that neither a weak nor an overly expensive entry is accepted.
+const MIN_MEMORY_KIB: u32 = 8192;
+const MIN_PASSES: u32 = 2;
 const MAX_MEMORY_KIB: u32 = 64 * 1024;
 const MAX_PASSES: u32 = 8;
 const MAX_LANES: u32 = 4;
@@ -46,14 +48,26 @@ struct Stored {
 
 fn number(field: &str, key: &str) -> Option<u32> {
     let value = field.strip_prefix(key)?;
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+    if value.is_empty() || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     value.parse().ok()
 }
 
+fn decode_base64_canonical(text: &str) -> Option<Vec<u8>> {
+    let bytes = Base64Unpadded::decode_vec(text).ok()?;
+    // Enforce canonical RFC 4648 unpadded base64 (zero unused trailing bits).
+    if Base64Unpadded::encode_string(&bytes) != text {
+        return None;
+    }
+    Some(bytes)
+}
+
 /// Read `$argon2id$v=19$m=..,t=..,p=..$salt$hash`.
 fn parse(text: &str) -> Option<Stored> {
+    if text.bytes().any(|b| matches!(b, b':' | b'\n' | b'\r' | 0)) {
+        return None;
+    }
     let rest = text.strip_prefix("$argon2id$v=19$")?;
     let mut parts = rest.split('$');
     let (params, salt, hash) = (parts.next()?, parts.next()?, parts.next()?);
@@ -66,16 +80,17 @@ fn parse(text: &str) -> Option<Stored> {
     let lanes = number(params.next()?, "p=")?;
     if params.next().is_some()
         || !(1..=MAX_LANES).contains(&lanes)
-        || !(8 * lanes..=MAX_MEMORY_KIB).contains(&memory)
-        || !(1..=MAX_PASSES).contains(&passes)
+        || !(MIN_MEMORY_KIB.max(8 * lanes)..=MAX_MEMORY_KIB).contains(&memory)
+        || !(MIN_PASSES..=MAX_PASSES).contains(&passes)
     {
         return None;
     }
-    let salt = Base64Unpadded::decode_vec(salt).ok()?;
-    let hash = Base64Unpadded::decode_vec(hash).ok()?;
+    let salt = decode_base64_canonical(salt)?;
+    let hash = decode_base64_canonical(hash)?;
     if !(8..=MAX_STORED).contains(&salt.len()) || !(16..=MAX_STORED).contains(&hash.len()) {
         return None;
     }
+    Params::new(memory, passes, lanes, Some(hash.len())).ok()?;
     Some(Stored {
         memory,
         passes,
@@ -88,6 +103,17 @@ fn parse(text: &str) -> Option<Stored> {
 /// Whether the text is a hash that a password can be checked against.
 pub(crate) fn usable_hash(text: &str) -> bool {
     parse(text).is_some()
+}
+
+/// Check that `hash` is a finished Argon2id PHC string
+/// (`$argon2id$v=19$m=...,t=...,p=...$<salt>$<hash>`) within the accepted
+/// memory, pass, lane, salt and output limits.
+pub fn validate_password_hash(hash: &str) -> Result<()> {
+    if parse(hash).is_some() {
+        Ok(())
+    } else {
+        Err(Error::InvalidField("password hash"))
+    }
 }
 
 fn derive(
@@ -325,6 +351,83 @@ mod tests {
     }
 
     #[test]
+    fn validate_password_hash_accepts_phc_and_rejects_malformed() {
+        let generated = hash(b"seven copper kettles").unwrap();
+        assert_eq!(validate_password_hash(&generated), Ok(()));
+        let reference = "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+        assert_eq!(validate_password_hash(reference), Ok(()));
+
+        for bad in [
+            "",
+            "plaintext-password",
+            "!",
+            "*",
+            "$2b$12$c29tZXNhbHRzb21lc2FsdHM$",
+            "$argon2i$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=18$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=019456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=65537,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=19456,t=0,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=19456,t=9,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=19456,t=2,p=5$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=16,t=2,p=3$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ=$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc=",
+            "$argon2id$v=19$m=19456,t=2,p=1$not*base64$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc:0",
+            "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc\n",
+            "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc\r",
+            "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc\0",
+            "!$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            // Non-zero trailing bits in rem == 3 (8-byte salt, 11 chars: Q=16 valid, R=17 invalid)
+            "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHR$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            // Non-zero trailing bits in rem == 3 (32-byte hash, 43 chars: c=28 valid, d=29/e=30/f=31 invalid)
+            "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPd",
+            "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPe",
+            "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPf",
+            // Non-zero trailing bits in rem == 2 (16-byte salt, 22 chars: A=0 valid, B=1/P=15 invalid)
+            "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAB$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA",
+            "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAP$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA",
+            // Non-zero trailing bits in rem == 2 (16-byte hash, 22 chars: A=0 valid, B=1 invalid)
+            "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBB",
+            // Impossible unpadded base64 length (len % 4 == 1)
+            "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA",
+        ] {
+            assert_eq!(
+                validate_password_hash(bad),
+                Err(Error::InvalidField("password hash")),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_password_hash_rejects_all_nonzero_trailing_base64_bits() {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (idx, &ch) in ALPHABET.iter().enumerate() {
+            let c = ch as char;
+            // 16-byte salt (22 chars, len % 4 == 2): lower 4 bits must be zero.
+            let salt_rem2 = format!(
+                "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAA{c}$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA"
+            );
+            assert_eq!(
+                validate_password_hash(&salt_rem2).is_ok(),
+                idx & 0x0F == 0,
+                "salt rem==2 char {c:?} (val {idx})"
+            );
+
+            // 32-byte hash (43 chars, len % 4 == 3): lower 2 bits must be zero.
+            let hash_rem3 = format!(
+                "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB{c}"
+            );
+            assert_eq!(
+                validate_password_hash(&hash_rem3).is_ok(),
+                idx & 0x03 == 0,
+                "hash rem==3 char {c:?} (val {idx})"
+            );
+        }
+    }
+
+    #[test]
     fn new_passwords_have_limits() {
         assert_eq!(check_new_password(b"1234567"), Err(Error::PasswordTooShort));
         assert_eq!(check_new_password(b"12345678"), Ok(()));
@@ -358,5 +461,26 @@ mod tests {
         assert!(of("tulip-anvil") >= Strength::Fair);
         assert!(of("Tg7#kq9!Lm2z") >= Strength::Good);
         assert_eq!(of("seven copper kettles on a wire"), Strength::Strong);
+    }
+
+    #[test]
+    fn validate_password_hash_rejects_weak_cost_parameters() {
+        for weak in [
+            "$argon2id$v=19$m=8,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=8,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=4096,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=8192,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            "$argon2id$v=19$m=19456,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        ] {
+            assert_eq!(
+                validate_password_hash(weak),
+                Err(Error::InvalidField("password hash")),
+                "{weak}"
+            );
+            assert!(!usable_hash(weak), "{weak}");
+        }
+        let at_floor =
+            "$argon2id$v=19$m=8192,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+        assert_eq!(validate_password_hash(at_floor), Ok(()));
     }
 }

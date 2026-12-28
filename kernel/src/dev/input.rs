@@ -105,8 +105,8 @@ impl File for Input {
         POLLOUT | if waiting { POLLIN } else { 0 }
     }
 
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [self.reader.as_ref().map(|r| &r.arrived), None]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [self.reader.as_ref().map(|r| &r.arrived), None, None]
     }
 }
 

@@ -23,10 +23,10 @@ pub fn valid_shell(path: &str) -> bool {
 /// True if the text is a plausible terminal type for `TERM`. It comes from
 /// outside and ends up in the environment of other programs.
 pub fn valid_term(term: &str) -> bool {
+    let mut bytes = term.bytes();
     (1..=64).contains(&term.len())
-        && term
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        && bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
 }
 
 #[cfg(test)]
@@ -68,6 +68,9 @@ mod tests {
         assert!(!valid_shell("/bin/sh\r"));
         assert!(valid_term("xterm-256color"));
         assert!(!valid_term(""));
+        assert!(!valid_term("."));
+        assert!(!valid_term(".."));
+        assert!(!valid_term("-xterm"));
         assert!(!valid_term("../../x"));
         assert!(!valid_term("a b"));
     }

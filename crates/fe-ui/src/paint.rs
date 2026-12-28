@@ -8,7 +8,7 @@ use fe_font::{Align, Ellipsis, FontSet, GlyphCache, LayoutOptions, TextStyle, Wr
 use fe_gfx::{Color, Image, Point, Rect, RectF, Region, Shadow, ShadowCache, Surface};
 use fe_theme::{draw_app_icon, draw_icon, scaled};
 
-use crate::geom::scale_rect;
+use crate::geom::{ceil_f32, scale_rect};
 
 /// A single drawing operation recorded during [`crate::App::update`].
 #[derive(Clone, Debug, PartialEq)]
@@ -183,6 +183,160 @@ pub enum PaintCmd {
 }
 
 impl PaintCmd {
+    /// Returns a copy of this command shifted by `(dx, dy)` in logical pixels.
+    pub fn translated(&self, dx: f32, dy: f32) -> PaintCmd {
+        let shift_rect = |r: RectF| RectF::new(r.x + dx, r.y + dy, r.w, r.h);
+        let shift_pt = |pt: Point| Point::new(pt.x + dx, pt.y + dy);
+        match self {
+            PaintCmd::Clear { color } => PaintCmd::Clear { color: *color },
+            PaintCmd::PushClip { rect } => PaintCmd::PushClip {
+                rect: shift_rect(*rect),
+            },
+            PaintCmd::PopClip => PaintCmd::PopClip,
+            PaintCmd::FillRect { rect, color } => PaintCmd::FillRect {
+                rect: shift_rect(*rect),
+                color: *color,
+            },
+            PaintCmd::StrokeRect { rect, width, color } => PaintCmd::StrokeRect {
+                rect: shift_rect(*rect),
+                width: *width,
+                color: *color,
+            },
+            PaintCmd::FillRoundRect {
+                rect,
+                radius,
+                color,
+            } => PaintCmd::FillRoundRect {
+                rect: shift_rect(*rect),
+                radius: *radius,
+                color: *color,
+            },
+            PaintCmd::StrokeRoundRect {
+                rect,
+                radius,
+                width,
+                color,
+            } => PaintCmd::StrokeRoundRect {
+                rect: shift_rect(*rect),
+                radius: *radius,
+                width: *width,
+                color: *color,
+            },
+            PaintCmd::FillCircle {
+                center,
+                radius,
+                color,
+            } => PaintCmd::FillCircle {
+                center: shift_pt(*center),
+                radius: *radius,
+                color: *color,
+            },
+            PaintCmd::StrokeCircle {
+                center,
+                radius,
+                width,
+                color,
+            } => PaintCmd::StrokeCircle {
+                center: shift_pt(*center),
+                radius: *radius,
+                width: *width,
+                color: *color,
+            },
+            PaintCmd::HLine {
+                x,
+                y,
+                length,
+                color,
+            } => PaintCmd::HLine {
+                x: *x + dx,
+                y: *y + dy,
+                length: *length,
+                color: *color,
+            },
+            PaintCmd::VLine {
+                x,
+                y,
+                length,
+                color,
+            } => PaintCmd::VLine {
+                x: *x + dx,
+                y: *y + dy,
+                length: *length,
+                color: *color,
+            },
+            PaintCmd::Line {
+                from,
+                to,
+                width,
+                color,
+            } => PaintCmd::Line {
+                from: shift_pt(*from),
+                to: shift_pt(*to),
+                width: *width,
+                color: *color,
+            },
+            PaintCmd::Shadow {
+                rect,
+                radius,
+                shadow,
+            } => PaintCmd::Shadow {
+                rect: shift_rect(*rect),
+                radius: *radius,
+                shadow: *shadow,
+            },
+            PaintCmd::FocusRing {
+                rect,
+                radius,
+                width,
+                gap,
+                color,
+            } => PaintCmd::FocusRing {
+                rect: shift_rect(*rect),
+                radius: *radius,
+                width: *width,
+                gap: *gap,
+                color: *color,
+            },
+            PaintCmd::Text {
+                pos,
+                text,
+                style,
+                max_width,
+                ellipsis,
+                align,
+                wrap,
+            } => PaintCmd::Text {
+                pos: shift_pt(*pos),
+                text: text.clone(),
+                style: *style,
+                max_width: *max_width,
+                ellipsis: *ellipsis,
+                align: *align,
+                wrap: *wrap,
+            },
+            PaintCmd::Icon { name, rect, color } => PaintCmd::Icon {
+                name: name.clone(),
+                rect: shift_rect(*rect),
+                color: *color,
+            },
+            PaintCmd::AppIcon { name, rect } => PaintCmd::AppIcon {
+                name: name.clone(),
+                rect: shift_rect(*rect),
+            },
+            PaintCmd::Image {
+                rect,
+                width,
+                height,
+                pixels,
+            } => PaintCmd::Image {
+                rect: shift_rect(*rect),
+                width: *width,
+                height: *height,
+                pixels: Arc::clone(pixels),
+            },
+        }
+    }
+
     /// Conservative logical bounding box of this command for damage calculation.
     pub fn bounds(&self) -> Option<RectF> {
         match self {
@@ -247,20 +401,97 @@ impl PaintCmd {
                 text,
                 style,
                 max_width,
+                ellipsis,
+                wrap,
                 ..
-            } => {
-                let est_w = max_width.unwrap_or_else(|| text.chars().count() as f32 * style.size);
-                let lines = text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
-                let est_h = (lines as f32 * style.size * 1.6).max(style.size * 2.0);
-                Some(RectF::new(
-                    pos.x - 2.0,
-                    pos.y - 2.0,
-                    est_w + 4.0,
-                    est_h + 4.0,
-                ))
-            }
+            } => Some(estimate_text_bounds(
+                *pos, text, *style, *max_width, *wrap, *ellipsis,
+            )),
         }
     }
+}
+
+fn estimate_text_bounds(
+    pos: Point,
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    wrap: Wrap,
+    ellipsis: Ellipsis,
+) -> RectF {
+    let size = if style.size.is_finite() && style.size > 0.0 {
+        style.size
+    } else {
+        13.0
+    };
+    let char_w = size * 1.15;
+    let tab_w = size * 4.0;
+    let space_w = size * 0.5;
+    let wrap_width = if wrap == Wrap::Word { max_width } else { None };
+
+    let mut total_lines = 0usize;
+    let mut max_line_w = 0.0_f32;
+
+    for hard_line in text.split('\n') {
+        let mut hard_w = 0.0_f32;
+        for ch in hard_line.chars() {
+            hard_w += if ch == '\t' {
+                tab_w
+            } else if ch.is_whitespace() {
+                space_w
+            } else {
+                char_w
+            };
+        }
+        max_line_w = max_line_w.max(hard_w);
+
+        let vis_lines = match wrap_width {
+            Some(mw) if mw > 0.0 && mw.is_finite() => {
+                let mut lines = 1usize;
+                let mut cur_w = 0.0_f32;
+                let mut word_w = 0.0_f32;
+                let flush_word = |ww: f32, cur: &mut f32, cnt: &mut usize| {
+                    if ww <= 0.0 {
+                        return;
+                    }
+                    if *cur > 0.0 && *cur + ww > mw {
+                        *cnt += 1;
+                        *cur = 0.0;
+                    }
+                    if ww > mw {
+                        let spans = (ceil_f32(ww / mw) as usize).max(1);
+                        *cnt += spans - 1;
+                        *cur = (ww - (spans - 1) as f32 * mw).max(0.0);
+                    } else {
+                        *cur += ww;
+                    }
+                };
+                for ch in hard_line.chars() {
+                    if ch.is_whitespace() {
+                        flush_word(word_w, &mut cur_w, &mut lines);
+                        word_w = 0.0;
+                        cur_w += if ch == '\t' { tab_w } else { space_w };
+                    } else {
+                        word_w += char_w;
+                    }
+                }
+                flush_word(word_w, &mut cur_w, &mut lines);
+                if lines > 1 { lines + 1 } else { 1 }
+            }
+            Some(_) => hard_line.chars().count().max(1),
+            None => 1,
+        };
+        total_lines += vis_lines;
+    }
+
+    let total_lines = total_lines.max(1);
+    let est_w = match max_width {
+        Some(mw) if wrap == Wrap::Word || ellipsis != Ellipsis::None => mw.max(size * 1.5),
+        Some(mw) => mw.max(max_line_w),
+        None => max_line_w,
+    };
+    let est_h = (total_lines as f32 * size * 1.65).max(size * 2.0);
+    RectF::new(pos.x - 2.0, pos.y - 2.0, est_w + 4.0, est_h + 4.0)
 }
 
 /// Ordered list of recorded drawing commands for a single frame.
@@ -298,6 +529,18 @@ impl PaintList {
     /// True when no commands are recorded.
     pub fn is_empty(&self) -> bool {
         self.cmds.is_empty()
+    }
+
+    /// Appends all commands from `other` in order.
+    pub fn extend_from_list(&mut self, other: &PaintList) {
+        self.cmds.extend(other.cmds.iter().cloned());
+    }
+
+    /// Returns a new command list with every command shifted by `(dx, dy)`.
+    pub fn translated(&self, dx: f32, dy: f32) -> PaintList {
+        PaintList {
+            cmds: self.cmds.iter().map(|c| c.translated(dx, dy)).collect(),
+        }
     }
 }
 
@@ -567,6 +810,7 @@ impl DamageTracker {
             curr_tail -= 1;
         }
 
+        let active_clip = active_clip_at(&curr_cmds[..prefix]);
         let mut add_slice = |cmds: &[PaintCmd]| -> bool {
             for cmd in cmds {
                 match cmd {
@@ -575,7 +819,13 @@ impl DamageTracker {
                     }
                     other => {
                         if let Some(bounds) = other.bounds() {
-                            region.add(scale_rect(bounds, scale));
+                            let clipped = match active_clip {
+                                Some(clip) => bounds.intersect(clip),
+                                None => bounds,
+                            };
+                            if !clipped.is_empty() {
+                                region.add(scale_rect(clipped, scale));
+                            }
                         }
                     }
                 }
@@ -595,6 +845,26 @@ impl DamageTracker {
         self.previous = current.clone();
         region
     }
+}
+
+fn active_clip_at(prefix: &[PaintCmd]) -> Option<RectF> {
+    let mut stack: Vec<RectF> = Vec::new();
+    for cmd in prefix {
+        match cmd {
+            PaintCmd::PushClip { rect } => {
+                let next = match stack.last() {
+                    Some(prev) => prev.intersect(*rect),
+                    None => *rect,
+                };
+                stack.push(next);
+            }
+            PaintCmd::PopClip => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    stack.last().copied()
 }
 
 /// Rasterizes `list` onto `surface` at display `scale`, optionally restricted to `damage`.

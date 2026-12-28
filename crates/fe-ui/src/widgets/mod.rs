@@ -623,6 +623,7 @@ impl Ui<'_> {
             if (next - *value).abs() > f32::EPSILON {
                 *value = next;
                 resp.changed = true;
+                self.request_repaint();
             }
         }
         let frac = ((*value - min) / span).clamp(0.0, 1.0);
@@ -748,6 +749,7 @@ impl Ui<'_> {
             if changed {
                 *text = buf.as_str().to_string();
                 resp.changed = true;
+                self.request_repaint();
             }
         }
 
@@ -834,6 +836,9 @@ impl Ui<'_> {
             if self.input().key_pressed_or_repeat(KEY_DELETE) {
                 resp.changed |= buffer.delete_forward();
             }
+            if resp.changed {
+                self.request_repaint();
+            }
         }
         let style = self.fonts().body;
         let mut p = self.painter();
@@ -853,12 +858,14 @@ impl Ui<'_> {
             wrap: Wrap::Word,
             ..LayoutOptions::default()
         };
-        p.text_layout(
-            Point::new(rect.x + metrics.space_2, rect.y + metrics.space_2),
-            buffer.as_str(),
-            style,
-            &opts,
-        );
+        p.with_clip(rect.inset(metrics.line), |cp| {
+            cp.text_layout(
+                Point::new(rect.x + metrics.space_2, rect.y + metrics.space_2),
+                buffer.as_str(),
+                style,
+                &opts,
+            );
+        });
         resp
     }
 
@@ -956,8 +963,12 @@ impl Ui<'_> {
         let pad = Edges::all(metrics.space_3);
         let inner_layout = StackLayout::column(metrics.space_2).padding(pad);
         let content_size = self.with_rect(avail, inner_layout, f);
+        let card_w = match self.layout_direction() {
+            crate::geom::Direction::Horizontal => (content_size.w + pad.horizontal()).min(avail.w),
+            crate::geom::Direction::Vertical => avail.w,
+        };
         let card_rect = self.allocate(Size::new(
-            avail.w,
+            card_w,
             (content_size.h + pad.vertical()).max(metrics.control_height),
         ));
         let mut p = self.painter();

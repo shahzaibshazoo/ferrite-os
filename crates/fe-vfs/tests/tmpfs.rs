@@ -91,30 +91,33 @@ fn the_size_limit_holds_and_space_comes_back() {
         )
         .unwrap();
     let f = s.open("/t/f", open::WRITE | open::CREATE).unwrap();
-    // Only part fits, then nothing.
-    assert_eq!(f.write(0, &[1; 20 * 4096]).unwrap().0, 16 * 4096);
-    assert_eq!(f.write(16 * 4096, b"x"), Err(Errno::ENOSPC));
-    assert_eq!(f.stat().unwrap().size, 16 * 4096);
+    // Metadata of "/t/f" takes part of the first page, so 15 full pages fit.
+    assert_eq!(f.write(0, &[1; 20 * 4096]).unwrap().0, 15 * 4096);
+    assert_eq!(f.write(15 * 4096, b"x"), Err(Errno::ENOSPC));
+    assert_eq!(f.stat().unwrap().size, 15 * 4096);
     // Writing over what is there needs no space.
     assert_eq!(f.write(100, b"x").unwrap().0, 1);
     let info = fs.statfs().unwrap();
-    assert_eq!((info.total_bytes, info.free_bytes), (16 * 4096, 0));
+    assert_eq!(info.total_bytes, 16 * 4096);
+    assert!(info.free_bytes < 4096);
     assert_eq!(fe_abi::sys::text(&info.fs_type), "tmpfs");
 
     // An open file keeps its space until it is closed.
     s.vfs.unlink(&s.su, &s.root, "/t/f").unwrap();
-    assert_eq!(fs.statfs().unwrap().free_bytes, 0);
+    assert!(fs.statfs().unwrap().free_bytes < 4096);
     assert_eq!(s.write("/t/g", b"x"), Err(Errno::ENOSPC));
     drop(f);
-    assert_eq!(fs.statfs().unwrap().free_bytes, 16 * 4096);
+    assert!(fs.statfs().unwrap().free_bytes > 15 * 4096);
     s.write("/t/g", b"x").unwrap();
+    s.vfs.unlink(&s.su, &s.root, "/t/g").unwrap();
+    assert_eq!(fs.statfs().unwrap().free_bytes, 16 * 4096);
 }
 
 #[test]
 fn the_number_of_files_is_limited() {
     let s = sys();
     s.mkdir("/t").unwrap();
-    let fs = tmpfs(4096);
+    let fs = tmpfs(512 * 1024);
     s.vfs
         .mount(
             &s.su,
@@ -353,20 +356,276 @@ fn long_link_targets_count_against_the_size_limit() {
         now: 2,
     };
     let long = "x".repeat(4096);
-    for name in ["a", "b", "c", "d"] {
+    // Each 4096-byte symlink also charges its inode and name, so 3 fit in 16 KiB.
+    for name in ["a", "b", "c"] {
         fs.symlink(1, name, &long, node).unwrap();
     }
-    assert_eq!(fs.statfs().unwrap().free_bytes, 0);
-    assert_eq!(fs.symlink(1, "e", &long, node), Err(Errno::ENOSPC));
-    fs.symlink(1, "short", "target", node).unwrap();
+    assert!(fs.statfs().unwrap().free_bytes < 4096);
+    assert_eq!(fs.symlink(1, "d", &long, node), Err(Errno::ENOSPC));
+    let before = fs.statfs().unwrap().free_bytes;
     fs.unlink(1, "a", 3).unwrap();
-    assert_eq!(fs.statfs().unwrap().free_bytes, 4096);
-    fs.symlink(1, "e", &long, node).unwrap();
-    // A held link keeps its page until the last user is gone.
-    let ino = fs.lookup(1, "e").unwrap();
+    let after = fs.statfs().unwrap().free_bytes;
+    assert!(after > before + 4096);
+    fs.symlink(1, "d", &long, node).unwrap();
+    // A held link keeps its inode and target bytes until the last user is gone.
+    let ino = fs.lookup(1, "d").unwrap();
+    let held_before = fs.statfs().unwrap().free_bytes;
     fs.hold(ino);
-    fs.unlink(1, "e", 4).unwrap();
-    assert_eq!(fs.statfs().unwrap().free_bytes, 0);
+    fs.unlink(1, "d", 4).unwrap();
+    let unlinked = fs.statfs().unwrap().free_bytes;
+    assert!(unlinked > held_before && unlinked < held_before + 4096);
     fs.forget(ino);
+    assert!(fs.statfs().unwrap().free_bytes > unlinked + 4096);
+}
+
+#[test]
+fn names_inodes_and_short_symlinks_count_against_the_budget() {
+    let fs = tmpfs(4 * 4096);
+    let node = NewNode {
+        mode: 0o777,
+        uid: 1,
+        gid: 1,
+        now: 2,
+    };
+    let mut created = 0usize;
+    let err = loop {
+        let name = format!("n{created:03}-{}", "a".repeat(200));
+        let target = "t".repeat(120);
+        match fs.symlink(1, &name, &target, node) {
+            Ok(_) => created += 1,
+            Err(e) => break e,
+        }
+        assert!(
+            created < 200,
+            "budget did not stop short symlinks and long names"
+        );
+    };
+    assert_eq!(err, Errno::ENOSPC);
+    assert!(created > 0);
+    // Removing all symlinks restores the full byte budget.
+    for i in 0..created {
+        let name = format!("n{i:03}-{}", "a".repeat(200));
+        fs.unlink(1, &name, 3).unwrap();
+    }
+    assert_eq!(fs.statfs().unwrap().free_bytes, 4 * 4096);
+}
+
+#[test]
+fn custom_page_source_limits_and_frees_pages() {
+    use fe_vfs::{PageSource, TmpFs};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct CappedPages {
+        limit: usize,
+        live: AtomicUsize,
+        room: AtomicBool,
+    }
+
+    impl PageSource for CappedPages {
+        fn alloc(&self) -> fe_abi::Result<*mut u8> {
+            let mut cur = self.live.load(Ordering::SeqCst);
+            loop {
+                if cur >= self.limit {
+                    return Err(Errno::ENOMEM);
+                }
+                match self
+                    .live
+                    .compare_exchange(cur, cur + 1, Ordering::SeqCst, Ordering::SeqCst)
+                {
+                    Ok(_) => break,
+                    Err(next) => cur = next,
+                }
+            }
+            let page = vec![0u8; fe_abi::PAGE_SIZE].into_boxed_slice();
+            Ok(Box::into_raw(page) as *mut u8)
+        }
+
+        unsafe fn free(&self, ptr: *mut u8) {
+            // SAFETY: `ptr` came from `Box::into_raw` on a `PAGE_SIZE` slice.
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    ptr,
+                    fe_abi::PAGE_SIZE,
+                )));
+            }
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        fn has_room(&self) -> bool {
+            self.room.load(Ordering::SeqCst)
+        }
+    }
+
+    let source = Arc::new(CappedPages {
+        limit: 2,
+        live: AtomicUsize::new(0),
+        room: AtomicBool::new(true),
+    });
+    let root = NewNode {
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        now: 1,
+    };
+    let fs = TmpFs::<fe_hal::mock::TestLock>::with_pages(16 * 4096, root, source.clone());
+    let f = fs.create(1, "f", root).unwrap();
+    // Only 2 pages available from the page source, even though TmpFs limit is 16 pages.
+    assert_eq!(fs.write(f, 0, &[9u8; 3 * 4096], 2), Ok(2 * 4096));
+    assert_eq!(source.live.load(Ordering::SeqCst), 2);
+    assert_eq!(fs.write(f, 2 * 4096, b"z", 3), Err(Errno::ENOMEM));
+    // Metadata growth also stops when `has_room` returns false.
+    source.room.store(false, Ordering::SeqCst);
+    assert_eq!(fs.create(1, "g", root), Err(Errno::ENOMEM));
+    assert_eq!(fs.symlink(1, "s", "target", root), Err(Errno::ENOMEM));
+    source.room.store(true, Ordering::SeqCst);
+    // Truncating and unlinking return every page to the source.
+    fs.truncate(f, 4096, 4).unwrap();
+    assert_eq!(source.live.load(Ordering::SeqCst), 1);
+    fs.unlink(1, "f", 5).unwrap();
+    assert_eq!(source.live.load(Ordering::SeqCst), 0);
+    assert_eq!(fs.statfs().unwrap().free_bytes, 16 * 4096);
+}
+
+#[test]
+fn rename_and_hard_links_respect_the_byte_budget() {
+    let fs = tmpfs(4096);
+    let node = NewNode {
+        mode: 0o644,
+        uid: 1,
+        gid: 1,
+        now: 1,
+    };
+    let a = fs.create(1, "a", node).unwrap();
+    let mut links = 0usize;
+    let err = loop {
+        let name = format!("h{links:02}-{}", "b".repeat(120));
+        match fs.link(a, 1, &name, 2) {
+            Ok(()) => links += 1,
+            Err(e) => break e,
+        }
+        assert!(links < 50, "hard links bypassed byte budget");
+    };
+    assert_eq!(err, Errno::ENOSPC);
+    assert!(links > 0);
+    // Renaming a short name to a much longer name must fail with ENOSPC when full.
+    let long_name = "r".repeat(250);
+    assert_eq!(fs.rename(1, "a", 1, &long_name, 3), Err(Errno::ENOSPC));
+    assert_eq!(fs.lookup(1, "a"), Ok(a));
+    for i in 0..links {
+        let name = format!("h{i:02}-{}", "b".repeat(120));
+        fs.unlink(1, &name, 4).unwrap();
+    }
+    fs.unlink(1, "a", 5).unwrap();
     assert_eq!(fs.statfs().unwrap().free_bytes, 4096);
+}
+
+#[test]
+fn rename_checks_page_room_even_without_extra_bytes() {
+    use fe_vfs::{PageSource, TmpFs};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleRoom(AtomicBool);
+    impl PageSource for ToggleRoom {
+        fn alloc(&self) -> fe_abi::Result<*mut u8> {
+            let page = vec![0u8; fe_abi::PAGE_SIZE].into_boxed_slice();
+            Ok(Box::into_raw(page) as *mut u8)
+        }
+        unsafe fn free(&self, ptr: *mut u8) {
+            // SAFETY: `ptr` came from `Box::into_raw` on a `PAGE_SIZE` slice.
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    ptr,
+                    fe_abi::PAGE_SIZE,
+                )));
+            }
+        }
+        fn has_room(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    let source = Arc::new(ToggleRoom(AtomicBool::new(true)));
+    let root = NewNode {
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        now: 1,
+    };
+    let fs = TmpFs::<fe_hal::mock::TestLock>::with_pages(16 * 4096, root, source.clone());
+    let d1 = fs.mkdir(1, "d1", root).unwrap();
+    let d2 = fs.mkdir(1, "d2", root).unwrap();
+    let f = fs.create(d1, "longname", root).unwrap();
+    // Moving into an empty directory with a shorter or equal name has extra == 0,
+    // but still allocates BTreeMap nodes and must be refused when has_room() is false.
+    source.0.store(false, Ordering::SeqCst);
+    assert_eq!(fs.rename(d1, "longname", d2, "a", 2), Err(Errno::ENOMEM));
+    assert_eq!(
+        fs.rename(d1, "longname", d2, "longname", 2),
+        Err(Errno::ENOMEM)
+    );
+    assert_eq!(fs.lookup(d1, "longname"), Ok(f));
+    assert_eq!(fs.lookup(d2, "a"), Err(Errno::ENOENT));
+    source.0.store(true, Ordering::SeqCst);
+    fs.rename(d1, "longname", d2, "a", 3).unwrap();
+    assert_eq!(fs.lookup(d2, "a"), Ok(f));
+}
+
+#[test]
+fn symlink_checks_name_and_dir_before_budget_and_room() {
+    use fe_vfs::{PageSource, TmpFs};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleRoom(AtomicBool);
+    impl PageSource for ToggleRoom {
+        fn alloc(&self) -> fe_abi::Result<*mut u8> {
+            let page = vec![0u8; fe_abi::PAGE_SIZE].into_boxed_slice();
+            Ok(Box::into_raw(page) as *mut u8)
+        }
+        unsafe fn free(&self, ptr: *mut u8) {
+            // SAFETY: `ptr` came from `Box::into_raw` on a `PAGE_SIZE` slice.
+            unsafe {
+                drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                    ptr,
+                    fe_abi::PAGE_SIZE,
+                )));
+            }
+        }
+        fn has_room(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    let source = Arc::new(ToggleRoom(AtomicBool::new(true)));
+    let root = NewNode {
+        mode: 0o755,
+        uid: 0,
+        gid: 0,
+        now: 1,
+    };
+    let fs = TmpFs::<fe_hal::mock::TestLock>::with_pages(4096, root, source.clone());
+    let f = fs.create(1, "existing", root).unwrap();
+    // Fill remaining byte budget completely with a file page or long names.
+    let mut i = 0usize;
+    while fs
+        .symlink(1, &format!("s{i:02}"), &"x".repeat(200), root)
+        .is_ok()
+    {
+        i += 1;
+    }
+    let long = "a".repeat(fe_abi::fs::NAME_MAX + 1);
+    // When budget is full (ENOSPC), EEXIST/ENAMETOOLONG/EINVAL/ENOTDIR must win.
+    assert_eq!(fs.symlink(1, "existing", "t", root), Err(Errno::EEXIST));
+    assert_eq!(fs.symlink(1, &long, "t", root), Err(Errno::ENAMETOOLONG));
+    assert_eq!(fs.symlink(1, "a/b", "t", root), Err(Errno::EINVAL));
+    assert_eq!(fs.symlink(f, "child", "t", root), Err(Errno::ENOTDIR));
+
+    // When has_room() is false (ENOMEM), the same errors must still win.
+    source.0.store(false, Ordering::SeqCst);
+    assert_eq!(fs.symlink(1, "existing", "t", root), Err(Errno::EEXIST));
+    assert_eq!(fs.symlink(1, &long, "t", root), Err(Errno::ENAMETOOLONG));
+    assert_eq!(fs.symlink(1, "a/b", "t", root), Err(Errno::EINVAL));
+    assert_eq!(fs.symlink(f, "child", "t", root), Err(Errno::ENOTDIR));
 }

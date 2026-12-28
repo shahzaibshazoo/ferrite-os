@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use fe_users::{
     Database, Error, GID_ADMIN, GID_VIDEO, HomeStatus, NewUser, PasswordState, Removal,
-    STANDARD_FOLDERS, UserChange,
+    STANDARD_FOLDERS, UserChange, validate_password_hash,
 };
 
 struct Root {
@@ -17,11 +17,50 @@ struct Root {
     db: Database,
 }
 
+fn ancestors_traversable(path: &Path) -> bool {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let Ok(cwd) = std::env::current_dir() else {
+            return false;
+        };
+        cwd.join(path)
+    };
+    let mut probe = abs.as_path();
+    while !probe.exists() {
+        let Some(up) = probe.parent() else {
+            return false;
+        };
+        probe = up;
+    }
+    let Ok(canonical) = fs::canonicalize(probe) else {
+        return false;
+    };
+    let mut cur = canonical.as_path();
+    loop {
+        let Ok(meta) = fs::metadata(cur) else {
+            return false;
+        };
+        if !meta.is_dir() || meta.mode() & 0o001 == 0 {
+            return false;
+        }
+        match cur.parent() {
+            Some(up) if up != cur => cur = up,
+            _ => return true,
+        }
+    }
+}
+
 impl Root {
     fn new(name: &str) -> Root {
-        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+        let candidate = std::env::var_os("CARGO_TARGET_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")));
+        let base = if ancestors_traversable(&candidate) {
+            candidate
+        } else {
+            std::env::temp_dir()
+        };
         let dir = base.join(format!("fe-users-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -169,8 +208,9 @@ fn bad_requests_change_nothing() {
     assert_eq!(try_add(NewUser::new("Bob")), Err(Error::InvalidName));
     assert_eq!(try_add(NewUser::new("../bob")), Err(Error::InvalidName));
     assert_eq!(try_add(NewUser::new("ada")), Err(Error::Exists));
-    assert_eq!(try_add(NewUser::new("root")), Err(Error::Exists));
-    assert_eq!(try_add(NewUser::new("video")), Err(Error::Exists));
+    assert_eq!(try_add(NewUser::new("root")), Err(Error::InvalidName));
+    assert_eq!(try_add(NewUser::new("admin")), Err(Error::InvalidName));
+    assert_eq!(try_add(NewUser::new("video")), Err(Error::InvalidName));
     assert_eq!(
         try_add(NewUser {
             full_name: "x:0:0",
@@ -706,6 +746,12 @@ fn processes_changing_at_once_lose_nothing() {
 fn a_session_starts_clean() {
     let root = Root::initialised("session");
     let me = fs::metadata(&root.dir).unwrap();
+    if me.uid() == 0 {
+        eprintln!(
+            "skipping a_session_starts_clean: running as uid 0 where uid 0 is already held by root"
+        );
+        return;
+    }
     let new = NewUser {
         uid: Some(me.uid()),
         ..NewUser::new("ada")
@@ -784,4 +830,475 @@ fn logs_and_last_logins() {
     root.db.record_login("../../etc/shadow", "x").unwrap();
     assert_eq!(root.db.last_login("../../etc/passwd"), None);
     assert!(root.text("etc/shadow").starts_with("root:"));
+}
+
+#[test]
+fn session_environment_and_fallbacks_work_under_any_uid() {
+    let root = Root::initialised("session-any");
+    let host_uid = fs::metadata(&root.dir).unwrap().uid();
+    let user = root
+        .db
+        .add_user(&NewUser {
+            uid: (host_uid != 0).then_some(host_uid),
+            ..NewUser::new("ada")
+        })
+        .unwrap()
+        .user;
+    let session = root.db.session(&user, Some("../bad")).unwrap();
+    assert_eq!(session.var("TERM"), Some("xterm-256color"));
+    assert_eq!(session.shell(), "/bin/sh");
+    assert_eq!(session.directory(), root.file("home/ada").to_str().unwrap());
+    assert_eq!(session.groups(), [user.gid]);
+
+    let mut homeless = user.clone();
+    homeless.home = "/home/not-there".into();
+    homeless.shell = String::new();
+    let fallback = root.db.session(&homeless, Some("vt100")).unwrap();
+    assert_eq!(fallback.var("TERM"), Some("vt100"));
+    assert_eq!(fallback.directory(), "/");
+    assert_eq!(fallback.shell(), "/bin/sh");
+
+    // When running as root, spawning a session actually drops to the user's uid and gid.
+    let me = fs::metadata(&root.dir).unwrap();
+    if me.uid() == 0 {
+        let out = session.command("/usr/bin/env").output().unwrap();
+        assert!(out.status.success());
+        let mut lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                "HOME=/home/ada",
+                "LOGNAME=ada",
+                "PATH=/bin",
+                "SHELL=/bin/sh",
+                "TERM=xterm-256color",
+                "USER=ada",
+            ]
+        );
+        let out = session
+            .shell_command()
+            .args(["-c", "echo $0; pwd; id -u; id -g"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("-sh\n{}\n{}\n{}\n", session.directory(), user.uid, user.gid)
+        );
+    }
+}
+
+#[test]
+fn add_user_with_hash_and_set_password_hash_validate_and_authenticate() {
+    let root = Root::initialised("password-hash");
+    // Reference Argon2id vector for password "password".
+    let reference =
+        "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+    assert_eq!(validate_password_hash(reference), Ok(()));
+
+    let added = root
+        .db
+        .add_user_with_hash(
+            &NewUser {
+                full_name: "First Boot",
+                admin: true,
+                ..NewUser::new("ada")
+            },
+            reference,
+        )
+        .unwrap();
+    assert_eq!(added.user.name, "ada");
+    assert_eq!(root.mode("etc/shadow"), 0o600);
+    assert_eq!(root.db.password_state("ada").unwrap(), PasswordState::Set);
+    assert_eq!(
+        root.db.authenticate("ada", b"password").unwrap(),
+        Some(added.user.clone())
+    );
+    assert_eq!(root.db.authenticate("ada", b"wrongpass").unwrap(), None);
+
+    // Reject supplying both a plain password and a hash.
+    assert_eq!(
+        root.db
+            .add_user_with_hash(
+                &NewUser {
+                    password: Some(b"plain pass"),
+                    ..NewUser::new("both")
+                },
+                reference,
+            )
+            .err(),
+        Some(Error::InvalidField("password"))
+    );
+    assert!(root.db.user("both").unwrap().is_none());
+
+    // Reject plaintext, bad params, colons, newlines and malformed base64.
+    for bad in [
+        "plaintext",
+        "$argon2i$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        "$argon2id$v=19$m=999999,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        "$argon2id$v=19$m=8,t=1,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc:extra",
+        "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc\n",
+        "$argon2id$v=19$m=19456,t=2,p=1$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHR$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPd",
+        "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAB$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA",
+    ] {
+        assert_eq!(
+            root.db.add_user_with_hash(&NewUser::new("bad"), bad).err(),
+            Some(Error::InvalidField("password hash")),
+            "{bad:?}"
+        );
+        assert_eq!(
+            root.db.set_password_hash("ada", bad),
+            Err(Error::InvalidField("password hash")),
+            "{bad:?}"
+        );
+    }
+    assert!(root.db.user("bad").unwrap().is_none());
+
+    // set_password_hash sets a valid hash, unlocks the account and preserves mode 0600.
+    let bob = root.add("bob");
+    assert_eq!(
+        root.db.password_state("bob").unwrap(),
+        PasswordState::Locked
+    );
+    root.db.set_password_hash("bob", reference).unwrap();
+    assert_eq!(root.mode("etc/shadow"), 0o600);
+    assert_eq!(root.db.password_state("bob").unwrap(), PasswordState::Set);
+    assert_eq!(root.db.authenticate("bob", b"password").unwrap(), Some(bob));
+    assert_eq!(
+        root.db.set_password_hash("nobody", reference),
+        Err(Error::NoSuchUser)
+    );
+}
+
+#[test]
+fn userdel_remove_force_refuses_when_user_has_running_process() {
+    let root = Root::initialised("remove-live-force");
+    let ada = root.add("ada");
+    let note = root.dir.join("home/ada/note");
+    fs::write(&note, "keep me").unwrap();
+
+    // Provide a procfs view under the test root.
+    let proc_dir = root.dir.join("proc");
+    let mut live_child: Option<std::process::Child> = None;
+    let fake_pid_dir = proc_dir.join("999999");
+
+    if fe_ulib::process::getuid() == 0 {
+        // As root we can spawn a real child process owned by ada's UID and
+        // point `<root>/proc` at the real `/proc`.
+        use std::os::unix::process::CommandExt;
+        std::os::unix::fs::symlink("/proc", &proc_dir).unwrap();
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .uid(ada.uid)
+            .gid(ada.gid)
+            .spawn()
+            .unwrap();
+        // Wait briefly until the child's status reflects ada's UID.
+        let status_path = format!("/proc/{}/status", child.id());
+        let expected = format!("Uid:\t{}", ada.uid);
+        for _ in 0..50 {
+            if fs::read_to_string(&status_path).is_ok_and(|s| s.contains(&expected)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        live_child = Some(child);
+    } else {
+        fs::create_dir_all(&fake_pid_dir).unwrap();
+        fs::write(
+            fake_pid_dir.join("status"),
+            format!(
+                "Name:\tsleep\nState:\tS (sleeping)\nUid:\t{0}\t{0}\t{0}\t{0}\n",
+                ada.uid
+            ),
+        )
+        .unwrap();
+    }
+
+    let force_remove = Removal {
+        home: true,
+        force: true,
+    };
+    let res = root.db.remove_user("ada", force_remove);
+    if let Some(mut child) = live_child {
+        let _ = child.kill();
+        let _ = child.wait();
+    } else {
+        let _ = fs::remove_dir_all(&fake_pid_dir);
+    }
+
+    assert_eq!(res, Err(Error::InUse));
+    assert!(root.db.user("ada").unwrap().is_some());
+    assert_eq!(fs::read_to_string(&note).unwrap(), "keep me");
+
+    // Once no live processes remain for ada, `userdel -r -f` succeeds.
+    root.db.remove_user("ada", force_remove).unwrap();
+    assert!(root.db.user("ada").unwrap().is_none());
+    assert!(!root.dir.join("home/ada").exists());
+}
+
+#[test]
+fn removing_home_with_symlink_traps_never_deletes_outside_targets() {
+    let root = Root::initialised("remove-symlink-trap");
+    let _ada = root.add("ada");
+    let outside_dir = root.dir.join("outside_secret");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_nested = outside_dir.join("keep.txt");
+    fs::write(&outside_nested, "must survive").unwrap();
+    let outside_file = root.dir.join("outside_file.txt");
+    fs::write(&outside_file, "also survive").unwrap();
+
+    // Plant symlink traps pointing outside the home directory.
+    let nested = root.dir.join("home/ada/sub");
+    fs::create_dir_all(&nested).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, root.dir.join("home/ada/escape_dir")).unwrap();
+    std::os::unix::fs::symlink(&outside_file, nested.join("escape_file")).unwrap();
+    std::os::unix::fs::symlink("../..", nested.join("escape_parent")).unwrap();
+
+    root.db
+        .remove_user(
+            "ada",
+            Removal {
+                home: true,
+                force: true,
+            },
+        )
+        .unwrap();
+
+    assert!(!root.dir.join("home/ada").exists());
+    assert_eq!(fs::read_to_string(&outside_nested).unwrap(), "must survive");
+    assert_eq!(fs::read_to_string(&outside_file).unwrap(), "also survive");
+
+    // If `/home` itself is replaced by a symlink, removal refuses with Insecure.
+    let root2 = Root::initialised("remove-symlink-parent");
+    let _bob = root2.add("bob");
+    let decoy = root2.dir.join("decoy_home");
+    fs::rename(root2.dir.join("home"), &decoy).unwrap();
+    std::os::unix::fs::symlink(&decoy, root2.dir.join("home")).unwrap();
+    assert_eq!(
+        root2.db.remove_user(
+            "bob",
+            Removal {
+                home: true,
+                force: true,
+            },
+        ),
+        Err(Error::Insecure)
+    );
+    assert!(decoy.join("bob").exists());
+}
+
+#[test]
+fn existing_root_owned_home_is_repaired_and_symlink_is_refused() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = Root::initialised("repair-home");
+    let home = root.dir.join("home/ada");
+    fs::create_dir_all(home.join(".config")).unwrap();
+    fs::write(home.join(".config/pref"), "kept").unwrap();
+    // Simulate a power cut after `mkdir` left `home/ada` with default 0755 mode
+    // (and root ownership when running as root).
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let added = root.db.add_user(&NewUser::new("ada")).unwrap();
+    assert_eq!(added.home, Some(HomeStatus::Existed));
+    assert_eq!(root.text("home/ada/.config/pref"), "kept");
+
+    let home_meta = fs::symlink_metadata(&home).unwrap();
+    assert_eq!(home_meta.mode() & 0o7777, 0o700);
+    if fe_ulib::process::getuid() == 0 {
+        assert_eq!(home_meta.uid(), added.user.uid);
+        assert_eq!(home_meta.gid(), added.user.gid);
+        let nested_meta = fs::symlink_metadata(home.join(".config/pref")).unwrap();
+        assert_eq!(nested_meta.uid(), added.user.uid);
+        assert_eq!(nested_meta.gid(), added.user.gid);
+    }
+
+    // An existing symlink at `/home/<user>` must be refused, leaving its target untouched.
+    let outside = root.dir.join("outside_target");
+    fs::create_dir_all(&outside).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&outside, root.dir.join("home/evil")).unwrap();
+
+    assert_eq!(
+        root.db.add_user(&NewUser::new("evil")).err(),
+        Some(Error::Insecure)
+    );
+    assert!(root.db.user("evil").unwrap().is_none());
+    let outside_meta = fs::symlink_metadata(&outside).unwrap();
+    assert_eq!(outside_meta.mode() & 0o7777, 0o755);
+    if fe_ulib::process::getuid() == 0 {
+        assert_eq!(outside_meta.uid(), 0);
+    }
+}
+
+#[test]
+fn existing_home_with_hardlink_is_refused() {
+    let root = Root::initialised("repair-hardlink");
+    let outside = root.dir.join("outside_secret.txt");
+    fs::write(&outside, "root secret").unwrap();
+    let home = root.dir.join("home/ada");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::hard_link(&outside, home.join("trap_link")).unwrap();
+
+    let res = root.db.add_user(&NewUser {
+        uid: Some(2000),
+        ..NewUser::new("ada")
+    });
+    assert_eq!(res.err(), Some(Error::Insecure));
+    assert!(root.db.user("ada").unwrap().is_none());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "root secret");
+    if fe_ulib::process::getuid() == 0 {
+        assert_eq!(fs::symlink_metadata(&outside).unwrap().uid(), 0);
+    }
+}
+
+#[test]
+fn remove_user_in_use_leaves_database_files_unchanged() {
+    let root = Root::initialised("remove-inuse-atomic");
+    let ada = root.add("ada");
+    let _bob = root.add("bob");
+    let note = root.dir.join("home/ada/note.txt");
+    fs::write(&note, "keep").unwrap();
+
+    // Simulate a setuid-root process whose real UID is ada while effective UID is 0.
+    let fake_proc = root.dir.join("proc/777777");
+    fs::create_dir_all(&fake_proc).unwrap();
+    fs::write(
+        fake_proc.join("status"),
+        format!(
+            "Name:\tsudo\nState:\tS (sleeping)\nUid:\t{}\t0\t0\t0\n",
+            ada.uid
+        ),
+    )
+    .unwrap();
+
+    let before = (
+        root.text("etc/passwd"),
+        root.text("etc/shadow"),
+        root.text("etc/group"),
+    );
+
+    for force in [false, true] {
+        let res = root.db.remove_user("ada", Removal { home: true, force });
+        assert_eq!(res, Err(Error::InUse));
+        assert_eq!(
+            (
+                root.text("etc/passwd"),
+                root.text("etc/shadow"),
+                root.text("etc/group"),
+            ),
+            before
+        );
+        assert_eq!(fs::read_to_string(&note).unwrap(), "keep");
+    }
+
+    // A zombie process with ada's real UID must not block removal.
+    fs::write(
+        fake_proc.join("status"),
+        format!(
+            "Name:\tsudo\nState:\tZ (zombie)\nUid:\t{}\t0\t0\t0\n",
+            ada.uid
+        ),
+    )
+    .unwrap();
+    root.db
+        .remove_user(
+            "ada",
+            Removal {
+                home: true,
+                force: false,
+            },
+        )
+        .unwrap();
+    assert!(root.db.user("ada").unwrap().is_none());
+    assert!(!root.dir.join("home/ada").exists());
+}
+
+#[test]
+fn removing_home_with_readonly_subdirs_and_symlinks_succeeds() {
+    let root = Root::initialised("remove-ro-subdir");
+    let _ada = root.add("ada");
+    let outside = root.dir.join("outside.txt");
+    fs::write(&outside, "intact").unwrap();
+
+    let ro_dir = root.dir.join("home/ada/locked_dir");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(ro_dir.join("inner.txt"), "remove me").unwrap();
+    std::os::unix::fs::symlink(&outside, ro_dir.join("escape")).unwrap();
+    // Make the subdirectory read-only (0500) so unlinking inside requires
+    // fd-pinned fchmod(0700) before descending.
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    root.db
+        .remove_user(
+            "ada",
+            Removal {
+                home: true,
+                force: true,
+            },
+        )
+        .unwrap();
+
+    assert!(!root.dir.join("home/ada").exists());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "intact");
+}
+
+#[test]
+fn session_falls_back_to_root_when_ancestor_is_0700() {
+    let root = Root::initialised("session-ancestor-0700");
+    let locked = root.dir.join("locked_parent");
+    let nested = locked.join("sysroot");
+    fs::create_dir_all(&nested).unwrap();
+    let db = Database::at(nested.to_str().unwrap());
+    db.init().unwrap();
+    let ada = db
+        .add_user(&NewUser {
+            uid: Some(2000),
+            ..NewUser::new("ada")
+        })
+        .unwrap()
+        .user;
+    let ada_home = nested.join("home/ada");
+    // Leaf directory itself is traversable by everyone, while an ancestor is 0700.
+    fs::set_permissions(&ada_home, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let session = db.session(&ada, None).unwrap();
+    assert_eq!(session.directory(), "/");
+
+    // Once the ancestor grants execute permission, the home directory is usable.
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    let usable = db.session(&ada, None).unwrap();
+    assert_eq!(usable.directory(), ada_home.to_str().unwrap());
+}
+
+#[test]
+fn reserved_usernames_are_rejected_before_init() {
+    let root = Root::new("reserved-before-init");
+    fs::create_dir_all(root.file("etc")).unwrap();
+    fs::create_dir_all(root.file("home")).unwrap();
+    let reference =
+        "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+    for name in ["root", "admin", "video"] {
+        assert_eq!(
+            root.db.add_user(&NewUser::new(name)).err(),
+            Some(Error::InvalidName),
+            "add_user({name})"
+        );
+        assert_eq!(
+            root.db
+                .add_user_with_hash(&NewUser::new(name), reference)
+                .err(),
+            Some(Error::InvalidName),
+            "add_user_with_hash({name})"
+        );
+    }
+    assert!(root.db.users().unwrap().is_empty());
+    assert!(root.db.groups().unwrap().is_empty());
 }

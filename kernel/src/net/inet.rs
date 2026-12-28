@@ -254,8 +254,8 @@ impl File for InetSocket {
         self.state.load(Ordering::SeqCst)
     }
 
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [Some(&self.changed), None]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [Some(&self.changed), None, None]
     }
 
     fn socket(&self) -> Option<&dyn Socket> {

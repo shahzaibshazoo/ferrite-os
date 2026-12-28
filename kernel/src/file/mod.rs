@@ -57,7 +57,14 @@ pub trait File: Send + Sync {
     }
 
     /// `argument` is a pointer into `space` for all requests of `fe_abi::tty`.
-    fn ioctl(&self, _request: usize, _argument: usize, _space: &AddressSpace) -> Result<usize> {
+    /// `flags` holds the open access flags of the descriptor (`open::READ`, `open::WRITE`, ...).
+    fn ioctl(
+        &self,
+        _request: usize,
+        _argument: usize,
+        _space: &AddressSpace,
+        _flags: u32,
+    ) -> Result<usize> {
         Err(Errno::ENOTTY)
     }
 
@@ -67,8 +74,8 @@ pub trait File: Send + Sync {
     }
 
     /// Queues that are woken after each change of what `poll` returns. Objects that are always ready have none.
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [None, None]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [None, None, None]
     }
 
     fn socket(&self) -> Option<&dyn Socket> {
@@ -166,9 +173,57 @@ struct Slot {
     close_on_exec: bool,
 }
 
+struct Table {
+    slots: Vec<Option<Slot>>,
+    used: usize,
+    reserved: usize,
+}
+
+impl Table {
+    fn alloc_index(&mut self) -> usize {
+        match self.slots.iter().position(Option::is_none) {
+            Some(i) => i,
+            None => {
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+        }
+    }
+}
+
+/// A reserved descriptor place that returns to the table unless [`FdSlot::fill`] consumes it.
+pub struct FdSlot<'a> {
+    table: &'a Descriptors,
+    active: bool,
+}
+
+impl FdSlot<'_> {
+    /// Places `file` at the lowest free descriptor number.
+    pub fn fill(mut self, file: Arc<OpenFile>, close_on_exec: bool) -> i32 {
+        let mut t = self.table.table.lock();
+        self.active = false;
+        t.reserved -= 1;
+        let i = t.alloc_index();
+        t.slots[i] = Some(Slot {
+            file,
+            close_on_exec,
+        });
+        t.used += 1;
+        i as i32
+    }
+}
+
+impl Drop for FdSlot<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.table.table.lock().reserved -= 1;
+        }
+    }
+}
+
 /// Descriptor table of a process. Files are dropped after the lock is released, because closing may sleep.
 pub struct Descriptors {
-    slots: SpinLock<Vec<Option<Slot>>>,
+    table: SpinLock<Table>,
 }
 
 impl Descriptors {
@@ -176,17 +231,34 @@ impl Descriptors {
 
     pub fn new() -> Descriptors {
         Descriptors {
-            slots: SpinLock::new(Vec::new()),
+            table: SpinLock::new(Table {
+                slots: Vec::new(),
+                used: 0,
+                reserved: 0,
+            }),
         }
     }
 
     pub fn get(&self, fd: i32) -> Result<Arc<OpenFile>> {
-        let slots = self.slots.lock();
+        let t = self.table.lock();
         usize::try_from(fd)
             .ok()
-            .and_then(|i| slots.get(i)?.as_ref())
+            .and_then(|i| t.slots.get(i)?.as_ref())
             .map(|s| s.file.clone())
             .ok_or(Errno::EBADF)
+    }
+
+    /// Reserves a descriptor place before work that creates or changes a file.
+    pub fn reserve(&self) -> Result<FdSlot<'_>> {
+        let mut t = self.table.lock();
+        if t.used + t.reserved >= Self::MAX {
+            return Err(Errno::EMFILE);
+        }
+        t.reserved += 1;
+        Ok(FdSlot {
+            table: self,
+            active: true,
+        })
     }
 
     /// Lowest free number.
@@ -195,20 +267,15 @@ impl Descriptors {
             file,
             close_on_exec,
         };
-        let mut slots = self.slots.lock();
-        let i = match slots.iter().position(Option::is_none) {
-            Some(i) => i,
-            None if slots.len() < Self::MAX => {
-                slots.push(None);
-                slots.len() - 1
-            }
-            None => {
-                drop(slots);
-                drop(slot);
-                return Err(Errno::EMFILE);
-            }
-        };
-        slots[i] = Some(slot);
+        let mut t = self.table.lock();
+        if t.used + t.reserved >= Self::MAX {
+            drop(t);
+            drop(slot);
+            return Err(Errno::EMFILE);
+        }
+        let i = t.alloc_index();
+        t.slots[i] = Some(slot);
+        t.used += 1;
         Ok(i as i32)
     }
 
@@ -218,15 +285,26 @@ impl Descriptors {
             .ok()
             .filter(|&i| i < Self::MAX)
             .ok_or(Errno::EBADF)?;
+        let slot = Slot {
+            file,
+            close_on_exec,
+        };
         let old = {
-            let mut slots = self.slots.lock();
-            if slots.len() <= i {
-                slots.resize_with(i + 1, || None);
+            let mut t = self.table.lock();
+            let replacing = t.slots.get(i).is_some_and(Option::is_some);
+            if !replacing && t.used + t.reserved >= Self::MAX {
+                drop(t);
+                drop(slot);
+                return Err(Errno::EMFILE);
             }
-            slots[i].replace(Slot {
-                file,
-                close_on_exec,
-            })
+            if t.slots.len() <= i {
+                t.slots.resize_with(i + 1, || None);
+            }
+            let prev = t.slots[i].replace(slot);
+            if prev.is_none() {
+                t.used += 1;
+            }
+            prev
         };
         drop(old);
         Ok(())
@@ -234,36 +312,38 @@ impl Descriptors {
 
     /// Takes a descriptor out of the table. The file is closed when the caller drops it.
     pub fn remove(&self, fd: i32) -> Result<Arc<OpenFile>> {
-        let mut slots = self.slots.lock();
-        usize::try_from(fd)
+        let mut t = self.table.lock();
+        let taken = usize::try_from(fd)
             .ok()
-            .and_then(|i| slots.get_mut(i)?.take())
+            .and_then(|i| t.slots.get_mut(i)?.take())
             .map(|s| s.file)
-            .ok_or(Errno::EBADF)
+            .ok_or(Errno::EBADF)?;
+        t.used -= 1;
+        Ok(taken)
     }
 
     pub fn close_on_exec(&self, fd: i32) -> Result<bool> {
-        let slots = self.slots.lock();
+        let t = self.table.lock();
         usize::try_from(fd)
             .ok()
-            .and_then(|i| slots.get(i)?.as_ref())
+            .and_then(|i| t.slots.get(i)?.as_ref())
             .map(|s| s.close_on_exec)
             .ok_or(Errno::EBADF)
     }
 
     pub fn set_close_on_exec(&self, fd: i32, on: bool) -> Result<()> {
-        let mut slots = self.slots.lock();
+        let mut t = self.table.lock();
         usize::try_from(fd)
             .ok()
-            .and_then(|i| slots.get_mut(i)?.as_mut())
+            .and_then(|i| t.slots.get_mut(i)?.as_mut())
             .map(|s| s.close_on_exec = on)
             .ok_or(Errno::EBADF)
     }
 
     /// Numbers in use with their files, for /proc.
     pub fn list(&self) -> Vec<(i32, Arc<OpenFile>)> {
-        let slots = self.slots.lock();
-        slots
+        let t = self.table.lock();
+        t.slots
             .iter()
             .enumerate()
             .filter_map(|(i, s)| Some((i as i32, s.as_ref()?.file.clone())))
@@ -271,7 +351,11 @@ impl Descriptors {
     }
 
     pub fn clear(&self) {
-        let old = core::mem::take(&mut *self.slots.lock());
+        let old = {
+            let mut t = self.table.lock();
+            t.used = 0;
+            core::mem::take(&mut t.slots)
+        };
         drop(old);
     }
 }

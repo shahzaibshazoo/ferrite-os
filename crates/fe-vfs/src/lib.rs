@@ -74,7 +74,7 @@ pub use node::Node;
 pub use nodefs::{Entry, NodeFs, Numbered, NumberedFile, Perm};
 pub use partition::Partition;
 pub use path::{SYMLINK_MAX, check_name};
-pub use tmpfs::TmpFs;
+pub use tmpfs::{PageSource, TmpFs};
 pub use vfs::{KEEP_ID, Vfs};
 
 /// Compiles and runs the example in the README.

@@ -174,6 +174,7 @@ pub fn processes(c: &Call) -> Result<usize> {
 
 /// KLOG_READ. The offset counts from the oldest text that is still there.
 pub fn read_log(c: &Call) -> Result<usize> {
+    c.need_root()?;
     let mut buf = alloc::vec![0; c.args[1].min(64 << 10)];
     let (n, _) = log::read(log::start().saturating_add(c.args[2] as u64), &mut buf);
     c.space().write(c.args[0], &buf[..n])?;

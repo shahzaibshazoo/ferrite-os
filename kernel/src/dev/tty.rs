@@ -235,16 +235,26 @@ impl Line {
         at: usize,
         space: &AddressSpace,
         is_master: bool,
+        flags: u32,
     ) -> Result<usize> {
         // The program behind the master is no part of the session and may change everything.
         let who = if is_master { None } else { caller() };
+        let need_write = || {
+            if flags & open::WRITE == 0 {
+                Err(Errno::EBADF)
+            } else {
+                Ok(())
+            }
+        };
         match request {
             IOCTL_GET_WINSIZE => {
                 let size = self.pty.lock().winsize();
                 space.put(at, &size)?;
             }
             IOCTL_SET_WINSIZE => {
+                need_write()?;
                 let size: WinSize = space.get(at)?;
+                self.may_change(who)?;
                 let effects = self.pty.lock().set_winsize(size);
                 self.apply(&effects);
             }
@@ -253,6 +263,7 @@ impl Line {
                 space.put(at, &modes)?;
             }
             IOCTL_SET_TERMIOS => {
+                need_write()?;
                 let modes: Termios = space.get(at)?;
                 self.may_change(who)?;
                 let effects = self.pty.lock().set_termios(modes);
@@ -263,6 +274,7 @@ impl Line {
                 space.put(at, &group)?;
             }
             IOCTL_SET_FOREGROUND => {
+                need_write()?;
                 let group: i32 = space.get(at)?;
                 let session = self.pty.lock().tty().session();
                 if session == 0 || who.is_none_or(|w| w.session != session) {
@@ -337,14 +349,20 @@ impl File for TerminalEnd {
     fn write(&self, _at: &mut u64, buf: &[u8], how: Sleep) -> Result<usize> {
         self.0.write(buf, how)
     }
-    fn ioctl(&self, request: usize, argument: usize, space: &AddressSpace) -> Result<usize> {
-        self.0.ioctl(request, argument, space, false)
+    fn ioctl(
+        &self,
+        request: usize,
+        argument: usize,
+        space: &AddressSpace,
+        flags: u32,
+    ) -> Result<usize> {
+        self.0.ioctl(request, argument, space, false, flags)
     }
     fn poll(&self) -> u16 {
         self.0.pty.lock().terminal_poll()
     }
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [Some(&self.0.readers), Some(&self.0.writers)]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [Some(&self.0.readers), Some(&self.0.writers), None]
     }
     fn terminal(&self) -> Option<&dyn Terminal> {
         Some(self)
@@ -395,14 +413,20 @@ impl File for MasterEnd {
         self.0
             .retry(&self.0.master, how, |pty| Ok(pty.master_write(piece)?))
     }
-    fn ioctl(&self, request: usize, argument: usize, space: &AddressSpace) -> Result<usize> {
-        self.0.ioctl(request, argument, space, true)
+    fn ioctl(
+        &self,
+        request: usize,
+        argument: usize,
+        space: &AddressSpace,
+        flags: u32,
+    ) -> Result<usize> {
+        self.0.ioctl(request, argument, space, true, flags)
     }
     fn poll(&self) -> u16 {
         self.0.pty.lock().master_poll()
     }
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [Some(&self.0.master), None]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [Some(&self.0.master), None, None]
     }
 }
 

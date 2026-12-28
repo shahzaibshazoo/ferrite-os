@@ -31,7 +31,7 @@ impl Context {
             delay: Duration::from_secs(2),
         };
         #[cfg(not(target_os = "none"))]
-        let context = context.from_environment();
+        let context = context.with_environment();
         context
     }
 
@@ -42,10 +42,11 @@ impl Context {
     /// still opened with the rights of whoever runs the program, and a program
     /// with more rights than its caller ignores the variables.
     #[cfg(not(target_os = "none"))]
-    fn from_environment(mut self) -> Context {
+    fn with_environment(mut self) -> Context {
         use fe_ulib::env::var;
-        let plain =
-            process::getuid() == process::getruid() && process::getgid() == process::getrgid();
+        let plain = process::getuid() == process::getruid()
+            && process::getgid() == process::getrgid()
+            && !is_secure_execution();
         if let Ok(root) = var("FERRITE_ACCOUNTS_ROOT")
             && plain
         {
@@ -56,6 +57,23 @@ impl Context {
                 .and_then(|u| u.parse().ok())
             {
                 self.ruid = uid;
+                self.rgid = self
+                    .db
+                    .user_by_id(uid)
+                    .ok()
+                    .flatten()
+                    .map_or(uid, |u| u.gid);
+            }
+            if let Some(gid) = var("FERRITE_ACCOUNTS_GID")
+                .ok()
+                .and_then(|g| g.parse().ok())
+            {
+                self.rgid = gid;
+            }
+            if let Ok(flag) = var("FERRITE_ACCOUNTS_PRIVILEGED")
+                && matches!(flag.as_str(), "0" | "false")
+            {
+                self.privileged = false;
             }
             if let Some(ms) = var("FERRITE_ACCOUNTS_DELAY_MS")
                 .ok()
@@ -100,4 +118,30 @@ pub fn arguments(spec: &Command, args: &[String]) -> Result<Matches, i32> {
         }
         e.exit_code()
     })
+}
+
+#[cfg(target_os = "linux")]
+fn is_secure_execution() -> bool {
+    const AT_SECURE: usize = 23;
+    unsafe extern "C" {
+        fn getauxval(kind: usize) -> usize;
+    }
+    // SAFETY: `getauxval` queries an integer entry in the process auxiliary
+    // vector and dereferences no caller pointers.
+    unsafe { getauxval(AT_SECURE) != 0 }
+}
+
+#[cfg(all(not(target_os = "none"), not(target_os = "linux")))]
+fn is_secure_execution() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_test_process_is_not_at_secure() {
+        assert!(!is_secure_execution());
+    }
 }

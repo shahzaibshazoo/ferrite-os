@@ -1,6 +1,6 @@
 # fe-ui, the widget toolkit
 
-* State on 29 December 2026: **shared public interface and testing harness implemented**
+* State on 29 December 2026: **shared public interface, multi-window/overlay contract, and testing harness implemented**
 * Paths: `crates/fe-ui`
 * Builds on: [gfx](gfx.md), [font](font.md), [theme](theme.md), [display](display.md), [ulib](ulib.md), [image](image.md), [util](util.md)
 
@@ -14,34 +14,51 @@ The crate is split along a clean directory boundary so parallel tracks do not co
 
 ## Public interface contract
 
-### Application lifecycle (`fe_ui::app`)
+### Application lifecycle and multi-window model (`fe_ui::app`)
 
-* `App` trait: requires `fn update(&mut self, ui: &mut Ui<'_>)`, with optional defaults `on_close_requested(&mut self) -> bool`, `on_event(&mut self, event: &UiEvent)`, and `on_appearance_changed(&mut self, appearance: &Appearance)`.
+* `WindowId` (re-exported from `fe_display`), `PRIMARY_WINDOW` (`1`), and `primary_window_key() -> Id`.
+* `App` trait: requires `fn update(&mut self, ui: &mut Ui<'_>)` for single-window apps, with optional multi-window and lifecycle defaults:
+  * `update_window(&mut self, window_id: WindowId, ui: &mut Ui<'_>)`: defaults to `self.update(ui)`. Multi-window apps either override `update_window` or inspect `ui.window_id()`, `ui.window_key()`, and `ui.is_primary_window()`.
+  * `on_close_requested(&mut self) -> bool` and `on_window_close_requested(&mut self, window_id: WindowId) -> bool` (defaults to `on_close_requested`).
+  * `on_event(&mut self, event: &UiEvent)` and `on_window_event(&mut self, window_id: WindowId, event: &UiEvent)` (defaults to `on_event`).
+  * `on_window_opened(&mut self, window_id: WindowId, key: Id)` and `on_window_closed(&mut self, window_id: WindowId, key: Id)`.
+  * `on_appearance_changed(&mut self, appearance: &Appearance)`.
 * `WindowOptions`: builder for `app_id`, `title`, `icon`, `size`, `min_size`, `max_size`, `kind` (`fe_display::WindowKind`), optional `theme` and `scale`, and `to_window_spec(scale)`.
-* `WindowCommand`: commands queued by `Ui` and executed by the runtime loop (`SetTitle`, `SetPointer`, `SetClipboard`, `RequestClipboard`, `SetState`, `Notify`, `OpenWindow(Box<WindowOptions>)`, `OpenPopup`, `OpenDialog`, `Close`).
+* `WindowCommand`: commands queued by `Ui` and executed by the runtime loop (`SetTitle`, `SetPointer`, `SetClipboard`, `RequestClipboard`, `SetState`, `Notify`, `OpenWindow { key, options }`, `CloseWindow(Id)`, `OpenPopup(PopupSpec)`, `OpenDialog(DialogSpec)`, `Close`).
 * `Proxy`: cloneable `Send + Sync` wake handle (`wake`, `has_pending_wake`, `take_wake`, `wake_count`) for background worker threads.
-* `run(app, options)` and `run_with_proxy(options, make_app)`: `fe-display` client event loop with shared-memory `WindowBuffer`, incremental damage redraw, and immediate appearance updates.
+* `run(app, options)` and `run_with_proxy(options, make_app)`: multi-window `fe-display` client event loop with per-window shared-memory `WindowBuffer`, incremental damage redraw, native compositor child windows for popups (`WindowKind::Popup`) and `native_window: true` dialogs (`WindowKind::Dialog`), and immediate appearance updates across all open windows.
 * `load_system_fonts() -> FontSet`: loads IBM Plex fonts from `/usr/share/fonts/plex` when present.
+
+### Popups and dialogs (`fe_ui::context`)
+
+* `PopupSpec { id, anchor, size, label }` and `DialogSpec { id, title, size, modal, native_window }` describe overlay geometry and policy.
+* Content is supplied directly in immediate mode through closures:
+  * `ui.popup(spec, |ui| ...)` anchors a floating popup below `spec.anchor` (flipping above or clamping horizontally inside the window), records its paint list and widget records into an `OverlayLayer`, blocks click-through to overlapped parent controls, and renders above the parent window (or in a real compositor `WindowKind::Popup` window when running under `run` / `run_with_proxy`).
+  * `ui.dialog(spec, |ui| ...)` centers a dialog with chrome and optional title header, records its content into an `OverlayLayer`, and when `spec.modal` is true paints a modal scrim (for inline rendering), blocks pointer interaction on background controls, and restricts Tab focus cycling strictly inside the dialog.
+  * `ui.popup_dismissed(id) -> bool` returns true on compositor `PopupDismissed`, Escape key, or a primary click outside the popup's previous-frame bounds.
+* `OverlayKind` (`Popup(PopupSpec)` or `Dialog(DialogSpec)`), `OverlayLayer` (`kind`, `rect`, `paint`, `widgets`, plus `id()`, `is_popup()`, `is_dialog()`, `is_modal()`, `is_native_window()`, and `local_paint_list(clear_color)`), and `FrameOutput` returned by `Ui::finish_frame()` (with `Ui::finish()` retained for single-surface callers).
 
 ### Geometry, IDs, and layout (`fe_ui::geom`, `fe_ui::id`, `fe_ui::layout`)
 
 * `Id`: deterministic 64-bit FNV-1a widget identifier (`Id::NULL`, `Id::new`, `Id::with`, `Id::with_str`, `Id::with_index`, `Id::from_raw`, `Id::raw`).
 * Geometry: `Vec2`, `Size`, `Edges`, `Direction`, `MainAlign`, `CrossAlign`, `Length` (`Auto`, `Fixed`, `Fill`, `Fraction`), `Constraints`, plus re-exports `Color`, `Point`, `Rect`, `RectF`, `Region` from `fe-gfx`, and helpers `scale_rect`, `to_display_rect`, `from_display_rect`.
 * Layout primitives: `PanelSide` (`Left`, `Right`, `Top`, `Bottom`, `Center`), `StackLayout`, `GridSpec`, `ScrollState`, `SplitState`, `VirtualListRange::compute` (constant-time windowing for 100,000+ rows), and `LayoutCursor`.
+* Row and column sizing: `row()` / `row_with()` preserve each child's full natural height rather than clamping to a fixed row height, and multiple `column()` / `column_with()` containers inside a row share the available width cleanly with non-zero width for every column.
+* Automatic cell and row rectangles: `grid(spec, count, |ui, index, cell_rect| ...)` and `virtual_list(id, count, item_height, viewport_height, |ui, index, row_rect| ...)` activate `cell_rect` / `row_rect` internally via `with_rect` before invoking the closure, so widgets called directly inside the closure land inside their assigned cell or row without a manual `with_rect` call. The `RectF` argument is still passed for convenience and custom painting.
 
 ### Events, focus, and interaction (`fe_ui::event`, `fe_ui::context`)
 
-* `PointerButton`, `PointerState`, `KeyEvent`, `ScrollDelta`, `UiEvent` (with `UiEvent::from_display`), `InputState`, and `Response` (`id`, `rect`, `clicked`, `double_clicked`, `secondary_clicked`, `changed`, `hovered`, `pressed`, `focused`, `keyboard_focused`, `dragged`, `drag_delta`).
-* Re-exports from `fe-display` and `fe-abi`: `Appearance`, `KeyAction`, `Modifiers`, `PointerShape`, `Shortcut`, `WindowState`, and `fe_ui::key` (`fe_abi::input`).
+* `PointerButton`, `PointerState`, `KeyEvent`, `ScrollDelta`, `UiEvent` (with `UiEvent::from_display`), `InputState` (including `popup_dismissed`), and `Response` (`id`, `rect`, `clicked`, `double_clicked`, `secondary_clicked`, `changed`, `hovered`, `pressed`, `focused`, `keyboard_focused`, `dragged`, `drag_delta`).
+* Re-exports from `fe-display` and `fe-abi`: `Appearance`, `KeyAction`, `Modifiers`, `PointerShape`, `Shortcut`, `WindowId`, `WindowState`, and `fe_ui::key` (`fe_abi::input`).
 * `ThemeContext`: holds `Theme`, `scale` (1.0 to 2.0), `reduce_motion`, `clock_24h`, and `wallpaper`. Supports `from_appearance`, `from_config_str` (parses `appearance.conf` via `fe-util`), `apply_appearance`, `scaled_style`, and `motion_ms`.
 * `Style`: scoped visual overrides (`spacing`, `padding`, `radius`, `text_color`, `surface_color`, `border_color`, `enabled`).
 * `StateStore`: typed per-`Id` state storage (`get`, `get_mut`, `get_or_insert_with`, `remove`) plus focus and keyboard tab-order tracking (`focused`, `is_focused`, `is_keyboard_focused`, `request_focus`, `clear_focus`).
-* `Ui`: immediate-mode context providing theme accessors, layout containers (`row`, `row_with`, `column`, `column_with`, `panel`, `grid`, `scroll_area`, `split_pane`, `virtual_list`, `with_rect`), ID scoping (`make_id`, `push_id`), interaction (`interact`, `request_focus`, `shortcut`, `set_pointer`), custom drawing (`painter`, `measure_text`, `canvas`), repaint scheduling (`request_repaint`, `request_repaint_after`), clipboard, popup/dialog commands, and widget recording (`record_widget`).
+* `Ui`: immediate-mode context providing window identity (`window_id`, `window_key`, `is_primary_window`), theme accessors, layout containers (`row`, `row_with`, `column`, `column_with`, `panel`, `grid`, `scroll_area`, `split_pane`, `virtual_list`, `with_rect`), hit-test clipping (`clip_rect`, `with_clip_rect`, applied automatically in `scroll_area` and `virtual_list` so scrolled-out widgets cannot capture clicks outside the visible viewport), ID scoping (`make_id`, `push_id`), interaction (`interact`, `request_focus`, `shortcut`, `set_pointer`), Tab capture (`capture_tab`, `wants_tab`, `consume_tab`, `tab_captured` so focused terminals and editors can consume Tab / Shift+Tab without losing focus), custom drawing (`painter`, `measure_text`, `canvas`), repaint scheduling (`request_repaint`, `request_repaint_after`, requested automatically when clicks or widget interactions change state so preceding widgets redraw on the next pass), multi-window commands (`open_window`, `close_window`, `close_window_by_key`), immediate-mode overlays (`popup`, `dialog`, `popup_dismissed`), clipboard, and widget recording (`record_widget`).
 
 ### Painting, damage, and text editing (`fe_ui::paint`, `fe_ui::text`)
 
-* `PaintCmd`, `PaintList`, and `Painter`: records flat vector primitives, rounded rectangles, crisp 1-pixel lines, shadows, focus rings, laid-out text, `fe-theme` line/app icons, `fe-image` bitmaps, and nested clips.
-* `DamageTracker::diff`: compares consecutive `PaintList` frames to compute minimal damaged pixel regions (`fe_gfx::Region`).
+* `PaintCmd` (with `bounds()` covering visual wrapped text lines and `translated(dx, dy)` for standalone overlay surfaces), `PaintList`, and `Painter`: records flat vector primitives, rounded rectangles, crisp 1-pixel lines, shadows, focus rings, laid-out text, `fe-theme` line/app icons, `fe-image` bitmaps, and nested clips.
+* `DamageTracker::diff`: compares consecutive `PaintList` frames to compute minimal damaged pixel regions (`fe_gfx::Region`), intersecting changed command bounds with active clip rectangles.
 * `render_paint_list`: software rasterizer using `fe-gfx::Canvas`, `fe-font`, and `fe-theme`, supporting both full redraws and clipped damage passes.
 * `EditBuffer`, `Selection`, and `CursorPos`: reusable UTF-8 editing buffer with char-boundary safety, word and line navigation, selection, and undo/redo (shared by input widgets and `textedit`, designed so Track 18 can upgrade the backing store to a rope or gap buffer up to 20 MB without API changes).
 
@@ -55,14 +72,13 @@ Public widget option and result types: `ButtonStyle`, `LabelStyle`, `BadgeTone`,
 
 * `TestConfig`: configures logical width, height, display scale (1.0 to 2.0), `Theme` (or `ThemeId` and `Accent`), `reduce_motion`, and `FontSet`.
 * `TestSurface`: offscreen `fe-gfx::Surface` with pixel readback, `to_image`, `encode_png`, and `save_png(path)`.
-* `InputScript` and `TestStep`: deterministic script replay (`move_to`, `click_at`, `double_click_at`, `right_click_at`, `click_label`, `drag`, `scroll`, `type_text`, `press_key`, `shortcut`, `advance`, `resize`, `set_theme`, `set_scale`, `step`).
-* `TestApp<A: App>`: runs any application offscreen without a compositor, exposes `widgets()`, `labels()`, `find_by_label()`, `widget_rect()`, `focused_id()`, `last_damage()`, `last_commands()`, `repaint_after()`, `assert_damage_matches_full()`, `encode_png()`, and `save_png(path)`.
+* `InputScript` and `TestStep`: deterministic script replay (`move_to`, `click_at`, `double_click_at`, `right_click_at`, `click_label`, `drag`, `scroll`, `type_text`, `press_key`, `shortcut`, `advance`, `resize`, `set_theme`, `set_scale`, `focus_window_by_key`, `dismiss_popup`, `step`).
+* `TestApp<A: App>`: runs single-window and multi-window applications offscreen without a compositor, manages secondary windows opened via `ui.open_window`, exposes `widgets()`, `labels()`, `find_by_label()`, `widget_rect()`, `focused_id()`, `last_damage()`, `last_commands()`, `repaint_after()`, `assert_damage_matches_full()`, `assert_all_windows_damage_matches_full()`, `encode_png()`, `save_png(path)`, multi-window helpers (`active_window_id`, `active_window_key`, `window_ids`, `window_keys`, `window_count`, `window_id_for_key`, `window_title`, `focus_window`, `focus_window_by_key`, `close_window`, `window_surface`, `window_widgets`, `window_labels`), and overlay helpers (`overlays`, `window_overlays`, `find_overlay`, `overlay_labels`, `render_overlay`, `dismiss_popup`).
 
 ## Remaining work for Tracks 18 and 19
 
-* **Track 18**: multi-window runtime, real compositor popup and dialog windows, kinetic scrolling, 20 MB rope or gap buffer internals for `EditBuffer`, richer layout sizing (flex distribution and intrinsic wrapping), performance profiling (update under 4 ms, 900 x 600 draw under 8 ms), and full `crates/fe-ui/README.md` tutorial.
-* **Track 19**: complete visual polish and interaction for every widget in `crates/fe-ui/src/widgets/`, popup menus with submenus, sortable and resizable tables, full color picker, real filesystem file chooser dialog, and the multi-page `gallery` example rendered in Core Light, Core Dark, and High contrast at scale 1.0 and 1.5.
-
+* **Track 18**: kinetic scrolling, 20 MB rope or gap buffer internals for `EditBuffer`, richer layout sizing (flex distribution and intrinsic wrapping), performance profiling (update under 4 ms, 900 x 600 draw under 8 ms), and full `crates/fe-ui/README.md` tutorial.
+* **Track 19**: complete visual polish and interaction for every widget in `crates/fe-ui/src/widgets/`, popup menus with submenus using `ui.popup`, sortable and resizable tables, full color picker, real filesystem file chooser dialog using `ui.dialog`, and the multi-page `gallery` example rendered in Core Light, Core Dark, and High contrast at scale 1.0 and 1.5.
 ## Task
 
 All applications are written with this toolkit, so its interface must be small, clear and pleasant, and its widgets must look and feel finished. It is an immediate mode toolkit: an application implements a trait App { fn update(&mut self, ui: &mut Ui) } which describes the whole window each time something happens, widgets return a Response (clicked, double_clicked, changed, hovered, focused, dragged). State such as scroll positions, text cursors and open menus is kept by the toolkit under stable ids.

@@ -3,29 +3,52 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 
+pub use fe_display::WindowId;
 use fe_display::{
     Appearance, Connection, Event, Notification, PointerShape, Request, StateRequest, WindowBuffer,
     WindowKind, WindowSpec,
 };
 use fe_font::{Family, FontSet, GlyphCache};
-use fe_gfx::{ShadowCache, Surface};
+use fe_gfx::{Point, RectF, ShadowCache, Surface};
 use fe_theme::Theme;
 use fe_ulib::fs;
 use fe_ulib::time::Instant;
 
-use crate::context::{DialogSpec, PopupSpec, StateStore, ThemeContext, Ui, WidgetRecord};
+use crate::context::{
+    DialogSpec, OverlayKind, OverlayLayer, PopupSpec, StateStore, ThemeContext, Ui, WidgetRecord,
+};
 use crate::event::{InputState, UiEvent};
 use crate::geom::{Size, round_f32, to_display_rect};
+use crate::id::Id;
 use crate::paint::{DamageTracker, PaintList, render_paint_list};
+
+/// Default [`WindowId`] assigned to the primary application window.
+pub const PRIMARY_WINDOW: WindowId = 1;
+
+/// Returns the stable application key assigned to the primary window.
+pub fn primary_window_key() -> Id {
+    Id::new("primary_window")
+}
 
 /// Core trait implemented by every Ferrite graphical application.
 pub trait App {
-    /// Describes the entire window UI for the current frame.
+    /// Describes the primary window UI for the current frame.
     fn update(&mut self, ui: &mut Ui<'_>);
+
+    /// Describes the UI for a specific window (`window_id`, with [`Ui::window_key`] set).
+    ///
+    /// Single-window applications only need to implement [`App::update`]. Multi-window
+    /// applications can override this method or inspect [`Ui::window_id`] / [`Ui::window_key`]
+    /// directly inside [`App::update`].
+    fn update_window(&mut self, window_id: WindowId, ui: &mut Ui<'_>) {
+        let _ = window_id;
+        self.update(ui);
+    }
 
     /// Called when the user or compositor requests closing the window.
     ///
@@ -34,14 +57,36 @@ pub trait App {
         true
     }
 
+    /// Called when the user or compositor requests closing a specific window.
+    ///
+    /// Defaults to [`App::on_close_requested`].
+    fn on_window_close_requested(&mut self, window_id: WindowId) -> bool {
+        let _ = window_id;
+        self.on_close_requested()
+    }
+
     /// Optional low-level hook invoked for each normalized [`UiEvent`] before [`App::update`].
     fn on_event(&mut self, _event: &UiEvent) {}
+
+    /// Optional low-level hook invoked for each normalized [`UiEvent`] targeting `window_id`.
+    ///
+    /// Defaults to [`App::on_event`].
+    fn on_window_event(&mut self, window_id: WindowId, event: &UiEvent) {
+        let _ = window_id;
+        self.on_event(event);
+    }
+
+    /// Optional hook invoked after a secondary window identified by `key` is created.
+    fn on_window_opened(&mut self, _window_id: WindowId, _key: Id) {}
+
+    /// Optional hook invoked after a window identified by `key` is closed.
+    fn on_window_closed(&mut self, _window_id: WindowId, _key: Id) {}
 
     /// Optional hook invoked when global theme, accent, or scale changes.
     fn on_appearance_changed(&mut self, _appearance: &Appearance) {}
 }
 
-/// Configuration for creating a top-level application window.
+/// Configuration for creating a top-level or secondary application window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowOptions {
     /// Reverse-DNS application identifier such as `"org.ferrite.files"`.
@@ -161,13 +206,20 @@ pub enum WindowCommand {
     SetState(StateRequest),
     /// Post a desktop notification.
     Notify(Notification),
-    /// Open an additional application window.
-    OpenWindow(Box<WindowOptions>),
-    /// Open a floating popup window.
+    /// Open an additional application window identified by `key`.
+    OpenWindow {
+        /// Stable application key for the secondary window.
+        key: Id,
+        /// Initial window specification.
+        options: Box<WindowOptions>,
+    },
+    /// Close an open window identified by `key`.
+    CloseWindow(Id),
+    /// Open a floating popup descriptor without inline content.
     OpenPopup(PopupSpec),
-    /// Open a modal or child dialog window.
+    /// Open a modal or child dialog descriptor without inline content.
     OpenDialog(DialogSpec),
-    /// Close the current window.
+    /// Close the window currently being updated.
     Close,
 }
 
@@ -249,7 +301,49 @@ pub fn load_system_fonts() -> FontSet {
     set
 }
 
-/// Runs a single-window Ferrite graphical application against the display compositor.
+struct NativeOverlayWindow {
+    id: Id,
+    window: WindowId,
+    rect: RectF,
+    buffer: WindowBuffer,
+    damage_tracker: DamageTracker,
+}
+
+struct RuntimeWindow {
+    id: WindowId,
+    key: Id,
+    buffer: WindowBuffer,
+    state: StateStore,
+    input: InputState,
+    paint: PaintList,
+    damage_tracker: DamageTracker,
+    widgets: Vec<WidgetRecord>,
+    logical_size: Size,
+    needs_update: bool,
+    last_pointer: PointerShape,
+    overlays: Vec<NativeOverlayWindow>,
+}
+
+impl RuntimeWindow {
+    fn new(id: WindowId, key: Id, logical_size: Size) -> RuntimeWindow {
+        RuntimeWindow {
+            id,
+            key,
+            buffer: WindowBuffer::new(id),
+            state: StateStore::new(),
+            input: InputState::default(),
+            paint: PaintList::new(),
+            damage_tracker: DamageTracker::new(),
+            widgets: Vec::new(),
+            logical_size,
+            needs_update: true,
+            last_pointer: PointerShape::Arrow,
+            overlays: Vec::new(),
+        }
+    }
+}
+
+/// Runs a Ferrite graphical application against the display compositor.
 pub fn run<A: App>(app: A, options: WindowOptions) -> fe_ulib::Result<()> {
     run_with_proxy(options, |_| app)
 }
@@ -271,24 +365,24 @@ pub fn run_with_proxy<A: App>(
         theme_ctx.scale = scale.clamp(1.0, 2.0);
     }
 
-    let window = conn.create_window(options.to_window_spec(theme_ctx.scale))?;
-    let mut buffer = WindowBuffer::new(window);
+    let primary_id = conn.create_window(options.to_window_spec(theme_ctx.scale))?;
+    let mut windows = vec![RuntimeWindow::new(
+        primary_id,
+        primary_window_key(),
+        options.size,
+    )];
+
     let fonts = load_system_fonts();
     let mut glyphs = GlyphCache::default();
     let mut shadows = ShadowCache::new();
-    let mut state = StateStore::new();
-    let mut input = InputState::default();
-    let mut paint = PaintList::new();
-    let mut damage_tracker = DamageTracker::new();
-    let mut widgets: Vec<WidgetRecord> = Vec::new();
-    let mut logical_size = options.size;
-    let mut needs_update = true;
     let mut next_deadline: Option<Instant> = None;
-    let mut last_pointer = PointerShape::Arrow;
     let mut last_tick = Instant::now();
 
     loop {
-        let timeout = if (needs_update && !buffer.is_pending()) || proxy.has_pending_wake() {
+        let any_ready_to_draw = windows
+            .iter()
+            .any(|w| w.needs_update && !w.buffer.is_pending());
+        let timeout = if any_ready_to_draw || proxy.has_pending_wake() {
             Some(Duration::ZERO)
         } else if let Some(deadline) = next_deadline {
             let now = Instant::now();
@@ -301,35 +395,23 @@ pub fn run_with_proxy<A: App>(
             Some(Duration::from_millis(50))
         };
 
-        input.begin_frame();
+        for win in &mut windows {
+            win.input.begin_frame();
+        }
         let mut received_event = false;
         if let Some(event) = conn.next_event(timeout)? {
             received_event = true;
-            handle_compositor_event(
-                &event,
-                &mut buffer,
-                &mut theme_ctx,
-                &mut logical_size,
-                &mut input,
-                &mut app,
-                &mut needs_update,
-            )?;
+            handle_compositor_event(&event, &mut windows, &mut theme_ctx, &mut app)?;
             while let Some(more) = conn.next_event(Some(Duration::ZERO))? {
-                handle_compositor_event(
-                    &more,
-                    &mut buffer,
-                    &mut theme_ctx,
-                    &mut logical_size,
-                    &mut input,
-                    &mut app,
-                    &mut needs_update,
-                )?;
+                handle_compositor_event(&more, &mut windows, &mut theme_ctx, &mut app)?;
             }
         }
 
         if proxy.take_wake() {
             app.on_event(&UiEvent::Wake);
-            needs_update = true;
+            for win in &mut windows {
+                win.needs_update = true;
+            }
         }
 
         let now = Instant::now();
@@ -338,52 +420,85 @@ pub fn run_with_proxy<A: App>(
         {
             let dt = now.saturating_duration_since(last_tick);
             last_tick = now;
-            input.apply_event(UiEvent::Tick(dt));
-            app.on_event(&UiEvent::Tick(dt));
             next_deadline = None;
-            needs_update = true;
+            for win in &mut windows {
+                win.input.apply_event(UiEvent::Tick(dt));
+                app.on_window_event(win.id, &UiEvent::Tick(dt));
+                win.needs_update = true;
+            }
         }
 
-        if input.close_requested && app.on_close_requested() {
+        // Process window close requests.
+        let mut close_indices = Vec::new();
+        for (idx, win) in windows.iter().enumerate() {
+            if win.input.close_requested && app.on_window_close_requested(win.id) {
+                close_indices.push(idx);
+            }
+        }
+        for idx in close_indices.into_iter().rev() {
+            let win = windows.remove(idx);
+            close_runtime_window(&mut conn, win, &mut app);
+        }
+        if windows.is_empty() || !windows.iter().any(|w| w.id == primary_id) {
             break;
         }
 
-        if !needs_update && !received_event {
+        if !received_event && !windows.iter().any(|w| w.needs_update) {
             continue;
         }
 
-        let mut should_close = false;
-        if needs_update && buffer.width() > 0 && buffer.height() > 0 {
-            let mut ui = Ui::new(
-                logical_size,
-                &theme_ctx,
-                &input,
-                &mut state,
-                &mut paint,
-                &fonts,
-                &mut widgets,
-            );
-            app.update(&mut ui);
-            let (repaint_after, pointer_shape, commands) = ui.finish();
+        let mut pending_opens: Vec<(Id, WindowOptions)> = Vec::new();
+        let mut pending_close_ids: Vec<WindowId> = Vec::new();
+        let mut pending_close_keys: Vec<Id> = Vec::new();
 
-            if let Some(delay) = repaint_after {
-                next_deadline = Instant::now().checked_add(delay);
+        for win in &mut windows {
+            if !win.needs_update || win.buffer.width() == 0 || win.buffer.height() == 0 {
+                continue;
             }
-            if pointer_shape != last_pointer {
-                last_pointer = pointer_shape;
+
+            let mut ui = Ui::new_for_window(
+                win.id,
+                win.key,
+                win.logical_size,
+                &theme_ctx,
+                &win.input,
+                &mut win.state,
+                &mut win.paint,
+                &fonts,
+                &mut win.widgets,
+            );
+            ui.set_native_overlays(true);
+            app.update_window(win.id, &mut ui);
+            let frame_out = ui.finish_frame();
+
+            if let Some(delay) = frame_out.repaint_after {
+                let candidate = Instant::now().checked_add(delay);
+                next_deadline = match (next_deadline, candidate) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+            }
+            if frame_out.pointer_shape != win.last_pointer {
+                win.last_pointer = frame_out.pointer_shape;
                 conn.send(&Request::SetPointer {
-                    window,
-                    shape: pointer_shape,
+                    window: win.id,
+                    shape: frame_out.pointer_shape,
                 })?;
             }
-            for cmd in commands {
+            for cmd in frame_out.commands {
                 match cmd {
                     WindowCommand::SetTitle(title) => {
-                        conn.send(&Request::SetTitle { window, title })?;
+                        conn.send(&Request::SetTitle {
+                            window: win.id,
+                            title,
+                        })?;
                     }
                     WindowCommand::SetPointer(shape) => {
-                        last_pointer = shape;
-                        conn.send(&Request::SetPointer { window, shape })?;
+                        win.last_pointer = shape;
+                        conn.send(&Request::SetPointer {
+                            window: win.id,
+                            shape,
+                        })?;
                     }
                     WindowCommand::SetClipboard(text) => {
                         conn.send(&Request::SetClipboard { text })?;
@@ -392,31 +507,50 @@ pub fn run_with_proxy<A: App>(
                         conn.send(&Request::RequestClipboard)?;
                     }
                     WindowCommand::SetState(req) => {
-                        conn.send(&Request::SetState { window, state: req })?;
+                        conn.send(&Request::SetState {
+                            window: win.id,
+                            state: req,
+                        })?;
                     }
                     WindowCommand::Notify(notification) => {
                         conn.send(&Request::Notify(notification))?;
                     }
-                    WindowCommand::Close => {
-                        should_close = true;
+                    WindowCommand::OpenWindow { key, options } => {
+                        pending_opens.push((key, *options));
                     }
-                    WindowCommand::OpenWindow(_)
-                    | WindowCommand::OpenPopup(_)
-                    | WindowCommand::OpenDialog(_) => {}
+                    WindowCommand::CloseWindow(key) => {
+                        pending_close_keys.push(key);
+                    }
+                    WindowCommand::Close => {
+                        pending_close_ids.push(win.id);
+                    }
+                    WindowCommand::OpenPopup(_) | WindowCommand::OpenDialog(_) => {}
                 }
             }
 
-            if let Some(frame) = buffer.frame()? {
+            sync_native_overlays(
+                &mut conn,
+                win,
+                &frame_out.overlays,
+                &theme_ctx,
+                &fonts,
+                &mut glyphs,
+                &mut shadows,
+            )?;
+
+            if let Some(frame) = win.buffer.frame()? {
                 let w = frame.width as i32;
                 let h = frame.height as i32;
-                let damage = damage_tracker.diff(&paint, w, h, theme_ctx.scale, frame.fresh);
+                let damage =
+                    win.damage_tracker
+                        .diff(&win.paint, w, h, theme_ctx.scale, frame.fresh);
                 if frame.fresh || !damage.is_empty() {
                     if let Some(mut surface) =
                         Surface::borrowed(frame.pixels, w, h, frame.width as usize)
                     {
                         let damage_opt = if frame.fresh { None } else { Some(&damage) };
                         render_paint_list(
-                            &paint,
+                            &win.paint,
                             &mut surface,
                             theme_ctx.scale,
                             damage_opt,
@@ -431,56 +565,266 @@ pub fn run_with_proxy<A: App>(
                         .copied()
                         .map(to_display_rect)
                         .collect();
-                    buffer.commit(&mut conn, &wire_damage)?;
+                    win.buffer.commit(&mut conn, &wire_damage)?;
                 }
-                needs_update = false;
+                win.needs_update = false;
             }
         }
 
-        if should_close {
+        // Open requested secondary windows (idempotent by key).
+        for (key, win_opts) in pending_opens {
+            if windows.iter().any(|w| w.key == key) {
+                continue;
+            }
+            let new_id = conn.create_window(win_opts.to_window_spec(theme_ctx.scale))?;
+            windows.push(RuntimeWindow::new(new_id, key, win_opts.size));
+            app.on_window_opened(new_id, key);
+        }
+
+        // Close windows requested via commands.
+        let mut idx = windows.len();
+        while idx > 0 {
+            idx -= 1;
+            let should_remove = pending_close_ids.contains(&windows[idx].id)
+                || pending_close_keys.contains(&windows[idx].key);
+            if should_remove {
+                let win = windows.remove(idx);
+                close_runtime_window(&mut conn, win, &mut app);
+            }
+        }
+
+        if windows.is_empty() || !windows.iter().any(|w| w.id == primary_id) {
             break;
         }
     }
 
-    let _ = conn.send(&Request::Close { window });
+    for win in windows {
+        for ov in win.overlays {
+            let _ = conn.send(&Request::Close { window: ov.window });
+        }
+        let _ = conn.send(&Request::Close { window: win.id });
+    }
     Ok(())
+}
+
+fn close_runtime_window<A: App>(conn: &mut Connection, win: RuntimeWindow, app: &mut A) {
+    for ov in win.overlays {
+        let _ = conn.send(&Request::Close { window: ov.window });
+    }
+    let _ = conn.send(&Request::Close { window: win.id });
+    app.on_window_closed(win.id, win.key);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_native_overlays(
+    conn: &mut Connection,
+    win: &mut RuntimeWindow,
+    overlays: &[OverlayLayer],
+    theme_ctx: &ThemeContext,
+    fonts: &FontSet,
+    glyphs: &mut GlyphCache,
+    shadows: &mut ShadowCache,
+) -> fe_ulib::Result<()> {
+    let native_layers: Vec<&OverlayLayer> = overlays
+        .iter()
+        .filter(|layer| layer.is_native_window())
+        .collect();
+
+    // Close overlay windows no longer emitted this frame.
+    let mut i = win.overlays.len();
+    while i > 0 {
+        i -= 1;
+        if !native_layers.iter().any(|l| l.id() == win.overlays[i].id) {
+            let removed = win.overlays.remove(i);
+            let _ = conn.send(&Request::Close {
+                window: removed.window,
+            });
+        }
+    }
+
+    let scale = theme_ctx.scale;
+    for layer in native_layers {
+        let id = layer.id();
+        let pos = if let Some(idx) = win.overlays.iter().position(|o| o.id == id) {
+            win.overlays[idx].rect = layer.rect;
+            idx
+        } else {
+            let px_w = (round_f32(layer.rect.w * scale) as u32).max(1);
+            let px_h = (round_f32(layer.rect.h * scale) as u32).max(1);
+            let (title, kind) = match &layer.kind {
+                OverlayKind::Popup(spec) => (
+                    spec.label.clone(),
+                    WindowKind::Popup {
+                        parent: win.id,
+                        x: round_f32(layer.rect.x * scale) as i32,
+                        y: round_f32(layer.rect.y * scale) as i32,
+                    },
+                ),
+                OverlayKind::Dialog(spec) => {
+                    (spec.title.clone(), WindowKind::Dialog { parent: win.id })
+                }
+            };
+            let spec = WindowSpec::new(kind, px_w, px_h, &title);
+            let ov_win = conn.create_window(spec)?;
+            win.overlays.push(NativeOverlayWindow {
+                id,
+                window: ov_win,
+                rect: layer.rect,
+                buffer: WindowBuffer::new(ov_win),
+                damage_tracker: DamageTracker::new(),
+            });
+            win.overlays.len() - 1
+        };
+
+        let ov = &mut win.overlays[pos];
+        if ov.buffer.width() == 0 || ov.buffer.height() == 0 {
+            continue;
+        }
+        if let Some(frame) = ov.buffer.frame()? {
+            let bg = if layer.is_popup() {
+                theme_ctx.colors().surface2
+            } else {
+                theme_ctx.colors().surface
+            };
+            let local_paint = layer.local_paint_list(bg);
+            let w = frame.width as i32;
+            let h = frame.height as i32;
+            let damage = ov
+                .damage_tracker
+                .diff(&local_paint, w, h, scale, frame.fresh);
+            if frame.fresh || !damage.is_empty() {
+                if let Some(mut surface) =
+                    Surface::borrowed(frame.pixels, w, h, frame.width as usize)
+                {
+                    let damage_opt = if frame.fresh { None } else { Some(&damage) };
+                    render_paint_list(
+                        &local_paint,
+                        &mut surface,
+                        scale,
+                        damage_opt,
+                        fonts,
+                        glyphs,
+                        shadows,
+                    );
+                }
+                let wire_damage: Vec<fe_display::Rect> = damage
+                    .rects()
+                    .iter()
+                    .copied()
+                    .map(to_display_rect)
+                    .collect();
+                ov.buffer.commit(conn, &wire_damage)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn translate_overlay_event(event: UiEvent, origin: RectF) -> UiEvent {
+    let shift = |p: Point| Point::new(p.x + origin.x, p.y + origin.y);
+    match event {
+        UiEvent::PointerEnter { pos } => UiEvent::PointerEnter { pos: shift(pos) },
+        UiEvent::PointerMove { pos } => UiEvent::PointerMove { pos: shift(pos) },
+        UiEvent::PointerButton {
+            pos,
+            button,
+            pressed,
+            clicks,
+            modifiers,
+        } => UiEvent::PointerButton {
+            pos: shift(pos),
+            button,
+            pressed,
+            clicks,
+            modifiers,
+        },
+        UiEvent::Scroll {
+            pos,
+            delta,
+            modifiers,
+        } => UiEvent::Scroll {
+            pos: shift(pos),
+            delta,
+            modifiers,
+        },
+        other => other,
+    }
 }
 
 fn handle_compositor_event<A: App>(
     event: &Event,
-    buffer: &mut WindowBuffer,
+    windows: &mut [RuntimeWindow],
     theme_ctx: &mut ThemeContext,
-    logical_size: &mut Size,
-    input: &mut InputState,
     app: &mut A,
-    needs_update: &mut bool,
 ) -> fe_ulib::Result<()> {
-    if buffer.handle_event(event) {
+    if let Event::AppearanceChanged(appearance) = event {
+        theme_ctx.apply_appearance(appearance);
+        app.on_appearance_changed(appearance);
+        let inv = 1.0 / theme_ctx.scale;
+        for win in windows.iter_mut() {
+            if win.buffer.width() > 0 && win.buffer.height() > 0 {
+                win.logical_size = Size::new(
+                    win.buffer.width() as f32 * inv,
+                    win.buffer.height() as f32 * inv,
+                );
+            }
+            win.needs_update = true;
+        }
         return Ok(());
     }
-    match event {
-        Event::Configure { width, height, .. } => {
-            buffer.resize(*width, *height)?;
-            let inv = 1.0 / theme_ctx.scale;
-            *logical_size = Size::new(*width as f32 * inv, *height as f32 * inv);
-            *needs_update = true;
-        }
-        Event::AppearanceChanged(appearance) => {
-            theme_ctx.apply_appearance(appearance);
-            app.on_appearance_changed(appearance);
-            if buffer.width() > 0 && buffer.height() > 0 {
-                let inv = 1.0 / theme_ctx.scale;
-                *logical_size =
-                    Size::new(buffer.width() as f32 * inv, buffer.height() as f32 * inv);
+
+    if let Some(target_win) = event.window() {
+        for win in windows.iter_mut() {
+            if win.id == target_win {
+                if win.buffer.handle_event(event) {
+                    return Ok(());
+                }
+                if let Event::Configure { width, height, .. } = event {
+                    win.buffer.resize(*width, *height)?;
+                    let inv = 1.0 / theme_ctx.scale;
+                    win.logical_size = Size::new(*width as f32 * inv, *height as f32 * inv);
+                    win.needs_update = true;
+                }
+                if let Some(ui_event) = UiEvent::from_display(event, theme_ctx.scale) {
+                    app.on_window_event(win.id, &ui_event);
+                    win.input.apply_event(ui_event);
+                    win.needs_update = true;
+                }
+                return Ok(());
             }
-            *needs_update = true;
+            for ov in &mut win.overlays {
+                if ov.window == target_win {
+                    if ov.buffer.handle_event(event) {
+                        return Ok(());
+                    }
+                    if let Event::Configure { width, height, .. } = event {
+                        ov.buffer.resize(*width, *height)?;
+                        win.needs_update = true;
+                    }
+                    if let Some(ui_event) = UiEvent::from_display(event, theme_ctx.scale) {
+                        let mapped = translate_overlay_event(ui_event, ov.rect);
+                        app.on_window_event(win.id, &mapped);
+                        win.input.apply_event(mapped);
+                        win.needs_update = true;
+                    }
+                    return Ok(());
+                }
+            }
         }
-        _ => {}
+        return Ok(());
     }
-    if let Some(ui_event) = UiEvent::from_display(event, theme_ctx.scale) {
-        app.on_event(&ui_event);
-        input.apply_event(ui_event);
-        *needs_update = true;
+
+    if let Some(ui_event) = UiEvent::from_display(event, theme_ctx.scale)
+        && !windows.is_empty()
+    {
+        let idx = windows
+            .iter()
+            .position(|w| w.input.window_focused)
+            .unwrap_or(0);
+        let target = &mut windows[idx];
+        app.on_window_event(target.id, &ui_event);
+        target.input.apply_event(ui_event);
+        target.needs_update = true;
     }
     Ok(())
 }

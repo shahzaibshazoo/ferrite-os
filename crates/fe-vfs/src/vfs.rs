@@ -76,7 +76,7 @@ impl<L: RawMutex> Vfs<L> {
             return Err(Errno::ENOTDIR);
         }
         let cache = DirCache::new();
-        let dir = cache.root(&root, 1);
+        let dir = cache.root(&root, 1)?;
         let mount = Arc::new(Mount {
             id: 1,
             dev: 1,
@@ -561,6 +561,11 @@ impl<L: RawMutex> Vfs<L> {
                 return Err(Errno::EBUSY);
             }
         }
+        let renamed_name = if moves_dir {
+            Some(crate::dirs::try_string(new_name)?)
+        } else {
+            None
+        };
         self.shared.cache.change(|| {
             from.parent.mount.fs.rename(
                 from.parent.ino,
@@ -572,8 +577,8 @@ impl<L: RawMutex> Vfs<L> {
             if let Some(t) = target.filter(|t| t.dir.is_some()) {
                 self.shared.cache.removed(dev, t.ino);
             }
-            if moves_dir {
-                self.shared.cache.renamed(source.ino, new_dir, new_name);
+            if let Some(renamed_name) = renamed_name {
+                self.shared.cache.renamed(source.ino, new_dir, renamed_name);
             }
             Ok(())
         })
@@ -816,7 +821,7 @@ impl<L: RawMutex> Vfs<L> {
         });
         let root = match source.root {
             Some(root) => root,
-            None => self.shared.cache.root(&source.fs, dev),
+            None => self.shared.cache.root(&source.fs, dev)?,
         };
         let point = Point {
             mount: at.mount.mount().clone(),
