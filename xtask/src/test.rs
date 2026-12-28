@@ -1076,6 +1076,19 @@ impl<'a> LiveTestContext<'a> {
         Ok(dst)
     }
 
+    fn copy_optional_disk_for_test(&self, test_name: &str) -> Result<Option<PathBuf>, XtaskError> {
+        if self.opts.image.is_file() {
+            Ok(Some(self.copy_disk_for_test(test_name)?))
+        } else if self.opts.image != self.paths.disk_image() {
+            Err(XtaskError::Message {
+                subject: self.opts.image.display().to_string(),
+                reason: "disk image not found, run 'cargo xtask image' first".to_string(),
+            })
+        } else {
+            Ok(None)
+        }
+    }
+
     fn run_one(&self, spec: &TestSpec) -> TestOutcome {
         let start = Instant::now();
         let timeout = Duration::from_secs(self.opts.timeout_secs);
@@ -1105,7 +1118,7 @@ impl<'a> LiveTestContext<'a> {
     }
 
     fn test_boot(&self, timeout: Duration) -> Result<(TestStatus, String), XtaskError> {
-        let disk = self.opts.image.is_file().then(|| self.opts.image.clone());
+        let disk = self.copy_optional_disk_for_test("boot")?;
         let cfg = self.base_launch_config(disk, 0, None);
         let log_path = self.run_dir.join("boot-serial.log");
         let mut session = QemuSession::spawn_qemu(&cfg, Some(&log_path), false, false)?;
@@ -1237,7 +1250,7 @@ impl<'a> LiveTestContext<'a> {
     fn test_screenshot(&self, timeout: Duration) -> Result<(TestStatus, String), XtaskError> {
         let deadline = Instant::now() + timeout;
         let qmp_sock = unique_qmp_socket_path(&self.run_dir, "shot")?;
-        let disk = self.opts.image.is_file().then(|| self.opts.image.clone());
+        let disk = self.copy_optional_disk_for_test("screenshot")?;
         let cfg = self.base_launch_config(disk, 0, Some(qmp_sock));
         let log_path = self.run_dir.join("screenshot-serial.log");
         let mut session = QemuSession::spawn_qemu(&cfg, Some(&log_path), false, true)?;
@@ -1315,6 +1328,12 @@ pub fn execute(paths: &WorkspacePaths, opts: &TestOptions) -> Result<(), XtaskEr
         return Err(XtaskError::Message {
             subject: initrd.display().to_string(),
             reason: "system ramdisk not found, run 'cargo xtask build' first".to_string(),
+        });
+    }
+    if !opts.image.is_file() && opts.image != paths.disk_image() {
+        return Err(XtaskError::Message {
+            subject: opts.image.display().to_string(),
+            reason: "disk image not found, run 'cargo xtask image' first".to_string(),
         });
     }
 
@@ -1499,6 +1518,135 @@ mod tests {
         let wrote_again = provision_ssh_key_if_unconfigured(&img, "ferritetest", &pub_text)
             .expect("skip second time");
         assert!(!wrote_again);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_rejects_missing_explicit_non_default_image_immediately() {
+        let dir = env::temp_dir().join(format!(
+            "ferrite-missing-img-{}-{}",
+            std::process::id(),
+            TEST_RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let repo = dir.join("repo");
+        let target = dir.join("target");
+        fs::create_dir_all(repo.join("third_party/firmware")).expect("firmware dir");
+        fs::create_dir_all(&target).expect("target dir");
+        let paths = WorkspacePaths::new(&repo, &target);
+        fs::write(paths.kernel_image(), b"fake-kernel").expect("kernel");
+        fs::write(paths.dtb_file(), b"fake-dtb").expect("dtb");
+        fs::write(paths.system_image(), b"fake-initrd").expect("initrd");
+
+        let missing = dir.join("explicit-missing.img");
+        let opts = TestOptions {
+            image: missing.clone(),
+            list: false,
+            timeout_secs: 2,
+            keep_artifacts: false,
+            tests: vec!["boot".to_string()],
+        };
+        let err = execute(&paths, &opts).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("disk image not found") && msg.contains("explicit-missing.img"),
+            "expected missing disk image error, got: {msg}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boot_and_screenshot_use_temporary_disk_copy_without_mutating_original() {
+        let dir = env::temp_dir().join(format!(
+            "ferrite-disk-copy-{}-{}",
+            std::process::id(),
+            TEST_RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let repo = dir.join("repo");
+        let target = dir.join("target");
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&repo).expect("repo dir");
+        fs::create_dir_all(&target).expect("target dir");
+        fs::create_dir_all(&run_dir).expect("run dir");
+        let paths = WorkspacePaths::new(&repo, &target);
+
+        // 1. Missing default image is allowed as None for optional-disk tests.
+        let default_opts = TestOptions {
+            image: paths.disk_image(),
+            list: false,
+            timeout_secs: 5,
+            keep_artifacts: false,
+            tests: vec!["boot".to_string()],
+        };
+        let default_ctx = LiveTestContext {
+            paths: &paths,
+            opts: &default_opts,
+            qemu_bin: PathBuf::from("qemu-pi4"),
+            run_dir: run_dir.clone(),
+            explicit_selection: true,
+        };
+        assert!(
+            default_ctx
+                .copy_optional_disk_for_test("boot")
+                .expect("missing default allowed")
+                .is_none()
+        );
+
+        // 2. Missing explicit non-default image is rejected.
+        let missing_opts = TestOptions {
+            image: dir.join("missing-explicit.img"),
+            list: false,
+            timeout_secs: 5,
+            keep_artifacts: false,
+            tests: vec!["screenshot".to_string()],
+        };
+        let missing_ctx = LiveTestContext {
+            paths: &paths,
+            opts: &missing_opts,
+            qemu_bin: PathBuf::from("qemu-pi4"),
+            run_dir: run_dir.clone(),
+            explicit_selection: true,
+        };
+        let err = missing_ctx
+            .copy_optional_disk_for_test("screenshot")
+            .unwrap_err();
+        assert!(err.to_string().contains("disk image not found"));
+
+        // 3. Existing image is copied into run_dir so mutations never alter the original.
+        let orig_img = paths.disk_image();
+        let orig_bytes = b"ORIGINAL-FERRITE-IMAGE-BYTES".to_vec();
+        fs::write(&orig_img, &orig_bytes).expect("write original disk");
+        let existing_opts = TestOptions {
+            image: orig_img.clone(),
+            list: false,
+            timeout_secs: 5,
+            keep_artifacts: false,
+            tests: vec!["boot".to_string(), "screenshot".to_string()],
+        };
+        let existing_ctx = LiveTestContext {
+            paths: &paths,
+            opts: &existing_opts,
+            qemu_bin: PathBuf::from("qemu-pi4"),
+            run_dir: run_dir.clone(),
+            explicit_selection: true,
+        };
+
+        for test_name in ["boot", "screenshot"] {
+            let copy_path = existing_ctx
+                .copy_optional_disk_for_test(test_name)
+                .expect("copy disk")
+                .expect("copy path");
+            assert_ne!(copy_path, orig_img);
+            assert!(copy_path.starts_with(&run_dir));
+            assert_eq!(fs::read(&copy_path).expect("read copy"), orig_bytes);
+
+            // Simulate guest writes to the attached disk image.
+            fs::write(&copy_path, b"MUTATED-BY-GUEST-BOOT").expect("mutate copy");
+            assert_eq!(
+                fs::read(&orig_img).expect("read original after mutation"),
+                orig_bytes
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
