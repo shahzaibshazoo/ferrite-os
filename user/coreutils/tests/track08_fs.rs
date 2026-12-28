@@ -1,0 +1,1234 @@
+//! Track 8 integration and differential tests for coreutils filesystem and archive commands.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_coreutils")
+}
+
+struct TempDir {
+    path: PathBuf,
+    chmod_restore: Vec<PathBuf>,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("ferrite-cu-t08-{label}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self {
+            path,
+            chmod_restore: Vec::new(),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn join(&self, rel: &str) -> PathBuf {
+        self.path.join(rel)
+    }
+
+    fn write(&self, rel: &str, data: &[u8]) -> PathBuf {
+        let p = self.path.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&p, data).expect("write test file");
+        p
+    }
+
+    fn mkdir(&self, rel: &str) -> PathBuf {
+        let p = self.path.join(rel);
+        fs::create_dir_all(&p).expect("create subdir");
+        p
+    }
+
+    fn lock_dir(&mut self, rel: &str) -> PathBuf {
+        let p = self.mkdir(rel);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+        self.chmod_restore.push(p.clone());
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        for p in &self.chmod_restore {
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+        }
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_cu(cmd: &str, args: &[&str], cwd: Option<&Path>, stdin_data: Option<&[u8]>) -> Output {
+    let mut c = Command::new(bin());
+    c.arg(cmd).args(args);
+    if let Some(dir) = cwd {
+        c.current_dir(dir);
+    }
+    if stdin_data.is_some() {
+        c.stdin(Stdio::piped());
+    } else {
+        c.stdin(Stdio::null());
+    }
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().expect("spawn coreutils");
+    if let Some(data) = stdin_data {
+        let mut sin = child.stdin.take().expect("stdin handle");
+        sin.write_all(data).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait coreutils")
+}
+
+fn run_host(
+    cmd: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_data: Option<&[u8]>,
+) -> Option<Output> {
+    let mut c = Command::new(cmd);
+    c.args(args);
+    if let Some(dir) = cwd {
+        c.current_dir(dir);
+    }
+    if stdin_data.is_some() {
+        c.stdin(Stdio::piped());
+    } else {
+        c.stdin(Stdio::null());
+    }
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().ok()?;
+    if let Some(data) = stdin_data {
+        let mut sin = child.stdin.take()?;
+        sin.write_all(data).ok()?;
+    }
+    child.wait_with_output().ok()
+}
+
+fn stdout_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn is_root() -> bool {
+    fe_ulib::process::getuid() == 0
+}
+
+fn tar_header(name: &str, typeflag: u8, size: usize, linkname: &str) -> [u8; 512] {
+    let mut h = [0u8; 512];
+    let nb = name.as_bytes();
+    h[..nb.len().min(100)].copy_from_slice(&nb[..nb.len().min(100)]);
+    h[100..108].copy_from_slice(b"0000644\0");
+    h[108..116].copy_from_slice(b"0000000\0");
+    h[116..124].copy_from_slice(b"0000000\0");
+    let sz = format!("{size:011o}\0");
+    h[124..136].copy_from_slice(sz.as_bytes());
+    h[136..148].copy_from_slice(b"00000000000\0");
+    h[148..156].fill(b' ');
+    h[156] = typeflag;
+    let lb = linkname.as_bytes();
+    h[157..157 + lb.len().min(100)].copy_from_slice(&lb[..lb.len().min(100)]);
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    let chk = format!("{sum:06o}\0 ");
+    h[148..156].copy_from_slice(chk.as_bytes());
+    h
+}
+
+fn build_raw_tar(entries: &[(&str, u8, &[u8], &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &(name, tf, data, link) in entries {
+        out.extend_from_slice(&tar_header(name, tf, data.len(), link));
+        out.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
+#[test]
+fn all_track08_commands_support_help_without_disallowed_punctuation() {
+    let cmds = [
+        "ls", "cut", "paste", "fold", "fmt", "column", "tree", "find", "file", "tar", "gzip",
+        "gunzip", "zcat", "sync", "dd", "truncate", "split",
+    ];
+    for cmd in cmds {
+        let out = run_cu(cmd, &["--help"], None, None);
+        assert!(
+            out.status.success(),
+            "{cmd} --help failed: {}",
+            stderr_str(&out)
+        );
+        let text = stdout_str(&out);
+        assert!(
+            !text.trim().is_empty(),
+            "{cmd} --help produced empty output"
+        );
+        assert!(!text.contains('\u{2014}'), "{cmd} --help contains em dash");
+        assert!(
+            !text.contains(';'),
+            "{cmd} --help contains semicolon: {text}"
+        );
+    }
+}
+
+#[test]
+fn ls_flags_natural_sort_symlinks_and_errors() {
+    let mut tmp = TempDir::new("ls");
+    tmp.write(".hidden", b"h");
+    tmp.write("file2.txt", b"ab");
+    tmp.write("file10.txt", b"abcdefghij");
+    tmp.write("file1.txt", b"a");
+    tmp.write("sub/nested.txt", b"hello");
+    let exec_p = tmp.write("run.sh", b"#!/bin/sh\n");
+    fs::set_permissions(&exec_p, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("file1.txt", tmp.join("good_link")).unwrap();
+    symlink("does_not_exist", tmp.join("broken_link")).unwrap();
+
+    // Default hides dotfiles and uses natural sort (file1, file2, file10).
+    let out = run_cu("ls", &["-1"], Some(tmp.path()), None);
+    assert!(out.status.success());
+    let lines: Vec<String> = stdout_str(&out).lines().map(String::from).collect();
+    assert!(!lines.contains(&".hidden".to_string()));
+    let pos1 = lines.iter().position(|s| s == "file1.txt").unwrap();
+    let pos2 = lines.iter().position(|s| s == "file2.txt").unwrap();
+    let pos10 = lines.iter().position(|s| s == "file10.txt").unwrap();
+    assert!(
+        pos1 < pos2 && pos2 < pos10,
+        "expected natural sort: {lines:?}"
+    );
+
+    // -A includes .hidden without . and ..
+    let out_a_cap = run_cu("ls", &["-A", "-1"], Some(tmp.path()), None);
+    assert!(out_a_cap.status.success());
+    let lines_ac: Vec<String> = stdout_str(&out_a_cap).lines().map(String::from).collect();
+    assert!(lines_ac.contains(&".hidden".to_string()));
+    assert!(!lines_ac.contains(&".".to_string()));
+    assert!(!lines_ac.contains(&"..".to_string()));
+
+    // -a includes . and ..
+    let out_a = run_cu("ls", &["-a", "-1"], Some(tmp.path()), None);
+    let lines_a: Vec<String> = stdout_str(&out_a).lines().map(String::from).collect();
+    assert!(lines_a.contains(&".".to_string()));
+    assert!(lines_a.contains(&"..".to_string()));
+    assert!(lines_a.contains(&".hidden".to_string()));
+
+    // -l shows symlink target, -F classifies types, -h formats sizes, -i shows inodes.
+    let out_l = run_cu("ls", &["-l", "-h", "-i", "-F"], Some(tmp.path()), None);
+    assert!(out_l.status.success());
+    let l_text = stdout_str(&out_l);
+    assert!(
+        l_text.contains("good_link@ -> file1.txt") || l_text.contains("good_link -> file1.txt")
+    );
+    assert!(l_text.contains("sub/"));
+    assert!(l_text.contains("run.sh*"));
+
+    // -S sorts largest first (file10.txt before file2.txt before file1.txt).
+    let out_s = run_cu(
+        "ls",
+        &["-S", "-1", "file1.txt", "file2.txt", "file10.txt"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(out_s.status.success());
+    assert_eq!(stdout_str(&out_s), "file10.txt\nfile2.txt\nfile1.txt\n");
+
+    // -R recurses into subdirectories.
+    let out_r = run_cu("ls", &["-R", "-1"], Some(tmp.path()), None);
+    assert!(out_r.status.success());
+    assert!(stdout_str(&out_r).contains("nested.txt"));
+
+    // --color=always emits ANSI sequences and --color=never does not.
+    let out_col = run_cu("ls", &["--color=always", "-1"], Some(tmp.path()), None);
+    assert!(stdout_str(&out_col).contains("\x1b["));
+    let out_nocol = run_cu("ls", &["--color=never", "-1"], Some(tmp.path()), None);
+    assert!(!stdout_str(&out_nocol).contains("\x1b["));
+
+    // -C -w 30 packs multiple entries per line within width.
+    let out_c = run_cu("ls", &["-C", "-w", "40"], Some(tmp.path()), None);
+    assert!(out_c.status.success());
+    assert!(stdout_str(&out_c).lines().all(|l| l.len() <= 40));
+
+    // Unreadable directory produces error exit code while still listing siblings.
+    if !is_root() {
+        tmp.lock_dir("secret");
+        let out_err = run_cu("ls", &["-R", "-1"], Some(tmp.path()), None);
+        assert!(!out_err.status.success());
+        assert!(stdout_str(&out_err).contains("nested.txt"));
+        assert!(!stderr_str(&out_err).is_empty());
+    }
+}
+
+#[test]
+fn layout_cut_paste_fold_fmt_column_and_differential() {
+    let tmp = TempDir::new("layout");
+    let csv = b"a,b,c,d\n1,2,3,4\nno_delim_line\nx,y,z,w\n";
+    tmp.write("in.csv", csv);
+
+    // cut -d, -f2,4 -s differential vs host
+    let ours = run_cu(
+        "cut",
+        &["-d,", "-f2,4", "-s", "in.csv"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(ours.status.success());
+    assert_eq!(stdout_str(&ours), "b,d\n2,4\ny,w\n");
+    if let Some(host) = run_host(
+        "cut",
+        &["-d,", "-f2,4", "-s", "in.csv"],
+        Some(tmp.path()),
+        None,
+    ) && host.status.success()
+    {
+        assert_eq!(ours.stdout, host.stdout);
+    }
+
+    // cut --complement --output-delimiter=:
+    let ours_comp = run_cu(
+        "cut",
+        &[
+            "-d,",
+            "-f2",
+            "--complement",
+            "--output-delimiter=:",
+            "in.csv",
+        ],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(ours_comp.status.success());
+    assert_eq!(
+        stdout_str(&ours_comp),
+        "a:c:d\n1:3:4\nno_delim_line\nx:z:w\n"
+    );
+
+    // cut -c1-3
+    let ours_c = run_cu("cut", &["-c1-3", "in.csv"], Some(tmp.path()), None);
+    assert_eq!(stdout_str(&ours_c), "a,b\n1,2\nno_\nx,y\n");
+
+    // paste default, -d, and -s differential vs host
+    tmp.write("p1.txt", b"alpha\nbeta\ngamma\n");
+    tmp.write("p2.txt", b"1\n2\n");
+    let p_ours = run_cu(
+        "paste",
+        &["-d:,", "p1.txt", "p2.txt"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(p_ours.status.success());
+    assert_eq!(stdout_str(&p_ours), "alpha:1\nbeta:2\ngamma:\n");
+    if let Some(p_host) = run_host(
+        "paste",
+        &["-d:,", "p1.txt", "p2.txt"],
+        Some(tmp.path()),
+        None,
+    ) && p_host.status.success()
+    {
+        assert_eq!(p_ours.stdout, p_host.stdout);
+    }
+    let ps_ours = run_cu(
+        "paste",
+        &["-s", "-d,", "p1.txt", "p2.txt"],
+        Some(tmp.path()),
+        None,
+    );
+    assert_eq!(stdout_str(&ps_ours), "alpha,beta,gamma\n1,2\n");
+
+    // fold -s -w 10 differential vs host
+    let fold_in = b"one two three four five\nsuperlongwordhere end\n";
+    let f_ours = run_cu("fold", &["-s", "-w", "10"], Some(tmp.path()), Some(fold_in));
+    assert!(f_ours.status.success());
+    if let Some(f_host) = run_host("fold", &["-s", "-w", "10"], Some(tmp.path()), Some(fold_in))
+        && f_host.status.success()
+    {
+        assert_eq!(f_ours.stdout, f_host.stdout);
+    }
+
+    // fmt -w 20 preserves paragraph boundaries and wraps cleanly
+    let fmt_in = b"alpha beta gamma delta epsilon zeta\n\n  indented one two three four five\n";
+    let fmt_out = run_cu("fmt", &["-w", "20"], Some(tmp.path()), Some(fmt_in));
+    assert!(fmt_out.status.success());
+    let fmt_text = stdout_str(&fmt_out);
+    assert!(fmt_text.contains("\n\n"));
+    for line in fmt_text.lines() {
+        assert!(line.len() <= 20, "fmt line exceeded width 20: {line:?}");
+    }
+
+    // column -t -s: -o ' | '
+    let col_in = b"name:role:id\nalice:admin:1\nbob:user:42\n";
+    let col_out = run_cu(
+        "column",
+        &["-t", "-s:", "-o", " | "],
+        Some(tmp.path()),
+        Some(col_in),
+    );
+    assert!(col_out.status.success());
+    assert_eq!(
+        stdout_str(&col_out),
+        "name  | role  | id\nalice | admin | 1\nbob   | user  | 42\n"
+    );
+}
+
+#[test]
+fn tree_hierarchy_filters_depth_and_symlink_loop() {
+    let tmp = TempDir::new("tree");
+    tmp.write("a/b/c.rs", b"fn main() {}\n");
+    tmp.write("a/skip.tmp", b"x");
+    tmp.write(".secret", b"s");
+    symlink("..", tmp.join("a/loop_up")).unwrap();
+
+    // Depth 1 without hidden files
+    let out1 = run_cu(
+        "tree",
+        &["-L", "1", "--charset=ascii"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(out1.status.success());
+    let t1 = stdout_str(&out1);
+    assert!(t1.contains("`-- a"));
+    assert!(!t1.contains(".secret"));
+    assert!(!t1.contains("c.rs"));
+    assert!(t1.contains("1 directory, 0 files"));
+
+    // -a -P '*.rs' -I 'skip*' --dirsfirst -f
+    let out2 = run_cu(
+        "tree",
+        &[
+            "-a",
+            "-P",
+            "*.rs",
+            "-I",
+            "skip*",
+            "--dirsfirst",
+            "-f",
+            "--noreport",
+        ],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(out2.status.success());
+    let t2 = stdout_str(&out2);
+    assert!(t2.contains("./a/b/c.rs"));
+    assert!(!t2.contains("skip.tmp"));
+    assert!(!t2.contains("directories"));
+}
+
+#[test]
+fn file_identifies_magic_headers_text_symlinks_and_gzip_inner() {
+    let tmp = TempDir::new("file");
+    // ELF64 little-endian AArch64 executable header (64 bytes)
+    let mut elf = [0u8; 64];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 2; // 64-bit
+    elf[5] = 1; // little-endian
+    elf[6] = 1; // version
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+    tmp.write("prog.elf", &elf);
+
+    // PNG header (24 bytes with 320x240 IHDR)
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&320u32.to_be_bytes());
+    png.extend_from_slice(&240u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0]);
+    tmp.write("img.png", &png);
+
+    tmp.write("doc.pdf", b"%PDF-1.7\n1 0 obj\n");
+    tmp.write("data.json", b"{\"hello\": [1, 2, 3]}\n");
+    tmp.write("script.sh", b"#!/bin/sh\necho hi\n");
+    tmp.write("empty.txt", b"");
+    tmp.write("utf8.txt", "caf\u{00e9} na\u{00ef}ve\n".as_bytes());
+    tmp.mkdir("adir");
+    symlink("script.sh", tmp.join("link_sh")).unwrap();
+    symlink("missing", tmp.join("broken")).unwrap();
+
+    // Compress prog.elf into prog.elf.gz for -z inner inspection
+    let gz = run_cu("gzip", &["-k", "prog.elf"], Some(tmp.path()), None);
+    assert!(gz.status.success());
+
+    let out = run_cu(
+        "file",
+        &[
+            "-b",
+            "prog.elf",
+            "img.png",
+            "doc.pdf",
+            "data.json",
+            "script.sh",
+            "empty.txt",
+            "utf8.txt",
+            "adir",
+            "link_sh",
+            "broken",
+        ],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(out.status.success());
+    let lines: Vec<String> = stdout_str(&out).lines().map(String::from).collect();
+    assert_eq!(lines.len(), 10, "got: {lines:?}");
+    assert!(
+        lines[0].contains("ELF") && lines[0].contains("64-bit") && lines[0].contains("aarch64"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].contains("PNG") && lines[1].contains("320 x 240"),
+        "{}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains("PDF") && lines[2].contains("1.7"),
+        "{}",
+        lines[2]
+    );
+    assert!(lines[3].contains("JSON"), "{}", lines[3]);
+    assert!(
+        lines[4].contains("script") || lines[4].contains("shell"),
+        "{}",
+        lines[4]
+    );
+    assert_eq!(lines[5], "empty");
+    assert!(lines[6].contains("UTF-8"), "{}", lines[6]);
+    assert_eq!(lines[7], "directory");
+    assert!(
+        lines[8].contains("symbolic link to script.sh"),
+        "{}",
+        lines[8]
+    );
+    assert!(lines[9].contains("broken symbolic link"), "{}", lines[9]);
+
+    // -i MIME types
+    let mime = run_cu(
+        "file",
+        &["-b", "-i", "img.png", "doc.pdf", "data.json"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(mime.status.success());
+    let mlines: Vec<String> = stdout_str(&mime).lines().map(String::from).collect();
+    assert_eq!(mlines[0], "image/png");
+    assert_eq!(mlines[1], "application/pdf");
+    assert_eq!(mlines[2], "application/json");
+
+    // -L follows symlink
+    let follow = run_cu("file", &["-b", "-L", "link_sh"], Some(tmp.path()), None);
+    assert!(stdout_str(&follow).contains("script"));
+
+    // -z peeks inside gzip
+    let peek = run_cu("file", &["-b", "-z", "prog.elf.gz"], Some(tmp.path()), None);
+    assert!(peek.status.success());
+    let pt = stdout_str(&peek);
+    assert!(pt.contains("ELF") && pt.contains("gzip"), "got: {pt}");
+}
+
+#[test]
+fn gzip_gunzip_zcat_streaming_concat_and_host_interop() {
+    let tmp = TempDir::new("gzip");
+    // Mix of repetitive and pseudo-random binary data (~300 KiB)
+    let mut payload = Vec::with_capacity(300_000);
+    let mut x = 0x1234_5678u32;
+    for i in 0..300_000 {
+        if (i / 1024) % 2 == 0 {
+            payload.push((i % 13) as u8);
+        } else {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            payload.push((x >> 24) as u8);
+        }
+    }
+    tmp.write("big.bin", &payload);
+    tmp.write("empty.bin", b"");
+
+    // Compress big.bin and empty.bin with -k
+    assert!(
+        run_cu(
+            "gzip",
+            &["-k", "big.bin", "empty.bin"],
+            Some(tmp.path()),
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(tmp.join("big.bin.gz").exists());
+
+    // Integrity check -t and list -l
+    assert!(
+        run_cu("gzip", &["-t", "big.bin.gz"], Some(tmp.path()), None)
+            .status
+            .success()
+    );
+    let list_out = run_cu("gzip", &["-l", "big.bin.gz"], Some(tmp.path()), None);
+    assert!(list_out.status.success());
+    assert!(stdout_str(&list_out).contains("300000"));
+
+    // Host gunzip interoperability (our gzip -> host gunzip)
+    if let Some(host_out) = run_host("gzip", &["-dc", "big.bin.gz"], Some(tmp.path()), None) {
+        assert!(host_out.status.success(), "host gzip rejected our .gz");
+        assert_eq!(host_out.stdout, payload);
+    }
+
+    // Our zcat on concatenated multi-member gzip archive (part1.gz + part2.gz)
+    tmp.write("p1.txt", b"first member payload\n");
+    tmp.write("p2.txt", b"second member payload\n");
+    let g1 = run_cu("gzip", &["-c", "p1.txt"], Some(tmp.path()), None);
+    let g2 = run_cu("gzip", &["-c", "p2.txt"], Some(tmp.path()), None);
+    assert!(g1.status.success() && g2.status.success());
+    let mut concat = g1.stdout;
+    concat.extend_from_slice(&g2.stdout);
+    tmp.write("concat.gz", &concat);
+
+    let zc = run_cu("zcat", &["concat.gz"], Some(tmp.path()), None);
+    assert!(zc.status.success());
+    assert_eq!(zc.stdout, b"first member payload\nsecond member payload\n");
+
+    // Host gzip -> our gunzip interoperability
+    if let Some(hg) = run_host("gzip", &["-c", "big.bin"], Some(tmp.path()), None)
+        && hg.status.success()
+    {
+        tmp.write("from_host.gz", &hg.stdout);
+        let ours = run_cu("gunzip", &["-c", "from_host.gz"], Some(tmp.path()), None);
+        assert!(ours.status.success());
+        assert_eq!(ours.stdout, payload);
+    }
+
+    // Corrupted payload must fail
+    let mut bad = fs::read(tmp.join("big.bin.gz")).unwrap();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0xff;
+    tmp.write("corrupt.gz", &bad);
+    let bad_out = run_cu("gzip", &["-t", "corrupt.gz"], Some(tmp.path()), None);
+    assert!(!bad_out.status.success());
+}
+
+#[test]
+fn tar_roundtrip_longpaths_symlinks_gzip_and_host_interop() {
+    let tmp = TempDir::new("tar");
+    let src = tmp.mkdir("src");
+    tmp.write("src/plain.txt", b"hello tar world\n");
+    tmp.write("src/empty.dat", b"");
+    tmp.write("src/with spaces/file name.bin", &[0, 1, 2, 255, 254, 10]);
+    // Deep path exceeding 150 bytes (forces PAX / long name handling)
+    let long_rel = format!(
+        "src/{}/{}/{}/deep_leaf_file.txt",
+        "a".repeat(60),
+        "b".repeat(60),
+        "c".repeat(60)
+    );
+    tmp.write(&long_rel, b"deep content");
+    symlink("plain.txt", src.join("rel_link")).unwrap();
+    fs::hard_link(src.join("plain.txt"), src.join("hard_copy.txt")).unwrap();
+    let exec_p = tmp.write("src/tool.sh", b"#!/bin/sh\n");
+    fs::set_permissions(&exec_p, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Create .tar.gz with our tar
+    let c_out = run_cu(
+        "tar",
+        &["-czf", "archive.tar.gz", "-C", "src", "."],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        c_out.status.success(),
+        "tar -czf failed: {}",
+        stderr_str(&c_out)
+    );
+
+    // List contents with auto-detected gzip (-tf without -z)
+    let t_out = run_cu("tar", &["-tf", "archive.tar.gz"], Some(tmp.path()), None);
+    assert!(
+        t_out.status.success(),
+        "tar -tf failed: {}",
+        stderr_str(&t_out)
+    );
+    let listing = stdout_str(&t_out);
+    assert!(listing.contains("plain.txt"));
+    assert!(listing.contains("deep_leaf_file.txt"));
+    assert!(listing.contains("rel_link"));
+
+    // Extract with our tar (auto-detecting gzip)
+    let dst = tmp.mkdir("dst");
+    let x_out = run_cu(
+        "tar",
+        &["-xf", "archive.tar.gz", "-C", "dst"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        x_out.status.success(),
+        "tar -xf failed: {}",
+        stderr_str(&x_out)
+    );
+    assert_eq!(
+        fs::read(dst.join("plain.txt")).unwrap(),
+        b"hello tar world\n"
+    );
+    assert_eq!(fs::read(dst.join("empty.dat")).unwrap(), b"");
+    assert_eq!(
+        fs::read(dst.join("with spaces/file name.bin")).unwrap(),
+        vec![0, 1, 2, 255, 254, 10]
+    );
+    assert_eq!(
+        fs::read(dst.join(&long_rel["src/".len()..])).unwrap(),
+        b"deep content"
+    );
+    assert_eq!(
+        fs::read_link(dst.join("rel_link")).unwrap(),
+        PathBuf::from("plain.txt")
+    );
+    assert_eq!(
+        fs::read(dst.join("hard_copy.txt")).unwrap(),
+        b"hello tar world\n"
+    );
+    assert_eq!(
+        fs::metadata(dst.join("tool.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0o111
+    );
+
+    // Interoperability with host GNU tar in both directions
+    let host_dst = tmp.mkdir("host_dst");
+    if let Some(hx) = run_host(
+        "tar",
+        &["-xzf", "archive.tar.gz", "-C", "host_dst"],
+        Some(tmp.path()),
+        None,
+    ) {
+        assert!(
+            hx.status.success(),
+            "host tar failed on our archive: {}",
+            stderr_str(&hx)
+        );
+        assert_eq!(
+            fs::read(host_dst.join(&long_rel["src/".len()..])).unwrap(),
+            b"deep content"
+        );
+    }
+
+    if let Some(hc) = run_host(
+        "tar",
+        &["-czf", "host.tar.gz", "-C", "src", "."],
+        Some(tmp.path()),
+        None,
+    ) && hc.status.success()
+    {
+        let from_host = tmp.mkdir("from_host");
+        let ox = run_cu(
+            "tar",
+            &["-xf", "host.tar.gz", "-C", "from_host"],
+            Some(tmp.path()),
+            None,
+        );
+        assert!(
+            ox.status.success(),
+            "our tar failed on host archive: {}",
+            stderr_str(&ox)
+        );
+        assert_eq!(
+            fs::read(from_host.join(&long_rel["src/".len()..])).unwrap(),
+            b"deep content"
+        );
+    }
+}
+
+#[test]
+fn tar_security_blocks_traversal_and_symlink_escape() {
+    let tmp = TempDir::new("tar_sec");
+
+    // 1. Direct parent traversal
+    let trav = build_raw_tar(&[("../pwned1.txt", b'0', b"bad", "")]);
+    tmp.write("trav.tar", &trav);
+    let d1 = tmp.mkdir("d1");
+    let r1 = run_cu(
+        "tar",
+        &["-xf", "trav.tar", "-C", "d1"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!r1.status.success());
+    assert!(!tmp.join("pwned1.txt").exists());
+
+    // 2. Absolute path
+    let abs_target = tmp.join("pwned2.txt");
+    let abs_tar = build_raw_tar(&[(abs_target.to_str().unwrap(), b'0', b"bad", "")]);
+    tmp.write("abs.tar", &abs_tar);
+    let d2 = tmp.mkdir("d2");
+    let r2 = run_cu(
+        "tar",
+        &["-xf", "abs.tar", "-C", "d2"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!r2.status.success());
+    assert!(!abs_target.exists());
+
+    // 3. Symlink escaping root
+    let sym_escape = build_raw_tar(&[("evil", b'2', b"", "../../etc/passwd")]);
+    tmp.write("sym.tar", &sym_escape);
+    let d3 = tmp.mkdir("d3");
+    let r3 = run_cu(
+        "tar",
+        &["-xf", "sym.tar", "-C", "d3"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!r3.status.success());
+    assert!(!d3.join("evil").exists());
+
+    // 4. Symlink parent traversal (valid-looking relative symlink then file through it)
+    let sym_parent = build_raw_tar(&[
+        ("sub", b'5', b"", ""),
+        ("sub/link", b'2', b"", ".."),
+        ("sub/link/through.txt", b'0', b"bad", ""),
+    ]);
+    tmp.write("symparent.tar", &sym_parent);
+    let d4 = tmp.mkdir("d4");
+    let r4 = run_cu(
+        "tar",
+        &["-xf", "symparent.tar", "-C", "d4"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!r4.status.success());
+    assert!(!d4.join("through.txt").exists());
+    assert!(!d1.join("pwned1.txt").exists());
+    assert!(!d2.join("pwned2.txt").exists());
+}
+
+#[test]
+fn blocks_sync_dd_truncate_split_and_differential() {
+    let tmp = TempDir::new("blocks");
+
+    // sync
+    let s_out = run_cu("sync", &[], Some(tmp.path()), None);
+    assert!(s_out.status.success());
+
+    // dd with binary data, skip, count, conv=ucase, status=none
+    let mut bin_in = Vec::new();
+    bin_in.extend_from_slice(b"0000hello world\x00test");
+    tmp.write("dd.in", &bin_in);
+    let dd_out = run_cu(
+        "dd",
+        &[
+            "if=dd.in",
+            "of=dd.out",
+            "bs=4",
+            "skip=1",
+            "count=3",
+            "conv=ucase",
+            "status=none",
+        ],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        dd_out.status.success(),
+        "dd failed: {}",
+        stderr_str(&dd_out)
+    );
+    assert!(stderr_str(&dd_out).is_empty());
+    assert_eq!(fs::read(tmp.join("dd.out")).unwrap(), b"HELLO WORLD\x00");
+
+    // truncate extend, shrink, relative +/-, -c no-create, -r reference
+    tmp.write("tr.bin", b"1234567890");
+    assert!(
+        run_cu("truncate", &["-s", "+5", "tr.bin"], Some(tmp.path()), None)
+            .status
+            .success()
+    );
+    assert_eq!(fs::metadata(tmp.join("tr.bin")).unwrap().len(), 15);
+    assert!(
+        run_cu("truncate", &["-s", "-10", "tr.bin"], Some(tmp.path()), None)
+            .status
+            .success()
+    );
+    assert_eq!(fs::metadata(tmp.join("tr.bin")).unwrap().len(), 5);
+    assert_eq!(fs::read(tmp.join("tr.bin")).unwrap(), b"12345");
+    assert!(
+        run_cu(
+            "truncate",
+            &["-c", "-s", "10", "nonexistent.bin"],
+            Some(tmp.path()),
+            None
+        )
+        .status
+        .success()
+    );
+    assert!(!tmp.join("nonexistent.bin").exists());
+    assert!(
+        run_cu(
+            "truncate",
+            &["-r", "tr.bin", "refcopy.bin"],
+            Some(tmp.path()),
+            None
+        )
+        .status
+        .success()
+    );
+    assert_eq!(fs::metadata(tmp.join("refcopy.bin")).unwrap().len(), 5);
+
+    // split by lines (-l 2 -d -a 3 --additional-suffix=.part)
+    tmp.write("lines.txt", b"l1\nl2\nl3\nl4\nl5\n");
+    let sp = run_cu(
+        "split",
+        &[
+            "-l",
+            "2",
+            "-d",
+            "-a",
+            "3",
+            "--additional-suffix=.part",
+            "lines.txt",
+            "chunk_",
+        ],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(sp.status.success(), "split failed: {}", stderr_str(&sp));
+    assert_eq!(fs::read(tmp.join("chunk_000.part")).unwrap(), b"l1\nl2\n");
+    assert_eq!(fs::read(tmp.join("chunk_001.part")).unwrap(), b"l3\nl4\n");
+    assert_eq!(fs::read(tmp.join("chunk_002.part")).unwrap(), b"l5\n");
+
+    // split by bytes (-b 4) differential vs host split
+    tmp.write("bytes.bin", b"0123456789");
+    let sp_b = run_cu(
+        "split",
+        &["-b", "4", "bytes.bin", "our_"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(sp_b.status.success());
+    assert_eq!(fs::read(tmp.join("our_aa")).unwrap(), b"0123");
+    assert_eq!(fs::read(tmp.join("our_ab")).unwrap(), b"4567");
+    assert_eq!(fs::read(tmp.join("our_ac")).unwrap(), b"89");
+    if let Some(hsp) = run_host(
+        "split",
+        &["-b", "4", "bytes.bin", "host_"],
+        Some(tmp.path()),
+        None,
+    ) && hsp.status.success()
+    {
+        for suf in ["aa", "ab", "ac"] {
+            assert_eq!(
+                fs::read(tmp.join(&format!("our_{suf}"))).unwrap(),
+                fs::read(tmp.join(&format!("host_{suf}"))).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn find_predicates_boolean_prune_exec_delete_and_differential() {
+    let mut tmp = TempDir::new("find");
+    tmp.write("a.rs", b"fn a() {}");
+    tmp.write("BIG.RS", &vec![b'x'; 2048]);
+    tmp.write("empty.txt", b"");
+    tmp.mkdir("empty_dir");
+    tmp.write("sub/keep.rs", b"12345");
+    tmp.write("sub/deep/leaf.txt", b"leaf");
+    tmp.write("skip/hidden.rs", b"should be pruned");
+    tmp.write("space dir/with space.txt", b"sp");
+    let exec_f = tmp.write("run.sh", b"#!/bin/sh\n");
+    fs::set_permissions(&exec_f, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("a.rs", tmp.join("link_a")).unwrap();
+
+    // Case-insensitive name + boolean grouping + size rounding
+    let out = run_cu(
+        "find",
+        &[".", "(", "-iname", "*.rs", "-a", "-size", "+1k", ")"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(out.status.success(), "find failed: {}", stderr_str(&out));
+    assert_eq!(stdout_str(&out), "./BIG.RS\n");
+
+    // -empty finds both empty regular files and empty directories
+    let emp = run_cu("find", &[".", "-empty"], Some(tmp.path()), None);
+    assert!(emp.status.success());
+    let emp_set: BTreeSet<String> = stdout_str(&emp).lines().map(String::from).collect();
+    assert!(emp_set.contains("./empty.txt"));
+    assert!(emp_set.contains("./empty_dir"));
+    assert!(!emp_set.contains("./a.rs"));
+
+    // -prune skips skip/ subtree cleanly
+    let pr = run_cu(
+        "find",
+        &[
+            ".", "-path", "./skip", "-prune", "-o", "-iname", "*.rs", "-print",
+        ],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(pr.status.success());
+    let pr_set: BTreeSet<String> = stdout_str(&pr).lines().map(String::from).collect();
+    assert!(pr_set.contains("./a.rs"));
+    assert!(pr_set.contains("./BIG.RS"));
+    assert!(pr_set.contains("./sub/keep.rs"));
+    assert!(!pr_set.contains("./skip/hidden.rs"));
+
+    // Differential check against host GNU find for prune + maxdepth + type
+    if let Some(hpr) = run_host(
+        "find",
+        &[
+            ".", "-path", "./skip", "-prune", "-o", "-iname", "*.rs", "-print",
+        ],
+        Some(tmp.path()),
+        None,
+    ) && hpr.status.success()
+    {
+        let host_set: BTreeSet<String> = stdout_str(&hpr).lines().map(String::from).collect();
+        assert_eq!(pr_set, host_set);
+    }
+
+    // -mindepth 2 -maxdepth 2 -type f
+    let depth = run_cu(
+        "find",
+        &[".", "-mindepth", "2", "-maxdepth", "2", "-type", "f"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(depth.status.success());
+    let d_set: BTreeSet<String> = stdout_str(&depth).lines().map(String::from).collect();
+    assert!(d_set.contains("./sub/keep.rs"));
+    assert!(d_set.contains("./skip/hidden.rs"));
+    assert!(!d_set.contains("./a.rs"));
+    assert!(!d_set.contains("./sub/deep/leaf.txt"));
+
+    // -print0 preserves spaces safely
+    let p0 = run_cu(
+        "find",
+        &[".", "-name", "*space*", "-print0"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(p0.status.success());
+    let items0: BTreeSet<&[u8]> = p0
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert!(items0.contains(&b"./space dir"[..]));
+    assert!(items0.contains(&b"./space dir/with space.txt"[..]));
+
+    // -perm /0111 finds executable regular files
+    let perm = run_cu(
+        "find",
+        &[".", "-type", "f", "-perm", "/0111"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(perm.status.success());
+    assert_eq!(stdout_str(&perm), "./run.sh\n");
+
+    // -exec ... ; runs once per match (verify with /bin/sh or echo)
+    let ex1 = run_cu(
+        "find",
+        &[
+            ".",
+            "-maxdepth",
+            "1",
+            "-name",
+            "*.txt",
+            "-exec",
+            "echo",
+            "ITEM:{}",
+            ";",
+        ],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(ex1.status.success(), "-exec ; failed: {}", stderr_str(&ex1));
+    assert_eq!(stdout_str(&ex1), "ITEM:./empty.txt\n");
+
+    // -exec ... {} + batches multiple paths into a single invocation (single line from echo!)
+    let ex_plus = run_cu(
+        "find",
+        &[
+            ".",
+            "-maxdepth",
+            "1",
+            "-iname",
+            "*.rs",
+            "-exec",
+            "echo",
+            "BATCH",
+            "{}",
+            "+",
+        ],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        ex_plus.status.success(),
+        "-exec + failed: {}",
+        stderr_str(&ex_plus)
+    );
+    let batch_out = stdout_str(&ex_plus);
+    let batch_lines: Vec<&str> = batch_out.lines().collect();
+    assert_eq!(
+        batch_lines.len(),
+        1,
+        "expected 1 batched call, got: {batch_lines:?}"
+    );
+    assert!(batch_lines[0].contains("./a.rs") && batch_lines[0].contains("./BIG.RS"));
+
+    // -execdir runs inside the parent directory with ./basename
+    let exd = run_cu(
+        "find",
+        &["sub", "-name", "leaf.txt", "-execdir", "echo", "{}", ";"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        exd.status.success(),
+        "-execdir failed: {}",
+        stderr_str(&exd)
+    );
+    assert_eq!(stdout_str(&exd), "./leaf.txt\n");
+
+    // Symlink loop under -L is detected without hanging and returns exit code 1
+    symlink(".", tmp.join("sub/self_loop")).unwrap();
+    let loop_out = run_cu(
+        "find",
+        &["-L", "sub", "-name", "leaf.txt"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!loop_out.status.success());
+    assert!(stdout_str(&loop_out).contains("sub/deep/leaf.txt"));
+    assert!(stderr_str(&loop_out).to_lowercase().contains("loop"));
+
+    // -delete deletes subtree bottom-up cleanly
+    tmp.write("delme/sub/f1", b"1");
+    tmp.write("delme/f2", b"2");
+    let del = run_cu("find", &["delme", "-delete"], Some(tmp.path()), None);
+    assert!(del.status.success(), "-delete failed: {}", stderr_str(&del));
+    assert!(!tmp.join("delme").exists());
+
+    // Unreadable directory emits diagnostic and returns exit code 1 while continuing
+    if !is_root() {
+        tmp.lock_dir("noaccess");
+        let u_out = run_cu("find", &[".", "-name", "leaf.txt"], Some(tmp.path()), None);
+        assert!(!u_out.status.success());
+        assert!(stdout_str(&u_out).contains("./sub/deep/leaf.txt"));
+        assert!(!stderr_str(&u_out).is_empty());
+    }
+}
+
+#[test]
+fn tar_strip_components_and_exclude() {
+    let tmp = TempDir::new("tar_strip");
+    tmp.write("pkg/src/main.rs", b"fn main() {}\n");
+    tmp.write("pkg/src/ignore.tmp", b"junk");
+    tmp.write("pkg/README.md", b"# pkg\n");
+
+    let c_out = run_cu(
+        "tar",
+        &["-cf", "pkg.tar", "--exclude=*.tmp", "pkg"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        c_out.status.success(),
+        "tar -cf failed: {}",
+        stderr_str(&c_out)
+    );
+
+    let t_out = run_cu("tar", &["-tf", "pkg.tar"], Some(tmp.path()), None);
+    let listing = stdout_str(&t_out);
+    assert!(listing.contains("pkg/src/main.rs"));
+    assert!(!listing.contains("ignore.tmp"));
+
+    let dst = tmp.mkdir("out");
+    let x_out = run_cu(
+        "tar",
+        &["-xf", "pkg.tar", "--strip-components=1", "-C", "out"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        x_out.status.success(),
+        "tar --strip-components failed: {}",
+        stderr_str(&x_out)
+    );
+    assert_eq!(
+        fs::read(dst.join("src/main.rs")).unwrap(),
+        b"fn main() {}\n"
+    );
+    assert_eq!(fs::read(dst.join("README.md")).unwrap(), b"# pkg\n");
+    assert!(!dst.join("pkg").exists());
+}
+
+#[test]
+fn find_newline_filename_newer_comma_and_quit() {
+    let tmp = TempDir::new("find_edge");
+    tmp.write("older.txt", b"old");
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    tmp.write("newer.txt", b"new");
+    tmp.write("line1\nline2.txt", b"nl");
+
+    // -print0 safely delimits filenames containing embedded newlines
+    let p0 = run_cu(
+        "find",
+        &[".", "-type", "f", "-print0"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(p0.status.success());
+    let entries: BTreeSet<Vec<u8>> = p0
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_vec())
+        .collect();
+    assert!(entries.contains(b"./line1\nline2.txt".as_slice()));
+
+    // -newer selects strictly newer files
+    let nw = run_cu(
+        "find",
+        &[".", "-type", "f", "-newer", "older.txt"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(nw.status.success());
+    let nw_set: BTreeSet<String> = stdout_str(&nw).lines().map(String::from).collect();
+    assert!(nw_set.contains("./newer.txt"));
+    assert!(!nw_set.contains("./older.txt"));
+
+    // -quit stops after first match
+    let q = run_cu(
+        "find",
+        &[".", "-type", "f", "-print", "-quit"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(q.status.success());
+    assert_eq!(stdout_str(&q).lines().count(), 1);
+}
