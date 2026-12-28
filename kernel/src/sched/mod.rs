@@ -21,8 +21,8 @@ use crate::sync::SpinLock;
 use core::ptr::null;
 use core::sync::atomic::{AtomicBool, Ordering};
 use queue::{List, Sorted};
-pub use thread::{Class, Thread, discard, for_each, new_id, new_user, spawn};
-pub(crate) use thread::{MAX_THREADS, ThreadSlot};
+pub use thread::{Class, ReservedId, Thread, discard, for_each, new_user, reserve_id, spawn};
+pub(crate) use thread::{MAX_THREADS, ThreadSlot, reserve_specific_id, swap_next_id};
 use thread::{state, unregister};
 
 /// Kernel stacks are 32 KiB.

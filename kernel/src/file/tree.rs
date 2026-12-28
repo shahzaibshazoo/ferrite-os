@@ -4,7 +4,7 @@ use super::File;
 use crate::boot::Region;
 use crate::dev;
 use crate::mm::{PAGE_SIZE, frame, phys_to_virt, virt_to_phys};
-use crate::sync::{Once, RawSleep, Sleep};
+use crate::sync::{Once, RawSleep, Sleep, SpinLock};
 use crate::time::realtime;
 use crate::user::calls::Call;
 use alloc::string::String;
@@ -80,14 +80,32 @@ struct UserPages;
 /// Keep a margin above the 2048-page kernel reserve for metadata growth.
 const TMPFS_RESERVE_PAGES: usize = 2048 + 64;
 
+/// Serializes `/tmp` page allocations before taking `frame::MAIN` so they stop above the reserve
+/// without tripping the global OOM shortage flag.
+static TMPFS_ALLOC: SpinLock<()> = SpinLock::new(());
+
 impl PageSource for UserPages {
     fn alloc(&self) -> Result<*mut u8> {
-        let phys = frame::alloc_user().ok_or(Errno::ENOMEM)?;
-        Ok(phys_to_virt(phys) as *mut u8)
+        let phys = {
+            let _guard = TMPFS_ALLOC.lock();
+            if frame::is_short() || frame::stats().1 <= TMPFS_RESERVE_PAGES {
+                return Err(Errno::ENOSPC);
+            }
+            let phys = frame::alloc(0).ok_or(Errno::ENOSPC)?;
+            if frame::is_short() || frame::stats().1 < TMPFS_RESERVE_PAGES {
+                // SAFETY: `phys` was just allocated and has not been exposed.
+                unsafe { frame::free(phys, 0) };
+                return Err(Errno::ENOSPC);
+            }
+            phys
+        };
+        let virt = phys_to_virt(phys);
+        crate::arch::zero_page(virt);
+        Ok(virt as *mut u8)
     }
 
     unsafe fn free(&self, ptr: *mut u8) {
-        // SAFETY: `ptr` came from `frame::alloc_user` via `phys_to_virt` and is no longer used.
+        // SAFETY: `ptr` came from `UserPages::alloc` via `phys_to_virt` and is no longer used.
         unsafe { frame::free(virt_to_phys(ptr as usize), 0) };
     }
 

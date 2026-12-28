@@ -230,7 +230,7 @@ fn open_program(plan: &mut Plan) -> Result<Node> {
 }
 
 /// Creates the process with its first thread, which does not run yet.
-fn create(pid: i32, mut plan: Plan) -> Result<(Arc<Process>, Arc<sched::Thread>)> {
+fn create(pid: sched::ReservedId, mut plan: Plan) -> Result<(Arc<Process>, Arc<sched::Thread>)> {
     let node = open_program(&mut plan)?;
     let (space, entry) = load(&node)?;
     let stack = push_arguments(&space, &plan.args, &plan.env)?;
@@ -245,7 +245,7 @@ fn create(pid: i32, mut plan: Plan) -> Result<(Arc<Process>, Arc<sched::Thread>)
     }
     let name = plan.path.rsplit('/').next().unwrap_or("");
     let process = Arc::new(Process::new(
-        pid,
+        pid.id(),
         String::from(name),
         space,
         plan.files,
@@ -288,7 +288,8 @@ pub fn start_first(args: &[&str], files: &[Arc<OpenFile>]) -> Result<()> {
         nice: 0,
     };
     let slot = table::reserve(0)?;
-    let (process, thread) = create(1, plan)?;
+    let pid = sched::reserve_specific_id(1)?;
+    let (process, thread) = create(pid, plan)?;
     slot.insert(process, 0, 1, Session::new(1));
     sched::start(&thread);
     Ok(())
@@ -389,15 +390,16 @@ pub fn spawn(c: &Call) -> Result<usize> {
         None
     };
 
-    let pid = sched::new_id();
+    let pid = sched::reserve_id()?;
+    let pid_num = pid.id();
     let own_session = table::session_of(me.pid).ok_or(Errno::ESRCH)?;
     let session = if new_session {
-        Session::new(pid)
+        Session::new(pid_num)
     } else {
         own_session
     };
     let group = if new_session || a.flags & SPAWN_NEW_PGROUP != 0 {
-        pid
+        pid_num
     } else if a.pgid != 0 {
         if !table::group_in_session(a.pgid, session.id) {
             return Err(Errno::EPERM);
@@ -436,7 +438,7 @@ pub fn spawn(c: &Call) -> Result<usize> {
         tty.set_foreground(group);
     }
     sched::start(&thread);
-    Ok(pid as usize)
+    Ok(pid_num as usize)
 }
 
 /// THREAD_CREATE
@@ -445,7 +447,8 @@ pub fn thread_create(c: &Call) -> Result<usize> {
     if entry >= USER_END || stack > USER_END || !stack.is_multiple_of(16) {
         return Err(Errno::EINVAL);
     }
-    let id = sched::new_id();
+    let id = sched::reserve_id()?;
+    let tid = id.id();
     let mut frame = TrapFrame {
         sp: stack as u64,
         pc: entry as u64,
@@ -459,5 +462,5 @@ pub fn thread_create(c: &Call) -> Result<usize> {
         return Err(e);
     }
     sched::start(&thread);
-    Ok(id as usize)
+    Ok(tid as usize)
 }

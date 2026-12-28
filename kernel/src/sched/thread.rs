@@ -11,6 +11,7 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::cell::{Cell, UnsafeCell};
 use core::ptr::null;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -267,18 +268,49 @@ impl Drop for Thread {
     }
 }
 
+const MIN_ID: i32 = 300;
+const MAX_ID: i32 = 1 << 22;
+
 struct Registry {
     threads: BTreeMap<i32, Arc<Thread>>,
     reserved: usize,
+    /// Sorted list of process and thread ids reserved while creation is in flight.
+    reserved_ids: Vec<i32>,
+    /// Next candidate id; number 1 belongs to the first program.
+    next_id: i32,
 }
 
 /// All threads except the idle ones. This keeps them alive, the scheduler only has plain pointers.
+/// Lock order: `THREADS` before `user::table::TABLE`.
 static THREADS: SpinLock<Registry> = SpinLock::new(Registry {
     threads: BTreeMap::new(),
     reserved: 0,
+    reserved_ids: Vec::new(),
+    next_id: 2,
 });
-/// Number 1 belongs to the first program.
-static NEXT_ID: AtomicI32 = AtomicI32::new(2);
+
+/// A process or thread id reserved in `THREADS` until committed or dropped.
+pub struct ReservedId {
+    id: i32,
+    active: bool,
+}
+
+impl ReservedId {
+    pub fn id(&self) -> i32 {
+        self.id
+    }
+}
+
+impl Drop for ReservedId {
+    fn drop(&mut self) {
+        if self.active {
+            let mut reg = THREADS.lock();
+            if let Ok(i) = reg.reserved_ids.binary_search(&self.id) {
+                reg.reserved_ids.remove(i);
+            }
+        }
+    }
+}
 
 /// A reserved place in the thread table, returned on drop unless [`ThreadSlot::commit`] consumes it.
 pub(crate) struct ThreadSlot {
@@ -295,13 +327,18 @@ impl ThreadSlot {
         Ok(ThreadSlot { active: true })
     }
 
-    fn commit(mut self, t: Thread, id: i32) -> Arc<Thread> {
-        t.id.store(id, Ordering::Relaxed);
+    fn commit(mut self, t: Thread, mut id: ReservedId) -> Arc<Thread> {
+        t.id.store(id.id, Ordering::Relaxed);
         let t = Arc::new(t);
         let mut reg = THREADS.lock();
         self.active = false;
         reg.reserved -= 1;
-        reg.threads.insert(id, t.clone());
+        id.active = false;
+        if let Ok(i) = reg.reserved_ids.binary_search(&id.id) {
+            reg.reserved_ids.remove(i);
+        }
+        debug_assert!(!reg.threads.contains_key(&id.id), "duplicate thread id");
+        reg.threads.insert(id.id, t.clone());
         t
     }
 }
@@ -314,24 +351,55 @@ impl Drop for ThreadSlot {
     }
 }
 
-/// Process and thread ids come from the same numbers. Skips those in use.
-pub fn new_id() -> i32 {
-    let next = |id: i32| if id + 1 < 1 << 22 { id + 1 } else { 300 };
-    loop {
-        // One step, so that two cores never get the same number.
-        let (Ok(id) | Err(id)) =
-            NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| Some(next(id)));
-        if !THREADS.lock().threads.contains_key(&id) && !crate::user::id_in_use(id) {
-            return id;
+/// Process and thread ids come from the same numbers. Atomically reserves an unused id in `THREADS`.
+pub fn reserve_id() -> Result<ReservedId> {
+    let mut reg = THREADS.lock();
+    let span = (MAX_ID - 2) as usize;
+    for _ in 0..span {
+        let id = reg.next_id;
+        reg.next_id = if id + 1 < MAX_ID { id + 1 } else { MIN_ID };
+        if reg.threads.contains_key(&id) {
+            continue;
         }
+        let Err(pos) = reg.reserved_ids.binary_search(&id) else {
+            continue;
+        };
+        if crate::user::id_in_use(id) {
+            continue;
+        }
+        reg.reserved_ids.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+        reg.reserved_ids.insert(pos, id);
+        return Ok(ReservedId { id, active: true });
     }
+    Err(Errno::EAGAIN)
+}
+
+/// Reserves a specific process or thread id (used for PID 1 at boot).
+pub(crate) fn reserve_specific_id(id: i32) -> Result<ReservedId> {
+    let mut reg = THREADS.lock();
+    if reg.threads.contains_key(&id) || crate::user::id_in_use(id) {
+        return Err(Errno::EEXIST);
+    }
+    let Err(pos) = reg.reserved_ids.binary_search(&id) else {
+        return Err(Errno::EEXIST);
+    };
+    reg.reserved_ids.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+    reg.reserved_ids.insert(pos, id);
+    Ok(ReservedId { id, active: true })
+}
+
+/// Replaces the next candidate id, returning the previous value (for wraparound tests).
+pub(crate) fn swap_next_id(next: i32) -> i32 {
+    let mut reg = THREADS.lock();
+    core::mem::replace(&mut reg.next_id, next)
 }
 
 /// Starts a kernel thread.
 pub fn spawn(name: &str, class: Class, f: impl FnOnce() + Send + 'static) -> Result<Arc<Thread>> {
     let slot = ThreadSlot::reserve(CAPACITY - 16)?;
+    let id = reserve_id()?;
     let t = Thread::new(name, class, Start::Kernel(Box::new(f)), None)?;
-    let t = slot.commit(t, new_id());
+    let t = slot.commit(t, id);
     super::start(&t);
     Ok(t)
 }
@@ -339,7 +407,7 @@ pub fn spawn(name: &str, class: Class, f: impl FnOnce() + Send + 'static) -> Res
 /// Creates a thread of a program that will begin with these registers. It runs after [`super::start`].
 pub fn new_user(
     process: Arc<Process>,
-    id: i32,
+    id: ReservedId,
     name: &str,
     frame: TrapFrame,
     tls: u64,
@@ -362,9 +430,13 @@ pub(super) fn unregister(id: i32) -> Option<Arc<Thread>> {
     THREADS.lock().threads.remove(&id)
 }
 
-/// Drops a thread that was created but not started.
+/// Drops a thread that was created but not started, breaking any Process <-> Thread reference cycle.
 pub fn discard(t: Arc<Thread>) {
-    unregister(t.id());
+    let reg = unregister(t.id());
+    let proc_ref = t.process().and_then(|p| p.remove_thread(t.id()));
+    drop(proc_ref);
+    drop(reg);
+    drop(t);
 }
 
 /// Calls `each` for every thread. `each` must not sleep.

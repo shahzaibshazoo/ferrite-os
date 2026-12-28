@@ -17,7 +17,7 @@ const MS: u64 = 1_000_000;
 
 pub fn run() {
     crate::panic::set_wait(0);
-    let tests: [(&str, fn()); 20] = [
+    let tests: [(&str, fn()); 23] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),
         ("device memory is aligned and uncached", device_memory),
@@ -43,6 +43,18 @@ pub fn run() {
         (
             "file read and write pass on errors and roll back",
             file_read_write_errors,
+        ),
+        (
+            "reserved ids survive wraparound without collision",
+            pid_reservation_no_collision,
+        ),
+        (
+            "discarded spawn breaks cycle and frees frames",
+            discard_frees_failed_spawn,
+        ),
+        (
+            "shared memory reserves limits atomically and waits for entropy",
+            shm_limits_and_unseeded,
         ),
     ];
     let mut n = 0;
@@ -613,11 +625,12 @@ fn drain_frames_to(target_free: usize) -> FrameHold {
     FrameHold(held)
 }
 
-/// Issue 1: TmpFs uses user frames and refuses writes before the 2048-page kernel reserve is touched.
+/// Issue 1: TmpFs stops before the 2048-page reserve without setting the global OOM shortage flag.
 fn tmpfs_frame_reserve() {
     use fe_hal::fs::NewNode;
 
     const RESERVE: usize = 2048;
+    const MARGIN: usize = 64;
     let fs = crate::file::tree::memory_fs(0o1777);
     let root = fs.root();
     let now = crate::time::realtime();
@@ -629,6 +642,35 @@ fn tmpfs_frame_reserve() {
     };
     let file = fs.create(root, "big", info).expect("create file");
     let buf = alloc::vec![0x5Au8; 4 * PAGE_SIZE];
+    assert!(!frame::is_short(), "shortage flag already set before test");
+    {
+        // Fill `/tmp` from just above the tmpfs reserve threshold until it refuses.
+        let _hold = drain_frames_to(RESERVE + MARGIN + 16);
+        let mut off = 0u64;
+        let mut hit_limit = false;
+        for _ in 0..32 {
+            match fs.write(file, off, &buf, now) {
+                Ok(n) => off += n as u64,
+                Err(Errno::ENOSPC | Errno::ENOMEM) => {
+                    hit_limit = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected tmpfs error: {e:?}"),
+            }
+        }
+        assert!(hit_limit, "tmpfs never stopped near reserve");
+        assert!(off > 0, "tmpfs refused before writing available pages");
+        assert!(
+            !frame::is_short(),
+            "filling tmpfs tripped the global OOM shortage flag"
+        );
+        assert!(
+            frame::stats().1 >= RESERVE + MARGIN,
+            "tmpfs crossed its reserve margin: {} pages left",
+            frame::stats().1
+        );
+    }
+    fs.truncate(file, 0, now).expect("truncate");
     {
         let _hold = drain_frames_to(RESERVE);
         let res = fs.write(file, 0, &buf, now);
@@ -640,6 +682,10 @@ fn tmpfs_frame_reserve() {
         assert!(
             matches!(meta, Err(Errno::ENOSPC | Errno::ENOMEM)),
             "tmpfs created metadata into reserve: {meta:?}"
+        );
+        assert!(
+            !frame::is_short(),
+            "tmpfs reserve refusal tripped the global OOM shortage flag"
         );
         assert!(
             frame::stats().1 >= RESERVE,
@@ -881,4 +927,196 @@ fn file_read_write_errors() {
         assert!(done.0.load(Ordering::Acquire), "fill_seeded did not wake");
         assert_eq!(*done.1.lock(), Some(Err(Errno::EINTR)));
     }
+}
+
+/// Security #1: In-flight PID/TID reservations survive wraparound and concurrent callers without collision.
+fn pid_reservation_no_collision() {
+    let saved = sched::swap_next_id((1 << 22) - 1);
+    let r1 = sched::reserve_id().expect("reserve near wrap");
+    let r2 = sched::reserve_id().expect("reserve after wrap");
+    assert_ne!(r1.id(), r2.id());
+    // Force next_id directly back onto the in-flight reserved id and confirm it is skipped.
+    sched::swap_next_id(r1.id());
+    let r3 = sched::reserve_id().expect("reserve must skip in-flight id");
+    assert_ne!(r3.id(), r1.id());
+    assert_ne!(r3.id(), r2.id());
+    // Force next_id directly onto a live thread's id and confirm it is skipped.
+    let live_id = sched::current().id();
+    if live_id > 0 {
+        sched::swap_next_id(live_id);
+        let r_live = sched::reserve_id().expect("reserve must skip live thread id");
+        assert_ne!(r_live.id(), live_id);
+        drop(r_live);
+    }
+    // Dropping a reservation releases its id for reuse.
+    let freed_id = r1.id();
+    drop(r1);
+    sched::swap_next_id(freed_id);
+    let reused = sched::reserve_id().expect("dropped id reusable");
+    assert_eq!(reused.id(), freed_id);
+    drop((reused, r2, r3));
+
+    // Concurrent reservations wrapping around MAX_ID must all be strictly unique.
+    sched::swap_next_id((1 << 22) - 4);
+    let held: Arc<SpinLock<Vec<sched::ReservedId>>> = Arc::new(SpinLock::new(Vec::new()));
+    let h = held.clone();
+    in_threads(8, move |_| {
+        let mut local = Vec::with_capacity(32);
+        for _ in 0..32 {
+            local.push(sched::reserve_id().expect("concurrent reserve"));
+        }
+        h.lock().extend(local);
+    });
+    let mut ids: Vec<i32> = held.lock().iter().map(|r| r.id()).collect();
+    assert_eq!(ids.len(), 256);
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 256, "duplicate ids handed out across wraparound");
+    held.lock().clear();
+    sched::swap_next_id(saved);
+}
+
+/// Security #3: Discarding an unstarted user thread breaks the Process <-> Thread Arc cycle and frees frames.
+fn discard_frees_failed_spawn() {
+    use crate::arch::trap::TrapFrame;
+    use crate::sync::RawSleep;
+    use crate::user::Process;
+    use fe_vfs::{MountOptions, Vfs};
+
+    let vfs = Vfs::<RawSleep>::new(
+        crate::file::tree::memory_fs(0o755),
+        MountOptions::new("test"),
+        crate::time::realtime,
+    )
+    .expect("test vfs");
+    let root = Arc::new(vfs.root_dir().expect("root dir"));
+    let rw = Some(Prot {
+        write: true,
+        exec: false,
+    });
+    let fill = alloc::vec![0xCCu8; 16 * PAGE_SIZE];
+    // Warm up slabs with one discarded iteration before taking baseline frames.
+    let run_once = || {
+        let space = AddressSpace::new().expect("space");
+        let base = space
+            .map(None, 16 * PAGE_SIZE, rw, Backing::Anonymous)
+            .expect("map");
+        space.write(base, &fill).expect("fault pages");
+        let pid = sched::reserve_id().expect("reserve id");
+        let process = Process::new_for_test(pid.id(), space, root.clone());
+        let thread = sched::new_user(
+            process.clone(),
+            pid,
+            "failed-spawn",
+            TrapFrame::default(),
+            0,
+            0,
+        )
+        .expect("new_user");
+        process.add_thread(&thread).expect("add_thread");
+        let weak_proc = Arc::downgrade(&process);
+        let weak_thread = Arc::downgrade(&thread);
+        sched::discard(thread);
+        drop(process);
+        assert!(
+            weak_thread.upgrade().is_none(),
+            "discarded thread remained alive"
+        );
+        assert!(
+            weak_proc.upgrade().is_none(),
+            "discarded process remained alive in Arc cycle"
+        );
+    };
+    run_once();
+    let before = frame::stats().1;
+    for _ in 0..48 {
+        run_once();
+    }
+    let after = frame::stats().1;
+    assert!(
+        after + 16 >= before,
+        "failed spawns leaked frames: {before} before, {after} after"
+    );
+}
+
+/// Security #6 & Functional #5: SHM reserves count/page limits atomically and create_for blocks when unseeded.
+fn shm_limits_and_unseeded() {
+    use crate::user::shm::{self, MAX_PER_PROCESS, ShmSlot};
+
+    // Per-process object limit under concurrency.
+    let pid = 8888i32;
+    let held: Arc<SpinLock<Vec<ShmSlot>>> = Arc::new(SpinLock::new(Vec::new()));
+    let h = held.clone();
+    in_threads(8, move |_| {
+        let mut local = Vec::new();
+        for _ in 0..64 {
+            if let Ok(slot) = ShmSlot::reserve(pid, PAGE_SIZE) {
+                local.push(slot);
+            }
+        }
+        h.lock().extend(local);
+    });
+    assert_eq!(held.lock().len(), MAX_PER_PROCESS);
+    assert_eq!(ShmSlot::reserve(pid, PAGE_SIZE).err(), Some(Errno::EMFILE));
+    held.lock().clear();
+    let ok = ShmSlot::reserve(pid, PAGE_SIZE).expect("slot after drop");
+    drop(ok);
+
+    // Half-RAM page limit under concurrency across distinct PIDs.
+    let half_pages = frame::stats().0 / 2;
+    let chunk_pages = (half_pages / 6).max(1);
+    let chunk_bytes = chunk_pages * PAGE_SIZE;
+    let page_held: Arc<SpinLock<Vec<ShmSlot>>> = Arc::new(SpinLock::new(Vec::new()));
+    let ph = page_held.clone();
+    in_threads(8, move |i| {
+        let mut local = Vec::new();
+        for _ in 0..4 {
+            if let Ok(slot) = ShmSlot::reserve(9000 + i as i32, chunk_bytes) {
+                local.push(slot);
+            }
+        }
+        ph.lock().extend(local);
+    });
+    let got = page_held.lock().len();
+    assert!(
+        got * chunk_pages <= half_pages,
+        "shm reserved {} pages > half RAM {}",
+        got * chunk_pages,
+        half_pages
+    );
+    assert!(got > 0, "shm refused all reservations");
+    assert_eq!(
+        ShmSlot::reserve(9999, chunk_bytes).err(),
+        Some(Errno::ENOMEM)
+    );
+    page_held.lock().clear();
+
+    // Direct shm::create_for must block while RNG is unseeded (fails if fill_seeded reverts to fill).
+    assert!(
+        !crate::random::is_seeded(),
+        "expected unseeded RNG during selftest"
+    );
+    let done = Arc::new((AtomicBool::new(false), SpinLock::new(None)));
+    let d = done.clone();
+    let t = sched::spawn("[shm-seed]", Class::Fair, move || {
+        let r = shm::create_for(9998, PAGE_SIZE);
+        *d.1.lock() = Some(r);
+        d.0.store(true, Ordering::Release);
+    })
+    .expect("spawn shm-seed");
+    sched::sleep_ns(30 * MS);
+    assert!(
+        !done.0.load(Ordering::Acquire),
+        "shm::create_for returned while RNG was unseeded"
+    );
+    t.interrupt();
+    let deadline = now_ns() + 2_000 * MS;
+    while !done.0.load(Ordering::Acquire) && now_ns() < deadline {
+        sched::sleep_ns(10 * MS);
+    }
+    assert!(
+        done.0.load(Ordering::Acquire),
+        "shm::create_for did not wake"
+    );
+    assert_eq!(*done.1.lock(), Some(Err(Errno::EINTR)));
 }

@@ -110,6 +110,23 @@ impl Process {
         }
     }
 
+    pub(crate) fn new_for_test(
+        pid: i32,
+        space: Arc<AddressSpace>,
+        directory: Arc<Node>,
+    ) -> Arc<Process> {
+        Arc::new(Process::new(
+            pid,
+            String::from("failed-spawn"),
+            space,
+            Descriptors::new(),
+            Identity::root(),
+            directory,
+            0,
+            0,
+        ))
+    }
+
     pub fn space(&self) -> &Arc<AddressSpace> {
         &self.space
     }
@@ -170,7 +187,7 @@ impl Process {
                 .sum::<u64>()
     }
 
-    fn add_thread(&self, t: &Arc<Thread>) -> Result<()> {
+    pub(crate) fn add_thread(&self, t: &Arc<Thread>) -> Result<()> {
         let mut l = self.threads.lock();
         // `begin_end` sets the flag before it goes through the list, so no thread is missed.
         if self.is_ending() {
@@ -181,6 +198,13 @@ impl Process {
         }
         l.push(t.clone());
         Ok(())
+    }
+
+    /// Removes a thread from the process list without starting process teardown.
+    pub(crate) fn remove_thread(&self, id: i32) -> Option<Arc<Thread>> {
+        let mut l = self.threads.lock();
+        let at = l.iter().position(|x| x.id() == id)?;
+        Some(l.swap_remove(at))
     }
 
     /// Every thread ends on its way back to the program. The first reason counts.
