@@ -26,6 +26,9 @@ const SUBSHELL_FLAG: &str = "--ferrite-internal-subshell";
 const SUBSHELL_MAGIC: &[u8; 4] = b"FSH1";
 /// Maximum serialized subshell payload accepted on startup.
 const MAX_SUBSHELL_BYTES: usize = 32 << 20;
+/// First descriptor number reserved for shell-private saved slots (matches
+/// `os::FIRST_PRIVATE`).
+const FIRST_PRIVATE_FD: i32 = 60;
 
 /// Saved state of a single modified descriptor so it can be restored after a
 /// command finishes.
@@ -34,6 +37,8 @@ struct SavedFd {
     /// Private copy of the original descriptor, or `None` if `target` was
     /// closed before the redirection.
     saved: Option<i32>,
+    /// True if `target` was tracked in `shell.fds.user` before the redirection.
+    was_user: bool,
 }
 
 /// Collection of saved descriptors for a redirection group.
@@ -51,13 +56,18 @@ impl SavedFds {
         if self.contains(fd) {
             return Ok(());
         }
-        let was_open = shell.fds.user.contains(&fd) || os::is_open(fd);
+        let was_user = shell.fds.user.contains(&fd);
+        let was_open = was_user || os::is_open(fd);
         let saved = if was_open {
             Some(shell.fds.save(fd)?)
         } else {
             None
         };
-        self.entries.push(SavedFd { target: fd, saved });
+        self.entries.push(SavedFd {
+            target: fd,
+            saved,
+            was_user,
+        });
         Ok(())
     }
 
@@ -68,7 +78,11 @@ impl SavedFds {
                 Some(saved_fd) => {
                     let _ = os::dup2(saved_fd, entry.target);
                     shell.fds.release(saved_fd);
-                    shell.fds.user.insert(entry.target);
+                    if entry.was_user {
+                        shell.fds.user.insert(entry.target);
+                    } else {
+                        shell.fds.user.remove(&entry.target);
+                    }
                 }
                 None => {
                     os::close(entry.target);
@@ -77,6 +91,102 @@ impl SavedFds {
             }
         }
     }
+}
+
+/// Temporarily overrides variables for a regular builtin without pushing a
+/// `Vars` function scope so `local` still targets the enclosing function.
+struct SavedTempVars {
+    entries: Vec<(String, Option<crate::vars::Var>)>,
+}
+
+impl SavedTempVars {
+    fn install(shell: &mut Shell, assigns: &[(String, String)]) -> Exec<Self> {
+        let mut entries: Vec<(String, Option<crate::vars::Var>)> =
+            Vec::with_capacity(assigns.len());
+        for (name, val) in assigns {
+            if !entries.iter().any(|(k, _)| k == name) {
+                let prev = shell.vars.get(name).cloned();
+                if prev.as_ref().is_some_and(|v| v.readonly) {
+                    let guard = SavedTempVars { entries };
+                    guard.restore(shell);
+                    return Err(shell.fatal(&crate::vars::readonly_message(name), 1));
+                }
+                entries.push((name.clone(), prev));
+            }
+            if matches!(
+                shell.vars.get(name).map(|v| &v.value),
+                Some(crate::vars::Value::Array(_))
+            ) {
+                let _ = shell.vars.unset(name);
+            }
+            if let Err(msg) = shell.vars.set(name, val.clone()) {
+                let guard = SavedTempVars { entries };
+                guard.restore(shell);
+                return Err(shell.fatal(&msg, 1));
+            }
+            shell.vars.set_exported(name, true);
+        }
+        Ok(SavedTempVars { entries })
+    }
+
+    fn restore(self, shell: &mut Shell) {
+        for (name, old) in self.entries.into_iter().rev() {
+            match old {
+                None => {
+                    let _ = shell.vars.unset(&name);
+                }
+                Some(var) => match var.value {
+                    crate::vars::Value::Unset => {
+                        let _ = shell.vars.unset(&name);
+                        shell.vars.set_exported(&name, var.exported);
+                    }
+                    crate::vars::Value::Scalar(s) => {
+                        let _ = shell.vars.unset(&name);
+                        let _ = shell.vars.set(&name, s);
+                        shell.vars.set_exported(&name, var.exported);
+                    }
+                    crate::vars::Value::Array(arr) => {
+                        let _ = shell.vars.set_array(&name, arr);
+                        shell.vars.set_exported(&name, var.exported);
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// True if `fd` is open for user redirections and is not an internal saved slot.
+fn is_user_open_fd(shell: &Shell, fd: i32) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    if fd >= FIRST_PRIVATE_FD && !shell.fds.user.contains(&fd) {
+        return false;
+    }
+    os::is_open(fd)
+}
+
+/// True if the argument list passed to `exec` includes a command operand rather
+/// than only options or redirections.
+fn exec_has_command_operand(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            return i + 1 < args.len();
+        }
+        if arg == "-a" {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 && arg[1..].chars().all(|c| matches!(c, 'c' | 'l'))
+        {
+            i += 1;
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// Result of attempting to spawn a pipeline stage directly without a subshell.
@@ -258,7 +368,7 @@ fn open_noclobber(path: &str) -> Result<File, String> {
 impl Shell {
     /// Execute a parsed program and return its exit status.
     pub fn run_program(&mut self, program: &Program) -> Exec<i32> {
-        let mut last = self.status;
+        let mut last = 0;
         for item in &program.items {
             self.run_pending_traps()?;
             if item.background {
@@ -267,6 +377,9 @@ impl Shell {
                 last = self.exec_and_or(&item.list)?;
             }
             self.status = last;
+        }
+        if program.items.is_empty() {
+            self.status = 0;
         }
         Ok(last)
     }
@@ -282,7 +395,7 @@ impl Shell {
         self.line = 1;
 
         let mut parser = Parser::new(source, true);
-        let mut last = self.status;
+        let mut last = 0;
         let result = loop {
             match parser.next_command(&self.aliases) {
                 Ok(Some(program)) => {
@@ -296,7 +409,10 @@ impl Shell {
                         }
                     }
                 }
-                Ok(None) => break Ok(last),
+                Ok(None) => {
+                    self.status = last;
+                    break Ok(last);
+                }
                 Err(err) => {
                     self.line = err.line;
                     self.error(&err.message);
@@ -407,6 +523,11 @@ impl Shell {
     /// `exec` spawns it with the shell's current descriptors and environment,
     /// waits for it, clears the `EXIT` trap, and exits with the child's status.
     pub fn exec_replace(&mut self, args: &[String]) -> Exec<i32> {
+        let args = if args.first().map(String::as_str) == Some("--") {
+            &args[1..]
+        } else {
+            args
+        };
         if args.is_empty() {
             return Ok(0);
         }
@@ -857,10 +978,14 @@ impl Shell {
         // POSIX command search order:
         // 1. Special builtin
         if builtins::is_special(&name) {
+            let is_exec = name == "exec";
+            let exec_has_cmd = is_exec && exec_has_command_operand(cmd_args);
             for assign in &simple.assigns {
                 self.apply_permanent_assign(assign)?;
+                if exec_has_cmd {
+                    self.vars.set_exported(&assign.name, true);
+                }
             }
-            let is_exec = name == "exec";
             let mut saved = SavedFds::default();
             let redir_res = if is_exec {
                 self.apply_redirects(&simple.redirects, None)
@@ -935,23 +1060,19 @@ impl Shell {
                     return Err(flow);
                 }
             }
-            let has_temp = !temp_assigns.is_empty();
-            if has_temp {
-                self.vars.push_scope();
-                if let Err(flow) = self.install_temp_assigns(&temp_assigns) {
-                    self.vars.pop_scope();
+            let temp_guard = match SavedTempVars::install(self, &temp_assigns) {
+                Ok(guard) => guard,
+                Err(flow) => {
                     saved.restore(self);
                     return Err(flow);
                 }
-            }
+            };
             let res = if let Some(d_args) = &decl_args {
                 builtins::dispatch_declaration(self, &name, d_args).unwrap_or(Ok(0))
             } else {
                 builtins::dispatch(self, &name, cmd_args).unwrap_or(Ok(0))
             };
-            if has_temp {
-                self.vars.pop_scope();
-            }
+            temp_guard.restore(self);
             saved.restore(self);
             let code = res?;
             self.status = code;
@@ -1226,7 +1347,9 @@ impl Shell {
                 return Ok(Err(1));
             }
 
-            if let Some(s) = saved.as_deref_mut() {
+            if !matches!(redir.kind, RedirKind::DupIn | RedirKind::DupOut)
+                && let Some(s) = saved.as_deref_mut()
+            {
                 if let Err(e) = s.save_once(self, target_fd) {
                     self.error(&format!("redirect: {e}"));
                     return Ok(Err(1));
@@ -1396,6 +1519,12 @@ impl Shell {
                 RedirKind::DupIn | RedirKind::DupOut => {
                     let spec = self.expand_string(&redir.target)?;
                     if spec == "-" {
+                        if let Some(s) = saved.as_deref_mut()
+                            && let Err(e) = s.save_once(self, target_fd)
+                        {
+                            self.error(&format!("redirect: {e}"));
+                            return Ok(Err(1));
+                        }
                         os::close(target_fd);
                         self.fds.user.remove(&target_fd);
                     } else {
@@ -1407,12 +1536,19 @@ impl Shell {
                             self.error(&format!("{spec}: ambiguous redirect"));
                             return Ok(Err(1));
                         };
-                        if src_fd < 0 || !os::is_open(src_fd) {
+                        if !is_user_open_fd(self, src_fd) {
                             self.error(&format!("{src_fd}: bad file descriptor"));
                             return Ok(Err(1));
                         }
-                        if move_fd && let Some(s) = saved.as_deref_mut() {
-                            let _ = s.save_once(self, src_fd);
+                        if let Some(s) = saved.as_deref_mut() {
+                            if let Err(e) = s.save_once(self, target_fd) {
+                                self.error(&format!("redirect: {e}"));
+                                return Ok(Err(1));
+                            }
+                            if move_fd && let Err(e) = s.save_once(self, src_fd) {
+                                self.error(&format!("redirect: {e}"));
+                                return Ok(Err(1));
+                            }
                         }
                         if src_fd != target_fd {
                             if let Err(c) = self.install_fd(src_fd, target_fd) {
@@ -2059,5 +2195,85 @@ mod tests {
                 .find_in_path("definitely_nonexistent_cmd_xyz")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn saved_temp_vars_preserves_enclosing_function_scope_for_local() {
+        let mut shell = Shell::new("sh".into());
+        shell.vars.set("FOO", "outer".into()).unwrap();
+        let mut arr = BTreeMap::new();
+        arr.insert(0, "a0".into());
+        arr.insert(2, "a2".into());
+        shell.vars.set_array("ARR", arr).unwrap();
+
+        // Inside a function scope, prefix assignments must not create a transient
+        // scope that swallows `local` declarations.
+        shell.vars.push_scope();
+        let guard = SavedTempVars::install(
+            &mut shell,
+            &[
+                ("FOO".into(), "1".into()),
+                ("FOO".into(), "1b".into()),
+                ("TEMP".into(), "tmp".into()),
+                ("ARR".into(), "scalar_tmp".into()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(shell.vars.value("FOO"), Some("1b"));
+        assert!(shell.vars.get("FOO").is_some_and(|v| v.exported));
+        assert_eq!(shell.vars.value("TEMP"), Some("tmp"));
+        assert_eq!(shell.vars.value("ARR"), Some("scalar_tmp"));
+
+        // Simulate `local x=2` executing inside `dispatch_declaration`.
+        shell.vars.make_local("x").unwrap();
+        shell.vars.set("x", "2".into()).unwrap();
+        guard.restore(&mut shell);
+
+        // `x` survives in the function scope while prefix variables restore cleanly.
+        assert_eq!(shell.vars.value("x"), Some("2"));
+        assert_eq!(shell.vars.value("FOO"), Some("outer"));
+        assert!(shell.vars.get("FOO").is_some_and(|v| !v.exported));
+        assert!(shell.vars.get("TEMP").is_none());
+        assert_eq!(shell.vars.element("ARR", 0), Some("a0"));
+        assert_eq!(shell.vars.element("ARR", 2), Some("a2"));
+
+        // Leaving the function cleans up `x`.
+        shell.vars.pop_scope();
+        assert!(shell.vars.get("x").is_none());
+
+        // Outside a function, `make_local` still fails even with active prefix vars.
+        let guard = SavedTempVars::install(&mut shell, &[("FOO".into(), "9".into())]).unwrap();
+        assert!(shell.vars.make_local("bad").is_err());
+        guard.restore(&mut shell);
+        assert_eq!(shell.vars.value("FOO"), Some("outer"));
+
+        // Readonly prefix variable fails and rolls back prior prefix assignments.
+        shell.vars.set("RO", "fixed".into()).unwrap();
+        shell.vars.set_readonly("RO");
+        let err = SavedTempVars::install(
+            &mut shell,
+            &[
+                ("FOO".into(), "changed".into()),
+                ("RO".into(), "nope".into()),
+            ],
+        );
+        assert!(err.is_err());
+        assert_eq!(shell.vars.value("FOO"), Some("outer"));
+    }
+
+    #[test]
+    fn exec_operand_detection_distinguishes_redirection_only_forms() {
+        let vecs = |s: &[&str]| s.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        assert!(!exec_has_command_operand(&vecs(&[])));
+        assert!(!exec_has_command_operand(&vecs(&["--"])));
+        assert!(!exec_has_command_operand(&vecs(&["-c", "-l"])));
+        assert!(!exec_has_command_operand(&vecs(&["-a", "myname"])));
+        assert!(exec_has_command_operand(&vecs(&["/usr/bin/env"])));
+        assert!(exec_has_command_operand(&vecs(&["--", "/usr/bin/env"])));
+        assert!(exec_has_command_operand(&vecs(&[
+            "-a",
+            "myname",
+            "/usr/bin/env"
+        ])));
     }
 }

@@ -795,3 +795,147 @@ fn parser_fuzz_random_inputs_never_panic_or_hang() {
         let _ = sh::parse::is_incomplete(&s, &aliases);
     }
 }
+
+#[test]
+fn review2_finding_1_empty_and_comment_exit_status() {
+    // Empty and comment-only run_source / run_file reset stale non-zero status to 0.
+    let mut shell = Shell::new("sh".into());
+    shell.self_path = sh_bin().into();
+    assert_eq!(shell.run_source("/bin/false", None), Ok(1));
+    assert_eq!(shell.status, 1);
+    assert_eq!(shell.run_source("# comment only", None), Ok(0));
+    assert_eq!(shell.status, 0);
+
+    assert_eq!(shell.run_source("/bin/false", None), Ok(1));
+    assert_eq!(shell.run_source("", None), Ok(0));
+    assert_eq!(shell.status, 0);
+
+    let dir = make_temp_dir("empty_source");
+    let empty_file = dir.join("empty.sh");
+    fs::write(&empty_file, "# nothing here\n").unwrap();
+    assert_eq!(shell.run_source("/bin/false", None), Ok(1));
+    assert_eq!(shell.run_file(&empty_file.to_string_lossy()), Ok(0));
+    assert_eq!(shell.status, 0);
+    let _ = fs::remove_dir_all(&dir);
+
+    // Empty matching case arm exits 0 instead of preserving stale status.
+    compare_with_dash(
+        "case_empty_arm_after_false",
+        &["-c"],
+        "/bin/false; case a in a) ;; esac; /bin/echo $?",
+        &[],
+    );
+    compare_with_dash(
+        "case_empty_arm_exit_code",
+        &["-c"],
+        "/bin/false; case a in a) ;; esac",
+        &[],
+    );
+    // Trailing comment after a real failing command still preserves failure status.
+    compare_with_dash(
+        "false_then_trailing_comment",
+        &["-c"],
+        "/bin/false\n# trailing comment\n",
+        &[],
+    );
+}
+
+#[test]
+fn review2_finding_2_exec_prefix_assignments_exported() {
+    // Prefix assignments on `exec` with a command operand must be exported to the child.
+    let mut shell = Shell::new("sh".into());
+    shell.self_path = sh_bin().into();
+    // On Track 5 alone, the `exec` builtin stub returns Abort after prefix assignments run;
+    // verify `FOO` was marked exported for `exec /usr/bin/env`, while `BAR` on a
+    // redirections-only `exec` stays set permanently without being forcibly exported.
+    let _ = shell.run_source("FOO=bar exec /usr/bin/env", None);
+    assert_eq!(shell.vars.value("FOO"), Some("bar"));
+    assert!(
+        shell.vars.get("FOO").is_some_and(|v| v.exported),
+        "prefix assignment on `exec <cmd>` must be exported"
+    );
+
+    let mut shell2 = Shell::new("sh".into());
+    shell2.self_path = sh_bin().into();
+    let _ = shell2.run_source("BAR=baz exec", None);
+    assert_eq!(shell2.vars.value("BAR"), Some("baz"));
+    assert!(
+        shell2.vars.get("BAR").is_some_and(|v| !v.exported),
+        "redirections-only `exec` should keep prefix assignment unexported"
+    );
+
+    // Verify `exec_replace` passes the exported prefix variable to the child process.
+    let dir = make_temp_dir("exec_prefix_env");
+    let out_file = dir.join("env.txt");
+    let cmd = format!("/usr/bin/env > {}", out_file.display());
+    let res = shell.exec_replace(&["/bin/sh".into(), "-c".into(), cmd]);
+    assert_eq!(res, Err(Flow::Exit(0)));
+    let env_text = fs::read_to_string(&out_file).unwrap();
+    assert!(
+        env_text.lines().any(|l| l == "FOO=bar"),
+        "expected FOO=bar in exec child env, got: {env_text}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review2_finding_3_private_fds_do_not_leak_to_user_redirs() {
+    let dir = make_temp_dir("private_fd");
+
+    // `>&60` must fail with bad file descriptor rather than duplicating the saved stdout slot.
+    let (rc, out, err) = run_shell(sh_bin(), &["-c", "/bin/echo test >&60"], &dir);
+    assert_ne!(rc, 0, "expected failure for >&60, got rc=0 out={out:?}");
+    assert!(out.is_empty(), "expected empty stdout, got {out:?}");
+    assert!(
+        err.contains("bad file descriptor"),
+        "expected bad file descriptor error, got stderr={err:?}"
+    );
+
+    // Nested redirection where an outer command already holds private slot 60 must also fail.
+    let (rc, out, err) = run_shell(
+        sh_bin(),
+        &["-c", "{ /bin/echo test >&60; } >/dev/null"],
+        &dir,
+    );
+    assert_ne!(
+        rc, 0,
+        "expected failure for nested >&60, got rc=0 out={out:?}"
+    );
+    assert!(out.is_empty());
+    assert!(
+        err.contains("bad file descriptor"),
+        "expected bad file descriptor error, got stderr={err:?}"
+    );
+
+    // `<&60` must likewise fail.
+    let (rc, _, err) = run_shell(sh_bin(), &["-c", "/bin/cat <&60"], &dir);
+    assert_ne!(rc, 0);
+    assert!(
+        err.contains("bad file descriptor"),
+        "expected bad file descriptor error, got stderr={err:?}"
+    );
+
+    // Explicit user-opened fd 60 still works, and does not leak after its block restores.
+    let (rc, out, err) = run_shell(
+        sh_bin(),
+        &[
+            "-c",
+            "{ { /bin/echo ok >&60; } 60>explicit60; /bin/echo leak >&60 2>/dev/null; /bin/echo rc=$?; } >/dev/null; /bin/cat explicit60",
+        ],
+        &dir,
+    );
+    assert_eq!(rc, 0, "stderr={err:?}");
+    assert_eq!(out, "ok\n");
+    let (rc2, out2, _) = run_shell(
+        sh_bin(),
+        &[
+            "-c",
+            "{ { /bin/echo ok >&60; } 60>explicit60_b; /bin/echo leak >&60 2>/dev/null; } >/dev/null",
+        ],
+        &dir,
+    );
+    assert_ne!(rc2, 0, "expected leak >&60 after restore to fail");
+    assert!(out2.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
