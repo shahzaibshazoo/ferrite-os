@@ -11,13 +11,10 @@ use std::path::{Path, PathBuf};
 use fe_util::args::Command;
 
 use crate::config::XtaskError;
-use crate::paths::WorkspacePaths;
+use crate::paths::{MAX_FLASH_DEVICE_BYTES, WorkspacePaths};
 
 /// Sector size reported in Linux sysfs `/sys/block/<dev>/size` files.
 const SYSFS_SECTOR_BYTES: u64 = 512;
-
-/// Maximum target disk size accepted by `xtask flash` (256 GiB).
-pub const MAX_FLASH_DEVICE_BYTES: u64 = 256 * 1024 * 1024 * 1024;
 
 /// Streaming buffer size used for flashing and read-back verification (1 MiB).
 const IO_CHUNK_BYTES: usize = 1024 * 1024;
@@ -617,7 +614,7 @@ fn validate_target(
     }
     if info.size_bytes > MAX_FLASH_DEVICE_BYTES {
         return Err(flash_err(format!(
-            "refusing {} ({}) because it exceeds the 256 GiB safety limit",
+            "refusing {} ({}) because it exceeds the 256 GB safety limit",
             info.device_path.display(),
             format_size(info.size_bytes)
         )));
@@ -1324,7 +1321,7 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap_err();
-        assert!(err.to_string().contains("256 GiB"), "{err}");
+        assert!(err.to_string().contains("256 GB"), "{err}");
 
         // 3. Partition path (not in /sys/block).
         let part_file = make_fake_dev_file(&tmp_big.path, "sdc1", 1024 * 1024);
