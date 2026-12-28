@@ -7,8 +7,8 @@
 //! and wildcard matching may do with them.
 
 use alloc::collections::BTreeMap;
-use fe_ulib::prelude::*;
 use fe_ulib::fs;
+use fe_ulib::prelude::*;
 use fe_util::regex;
 use fe_util::text::shell::quote;
 
@@ -388,7 +388,10 @@ impl Shell {
     }
 
     /// The words of a command: all expansions, several words in, several out.
-    pub fn expand_words<'a>(&mut self, words: impl IntoIterator<Item = &'a Word>) -> Exec<Vec<String>> {
+    pub fn expand_words<'a>(
+        &mut self,
+        words: impl IntoIterator<Item = &'a Word>,
+    ) -> Exec<Vec<String>> {
         let mut out = Vec::new();
         for word in words {
             self.expand_word_into(word, &mut out)?;
@@ -518,7 +521,12 @@ impl Shell {
         }
     }
 
-    fn expand_word_pieces(&mut self, word: &Word, assignment: bool, out: &mut Vec<Piece>) -> Exec<()> {
+    fn expand_word_pieces(
+        &mut self,
+        word: &Word,
+        assignment: bool,
+        out: &mut Vec<Piece>,
+    ) -> Exec<()> {
         let count = word.parts.len();
         for (i, part) in word.parts.iter().enumerate() {
             match part {
@@ -620,7 +628,11 @@ impl Shell {
                 Index::At | Index::Star => {
                     let list = match name {
                         "PIPESTATUS" => self.pipe_status.iter().map(i32::to_string).collect(),
-                        _ => self.vars.get(name).map(|v| v.elements()).unwrap_or_default(),
+                        _ => self
+                            .vars
+                            .get(name)
+                            .map(|v| v.elements())
+                            .unwrap_or_default(),
                     };
                     Value::List(list, *index == Index::Star)
                 }
@@ -896,9 +908,7 @@ impl Shell {
             } => {
                 let pattern = self.expand_pattern(pattern)?;
                 let replacement = self.expand_string(replacement)?;
-                let value = map_value(value, |s| {
-                    replace(s, &pattern, &replacement, *all, *anchor)
-                });
+                let value = map_value(value, |s| replace(s, &pattern, &replacement, *all, *anchor));
                 Ok(self.push_value(value, quoted, out))
             }
             ParamOp::Case {

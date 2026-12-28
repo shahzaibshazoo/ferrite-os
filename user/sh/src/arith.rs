@@ -47,7 +47,10 @@ fn digit_value(c: char, base: u32) -> Option<u32> {
 /// A constant such as `10`, `0x1f`, `017` or `2#101`.
 pub fn parse_number(text: &str) -> Option<i64> {
     let (base, digits) = if let Some((base, digits)) = text.split_once('#') {
-        (base.parse::<u32>().ok().filter(|b| (2..=64).contains(b))?, digits)
+        (
+            base.parse::<u32>().ok().filter(|b| (2..=64).contains(b))?,
+            digits,
+        )
     } else if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         (16, hex)
     } else if text.len() > 1 && text.starts_with('0') {
@@ -113,7 +116,11 @@ enum Expr {
     /// The operator of `+=` and friends, or none for `=`.
     Assign(Option<&'static str>, Box<Expr>, Box<Expr>),
     /// `++` or `--`, before or after.
-    Step { by: i64, after: bool, target: Box<Expr> },
+    Step {
+        by: i64,
+        after: bool,
+        target: Box<Expr>,
+    },
 }
 
 fn precedence(op: &str) -> Option<u8> {
@@ -244,7 +251,10 @@ impl Parser {
             if !matches!(target, Expr::Variable(..)) {
                 let one = &op[..1];
                 let inner = Expr::Unary(if one == "-" { "-" } else { "+" }, Box::new(target));
-                return Ok(Expr::Unary(if one == "-" { "-" } else { "+" }, Box::new(inner)));
+                return Ok(Expr::Unary(
+                    if one == "-" { "-" } else { "+" },
+                    Box::new(inner),
+                ));
             }
             return Ok(Expr::Step {
                 by: if op == "++" { 1 } else { -1 },
@@ -507,7 +517,9 @@ mod tests {
 
     #[test]
     fn errors_are_reported() {
-        for text in ["1/0", "1%0", "1+", "(1", "1 2", "3=4", "09", "2**-1", "a b", "@"] {
+        for text in [
+            "1/0", "1%0", "1+", "(1", "1 2", "3=4", "09", "2**-1", "a b", "@",
+        ] {
             assert!(eval(text).is_err(), "{text}");
         }
         let deep = "(".repeat(100_000);

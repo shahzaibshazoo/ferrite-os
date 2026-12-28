@@ -6,10 +6,47 @@
 
 use fe_ulib::prelude::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedClass {
+    Alnum,
+    Alpha,
+    Blank,
+    Cntrl,
+    Digit,
+    Graph,
+    Lower,
+    Print,
+    Punct,
+    Space,
+    Upper,
+    Word,
+    Xdigit,
+}
+
+impl NamedClass {
+    fn matches(self, c: char) -> bool {
+        match self {
+            NamedClass::Alnum => c.is_alphanumeric(),
+            NamedClass::Alpha => c.is_alphabetic(),
+            NamedClass::Blank => c == ' ' || c == '\t',
+            NamedClass::Cntrl => c.is_control(),
+            NamedClass::Digit => c.is_ascii_digit(),
+            NamedClass::Graph => !c.is_control() && !c.is_whitespace(),
+            NamedClass::Lower => c.is_lowercase(),
+            NamedClass::Print => !c.is_control(),
+            NamedClass::Punct => c.is_ascii_punctuation(),
+            NamedClass::Space => c.is_whitespace(),
+            NamedClass::Upper => c.is_uppercase(),
+            NamedClass::Word => c.is_alphanumeric() || c == '_',
+            NamedClass::Xdigit => c.is_ascii_hexdigit(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Class {
     Range(char, char),
-    Named(fn(char) -> bool),
+    Named(NamedClass),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,21 +64,21 @@ pub struct Pattern {
     nocase: bool,
 }
 
-fn named_class(name: &str) -> Option<fn(char) -> bool> {
+fn named_class(name: &str) -> Option<NamedClass> {
     Some(match name {
-        "alnum" => char::is_alphanumeric,
-        "alpha" => char::is_alphabetic,
-        "blank" => |c| c == ' ' || c == '\t',
-        "cntrl" => char::is_control,
-        "digit" => |c| c.is_ascii_digit(),
-        "graph" => |c| !c.is_control() && !c.is_whitespace(),
-        "lower" => char::is_lowercase,
-        "print" => |c| !c.is_control(),
-        "punct" => |c| c.is_ascii_punctuation(),
-        "space" => char::is_whitespace,
-        "upper" => char::is_uppercase,
-        "word" => |c| c.is_alphanumeric() || c == '_',
-        "xdigit" => |c| c.is_ascii_hexdigit(),
+        "alnum" => NamedClass::Alnum,
+        "alpha" => NamedClass::Alpha,
+        "blank" => NamedClass::Blank,
+        "cntrl" => NamedClass::Cntrl,
+        "digit" => NamedClass::Digit,
+        "graph" => NamedClass::Graph,
+        "lower" => NamedClass::Lower,
+        "print" => NamedClass::Print,
+        "punct" => NamedClass::Punct,
+        "space" => NamedClass::Space,
+        "upper" => NamedClass::Upper,
+        "word" => NamedClass::Word,
+        "xdigit" => NamedClass::Xdigit,
         _ => return None,
     })
 }
@@ -182,7 +219,7 @@ impl Pattern {
                 let inside = |c: char| {
                     classes.iter().any(|class| match class {
                         Class::Range(a, b) => (*a..=*b).contains(&c),
-                        Class::Named(f) => f(c),
+                        Class::Named(kind) => kind.matches(c),
                     })
                 };
                 let found = inside(c) || (self.nocase && (inside(lower(c)) || inside(upper(c))));
@@ -261,7 +298,12 @@ impl Pattern {
         found
     }
 
-    fn prefix(&self, chars: impl Iterator<Item = char>, reverse: bool, longest: bool) -> Option<usize> {
+    fn prefix(
+        &self,
+        chars: impl Iterator<Item = char>,
+        reverse: bool,
+        longest: bool,
+    ) -> Option<usize> {
         let mut found = None;
         self.run(chars, reverse, |n| {
             found = Some(n);

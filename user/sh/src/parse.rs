@@ -77,7 +77,10 @@ pub fn is_name(s: &str) -> bool {
 }
 
 fn is_meta(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>')
+    matches!(
+        c,
+        ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'
+    )
 }
 
 fn push_lit(parts: &mut Vec<Part>, c: char) {
@@ -652,9 +655,9 @@ impl Parser {
     fn follows_blank_alias(&mut self) -> bool {
         self.skip_blank();
         let here = self.pos;
-        self.blank_ends.iter().any(|&end| {
-            end <= here && self.src[end..here].iter().all(|&c| c == ' ' || c == '\t')
-        })
+        self.blank_ends
+            .iter()
+            .any(|&end| end <= here && self.src[end..here].iter().all(|&c| c == ' ' || c == '\t'))
     }
 
     fn command(&mut self) -> Result<Command> {
@@ -730,11 +733,11 @@ impl Parser {
                     }
                     return self.function_body(name, start);
                 }
-                Some(word @ ("then" | "else" | "elif" | "fi" | "do" | "done" | "esac" | "}" | "in")) => {
+                Some(
+                    word @ ("then" | "else" | "elif" | "fi" | "do" | "done" | "esac" | "}" | "in"),
+                ) => {
                     let word = word.to_string();
-                    return Err(self.error(&format!(
-                        "syntax error near unexpected token `{word}'"
-                    )));
+                    return Err(self.error(&format!("syntax error near unexpected token `{word}'")));
                 }
                 Some(word @ ("select" | "coproc")) => {
                     let word = word.to_string();
@@ -1235,8 +1238,7 @@ impl Parser {
                         n += 1;
                     }
                     if self.peek_at(n) == Some(']') && self.peek_at(n + 1) == Some('=') {
-                        let inner: String =
-                            self.src[self.pos + 1..self.pos + n].iter().collect();
+                        let inner: String = self.src[self.pos + 1..self.pos + n].iter().collect();
                         key = Some(self.text_word(&inner)?);
                         self.pos += n + 2;
                     }
@@ -1294,8 +1296,10 @@ impl Parser {
                     continue;
                 }
                 self.expand_alias();
-                if matches!(self.peek(), None | Some('\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>'))
-                {
+                if matches!(
+                    self.peek(),
+                    None | Some('\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>')
+                ) {
                     continue;
                 }
             } else {

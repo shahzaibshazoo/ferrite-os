@@ -38,7 +38,7 @@ impl Wire for Value {
         Some(match u8::get(r)? {
             0 => Value::Unset,
             1 => Value::Scalar(String::get(r)?),
-            2 => Value::Array(BTreeMap::get(r)?),
+            2 => Value::Array(Wire::get(r)?),
             _ => return None,
         })
     }
@@ -307,7 +307,7 @@ impl Vars {
 
     /// Replace all variables with saved ones.
     pub fn restore(&mut self, r: &mut Reader<'_>) -> Option<()> {
-        self.map = BTreeMap::get(r)?;
+        self.map = Wire::get(r)?;
         self.scopes.clear();
         Some(())
     }
