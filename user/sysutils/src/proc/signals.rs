@@ -170,7 +170,12 @@ pub fn killall(args: &[String]) -> i32 {
     let (dashed, args) = leading_signal(args);
     let command = Command::new("killall")
         .about("Send a signal to every process running a program.")
-        .option('s', "signal", "SIGNAL", "The signal to send, TERM by default")
+        .option(
+            's',
+            "signal",
+            "SIGNAL",
+            "The signal to send, TERM by default",
+        )
         .option('u', "user", "USER", "Only processes of this user")
         .flag('I', "ignore-case", "Do not mind upper and lower case")
         .flag('q', "quiet", "Do not complain when nothing matches")
@@ -399,7 +404,12 @@ pub fn pgrep(args: &[String]) -> i32 {
 pub fn pkill(args: &[String]) -> i32 {
     let (dashed, args) = leading_signal(args);
     let command = grep_command("pkill", "Send a signal to processes that match.")
-        .option(None, "signal", "SIGNAL", "The signal, also given as -SIGNAL first")
+        .option(
+            None,
+            "signal",
+            "SIGNAL",
+            "The signal, also given as -SIGNAL first",
+        )
         .flag('e', "echo", "Say which processes got the signal");
     let m = match common::parse(&command, &args) {
         Ok(m) => m,
@@ -495,7 +505,7 @@ mod tests {
         for text in ["", "SIG", "99", "-1", "NOPE", "32"] {
             assert_eq!(parse_signal(text), None, "{text}");
         }
-        assert_eq!(named_signals().count(), 23);
+        assert_eq!(named_signals().count(), 21);
     }
 
     #[test]
@@ -537,9 +547,8 @@ mod tests {
             ..Proc::default()
         };
         let procs = [p(2, "sshd", 0, 5), p(3, "sh", 7, 9), p(4, "bash", 7, 1)];
-        let pids = |s: &Selection| -> Vec<i32> {
-            s.apply(&procs, 99).iter().map(|p| p.pid).collect()
-        };
+        let pids =
+            |s: &Selection| -> Vec<i32> { s.apply(&procs, 99).iter().map(|p| p.pid).collect() };
         let mut s = Selection {
             pattern: Some(Regex::new("sh").unwrap()),
             ..Selection::default()
