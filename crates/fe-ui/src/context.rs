@@ -371,6 +371,7 @@ pub struct Ui<'a> {
     paint: &'a mut PaintList,
     fonts: &'a FontSet,
     layout_stack: Vec<LayoutCursor>,
+    clip_stack: Vec<RectF>,
     id_stack: Vec<Id>,
     widgets: &'a mut Vec<WidgetRecord>,
     repaint_after: Option<Duration>,
@@ -410,6 +411,7 @@ impl<'a> Ui<'a> {
             paint,
             fonts,
             layout_stack: vec![LayoutCursor::new(root_rect, root_layout)],
+            clip_stack: vec![root_rect],
             id_stack: vec![Id::new("root")],
             widgets,
             repaint_after: None,
@@ -656,6 +658,23 @@ impl<'a> Ui<'a> {
         self.run_sub_layout(rect, layout, f)
     }
 
+    /// Returns the active hit-testing clip rectangle in logical window coordinates.
+    pub fn clip_rect(&self) -> RectF {
+        self.clip_stack
+            .last()
+            .copied()
+            .unwrap_or_else(|| RectF::new(0.0, 0.0, self.window_size.w, self.window_size.h))
+    }
+
+    /// Runs `f` with pointer hit-testing clipped to the intersection of `rect` and the active clip rectangle.
+    pub fn with_clip_rect<R>(&mut self, rect: RectF, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+        let next = intersect_rectf(self.clip_rect(), rect);
+        self.clip_stack.push(next);
+        let out = f(self);
+        self.clip_stack.pop();
+        out
+    }
+
     /// Splits a docked panel (`Left`, `Right`, `Top`, `Bottom`, `Center`) from the current container.
     pub fn panel(&mut self, side: PanelSide, extent: f32, f: impl FnOnce(&mut Ui<'_>)) -> RectF {
         let panel_rect = self.current_cursor_mut().take_panel(side, extent);
@@ -685,11 +704,7 @@ impl<'a> Ui<'a> {
     /// Creates a clipped scrollable viewport persisting its [`ScrollState`] under `id`.
     pub fn scroll_area(&mut self, id: Id, size: Size, f: impl FnOnce(&mut Ui<'_>)) -> ScrollState {
         let rect = self.allocate(size);
-        let hovered = self
-            .input
-            .pointer
-            .pos
-            .is_some_and(|p| rect.contains(p.x, p.y));
+        let hovered = self.pointer_in_rect(rect);
         let delta = self.input.pointer.scroll_delta;
 
         let mut scroll = *self.state.get_or_insert_with(id, ScrollState::default);
@@ -710,7 +725,8 @@ impl<'a> Ui<'a> {
         );
         self.paint.push(crate::paint::PaintCmd::PushClip { rect });
         let layout = StackLayout::column(self.theme().metrics.space_2);
-        let content_size = self.run_sub_layout(content_rect, layout, f);
+        let content_size =
+            self.with_clip_rect(rect, |ui| ui.run_sub_layout(content_rect, layout, f));
         self.paint.push(crate::paint::PaintCmd::PopClip);
 
         scroll.content_size = content_size;
@@ -778,11 +794,7 @@ impl<'a> Ui<'a> {
     ) -> VirtualListRange {
         let avail = self.available_rect();
         let rect = self.allocate(Size::new(avail.w, viewport_height));
-        let hovered = self
-            .input
-            .pointer
-            .pos
-            .is_some_and(|p| rect.contains(p.x, p.y));
+        let hovered = self.pointer_in_rect(rect);
         let mut scroll = *self.state.get_or_insert_with(id, ScrollState::default);
         scroll.viewport_size = Size::new(rect.w, rect.h);
         scroll.content_size = Size::new(rect.w, item_count as f32 * item_height.max(1.0));
@@ -797,11 +809,13 @@ impl<'a> Ui<'a> {
         let range = VirtualListRange::compute(item_count, item_height, scroll.offset.y, rect.h, 1);
 
         self.paint.push(crate::paint::PaintCmd::PushClip { rect });
-        for idx in range.first_index..range.end_index {
-            let y = rect.y + idx as f32 * item_height - scroll.offset.y;
-            let row_rect = RectF::new(rect.x, y, rect.w, item_height);
-            self.push_id(idx, |ui| draw_row(ui, idx, row_rect));
-        }
+        self.with_clip_rect(rect, |ui| {
+            for idx in range.first_index..range.end_index {
+                let y = rect.y + idx as f32 * item_height - scroll.offset.y;
+                let row_rect = RectF::new(rect.x, y, rect.w, item_height);
+                ui.push_id(idx, |ui| draw_row(ui, idx, row_rect));
+            }
+        });
         self.paint.push(crate::paint::PaintCmd::PopClip);
 
         *self.state.get_or_insert_with(id, ScrollState::default) = scroll;
@@ -818,11 +832,7 @@ impl<'a> Ui<'a> {
             self.state.register_focusable(id);
         }
 
-        let hovered = self
-            .input
-            .pointer
-            .pos
-            .is_some_and(|p| rect.contains(p.x, p.y));
+        let hovered = self.pointer_in_rect(rect);
         resp.hovered = hovered;
 
         if hovered && self.input.pointer.primary_pressed() {
@@ -1008,6 +1018,17 @@ impl<'a> Ui<'a> {
         self.commands.push(cmd);
     }
 
+    fn pointer_in_rect(&self, rect: RectF) -> bool {
+        let hit = intersect_rectf(rect, self.clip_rect());
+        hit.w > 0.0
+            && hit.h > 0.0
+            && self
+                .input
+                .pointer
+                .pos
+                .is_some_and(|p| hit.contains(p.x, p.y))
+    }
+
     fn current_cursor(&self) -> &LayoutCursor {
         self.layout_stack
             .last()
@@ -1032,5 +1053,17 @@ impl<'a> Ui<'a> {
             .pop()
             .expect("pushed layout cursor exists")
             .content_size()
+    }
+}
+
+fn intersect_rectf(a: RectF, b: RectF) -> RectF {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    if x1 > x0 && y1 > y0 {
+        RectF::new(x0, y0, x1 - x0, y1 - y0)
+    } else {
+        RectF::new(x0, y0, 0.0, 0.0)
     }
 }

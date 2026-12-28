@@ -597,4 +597,69 @@ mod tests {
             app.assert_damage_matches_full()
         );
     }
+
+    #[test]
+    fn scroll_area_clips_pointer_hit_testing_for_scrolled_out_buttons() {
+        #[derive(Default)]
+        struct ScrollHitApp {
+            header_clicks: u32,
+            footer_clicks: u32,
+            item_clicks: [u32; 6],
+        }
+
+        impl App for ScrollHitApp {
+            fn update(&mut self, ui: &mut Ui<'_>) {
+                if ui.button("Header Action").clicked {
+                    self.header_clicks += 1;
+                }
+                let scroll_id = ui.make_id("items_scroll");
+                ui.scroll_area(scroll_id, Size::new(260.0, 76.0), |ui| {
+                    for (idx, clicks) in self.item_clicks.iter_mut().enumerate() {
+                        if ui.button(&format!("Item {idx}")).clicked {
+                            *clicks += 1;
+                        }
+                    }
+                });
+                if ui.button("Footer Action").clicked {
+                    self.footer_clicks += 1;
+                }
+            }
+        }
+
+        let cfg = TestConfig::new(340.0, 320.0).fonts(test_fonts());
+        let mut app = TestApp::new(ScrollHitApp::default(), cfg).expect("test app builds");
+
+        // Before scrolling, Item 3..5 sit below the scroll viewport and overlap Footer Action.
+        app.click_label("Footer Action").expect("footer exists");
+        app.step();
+        assert_eq!(app.app().footer_clicks, 1);
+        assert_eq!(
+            app.app().item_clicks,
+            [0, 0, 0, 0, 0, 0],
+            "items clipped below the scroll viewport must not capture clicks"
+        );
+
+        // Scroll down so Item 0 moves upward out of the scroll viewport onto Header Action.
+        let header_rect = app.find_by_label("Header Action").expect("header").rect;
+        let scroll_center_x = header_rect.center().x;
+        let scroll_center_y = header_rect.bottom() + 40.0;
+        app.move_to(scroll_center_x, scroll_center_y);
+        app.scroll(0.0, -44.0);
+        app.step();
+
+        // Clicking Header Action must not trigger scrolled-out Item 0.
+        app.click_label("Header Action").expect("header exists");
+        app.step();
+        assert_eq!(app.app().header_clicks, 1);
+        assert_eq!(
+            app.app().item_clicks[0],
+            0,
+            "item scrolled above viewport must not capture header clicks"
+        );
+
+        // A visible item inside the scroll viewport still receives clicks normally.
+        app.click_label("Item 2").expect("visible item exists");
+        app.step();
+        assert_eq!(app.app().item_clicks[2], 1);
+    }
 }
