@@ -439,25 +439,22 @@ impl<'a> Painter<'a> {
         });
     }
 
-    /// Draws text with explicit width, alignment, wrapping, and ellipsis options.
+    /// Draws text with explicit layout options (max width, alignment, wrap, and ellipsis).
     pub fn text_layout(
         &mut self,
         pos: Point,
         text: impl Into<String>,
         style: TextStyle,
-        max_width: Option<f32>,
-        ellipsis: Ellipsis,
-        align: Align,
-        wrap: Wrap,
+        options: &LayoutOptions,
     ) {
         self.list.push(PaintCmd::Text {
             pos,
             text: text.into(),
             style,
-            max_width,
-            ellipsis,
-            align,
-            wrap,
+            max_width: options.max_width,
+            ellipsis: options.ellipsis,
+            align: options.align,
+            wrap: options.wrap,
         });
     }
 
