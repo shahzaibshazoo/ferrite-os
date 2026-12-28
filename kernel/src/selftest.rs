@@ -699,47 +699,199 @@ fn tmpfs_frame_reserve() {
     drop(fs);
 }
 
-/// Issue 3: Pipe growth checks the frame reserve and enforces the per-user buffer byte quota.
+/// Issue 3: Pipe growth respects the 2048-page reserve under concurrency, enforces per-user quota
+/// consistently with POLLOUT, refunds emptied pipes, and does not cap root.
 fn pipe_limits() {
     use crate::file::pipe::{MAX_USER_BYTES, Pipe, user_bytes};
 
     const RESERVE: usize = 2048;
     let chunk = alloc::vec![0xA5u8; 64 << 10];
     {
+        // At exact reserve, even a small write fails with ENOMEM without touching the reserve.
         let p = Pipe::new_for(None);
-        let _hold = drain_frames_to(RESERVE + 4);
-        assert_eq!(p.write(&chunk, Sleep::NOT), Err(Errno::ENOMEM));
+        let _hold = drain_frames_to(RESERVE);
+        assert_eq!(p.write(&chunk[..4096], Sleep::NOT), Err(Errno::ENOMEM));
         assert!(
             frame::stats().1 >= RESERVE,
             "pipe drained reserve: {} pages left",
             frame::stats().1
         );
     }
-    // After releasing the hold, a kernel pipe writes cleanly.
-    let p = Pipe::new_for(None);
-    assert_eq!(p.write(&chunk, Sleep::NOT), Ok(chunk.len()));
-    drop(p);
+    {
+        // 4 concurrent pipe writers near the 2048-page reserve must never cross below RESERVE.
+        // Allocate all threads, pipes, and shared buffer before draining frames so only pipe
+        // buffer growth competes for the remaining 20 pages above RESERVE.
+        let shared_buf = Arc::new(alloc::vec![0x5Au8; 64 << 10]);
+        let test_pipes: Vec<Arc<Pipe>> = (0..16).map(|_| Pipe::new_for(None)).collect();
+        let ready = Arc::new((AtomicUsize::new(0), WaitQueue::new()));
+        let go = Arc::new((AtomicBool::new(false), WaitQueue::new()));
+        let finished = Arc::new((AtomicUsize::new(0), WaitQueue::new()));
+        let min_seen = Arc::new(AtomicUsize::new(usize::MAX));
+        let wrote_total = Arc::new(AtomicUsize::new(0));
+        let nomem_count = Arc::new(AtomicUsize::new(0));
+        for i in 0..4 {
+            let group: [Arc<Pipe>; 4] = [
+                test_pipes[i * 4].clone(),
+                test_pipes[i * 4 + 1].clone(),
+                test_pipes[i * 4 + 2].clone(),
+                test_pipes[i * 4 + 3].clone(),
+            ];
+            let (buf, ready, go, finished, ms, wt, nm) = (
+                shared_buf.clone(),
+                ready.clone(),
+                go.clone(),
+                finished.clone(),
+                min_seen.clone(),
+                wrote_total.clone(),
+                nomem_count.clone(),
+            );
+            sched::spawn("[pipe-race]", Class::Fair, move || {
+                ready.0.fetch_add(1, Ordering::SeqCst);
+                ready.1.wake_all();
+                let _ =
+                    go.1.wait_until(Sleep::FOREVER, || go.0.load(Ordering::Acquire));
+                for p in &group {
+                    match p.write(&buf, Sleep::NOT) {
+                        Ok(n) => {
+                            wt.fetch_add(n, Ordering::Relaxed);
+                        }
+                        Err(Errno::ENOMEM) => {
+                            nm.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => panic!("unexpected concurrent pipe write error: {e:?}"),
+                    }
+                    ms.fetch_min(frame::stats().1, Ordering::Relaxed);
+                }
+                finished.0.fetch_add(1, Ordering::SeqCst);
+                finished.1.wake_all();
+            })
+            .expect("spawn pipe-race");
+        }
+        ready
+            .1
+            .wait_until(Sleep::until(now_ns() + 10_000 * MS), || {
+                ready.0.load(Ordering::SeqCst) == 4
+            })
+            .expect("pipe-race threads ready");
+        {
+            let _hold = drain_frames_to(RESERVE + 20);
+            go.0.store(true, Ordering::Release);
+            go.1.wake_all();
+            finished
+                .1
+                .wait_until(Sleep::until(now_ns() + 10_000 * MS), || {
+                    finished.0.load(Ordering::SeqCst) == 4
+                })
+                .expect("pipe-race threads finished");
+            let lowest = min_seen.load(Ordering::Relaxed);
+            assert!(
+                lowest >= RESERVE,
+                "concurrent pipe writers crossed reserve: lowest {lowest} < {RESERVE}"
+            );
+            assert!(
+                frame::stats().1 >= RESERVE,
+                "pipe reserve broken after concurrent writes: {}",
+                frame::stats().1
+            );
+            assert!(
+                nomem_count.load(Ordering::Relaxed) > 0,
+                "expected ENOMEM once reserve was reached"
+            );
+            assert!(
+                wrote_total.load(Ordering::Relaxed) <= 20 * PAGE_SIZE,
+                "wrote more bytes than free pages above reserve"
+            );
+        }
+        drop(test_pipes);
+    }
 
-    // Per-user quota across many pipes.
+    // Root (uid 0) is not capped under the unprivileged 4 MiB limit.
+    {
+        let mut root_pipes = Vec::with_capacity(66);
+        for _ in 0..66 {
+            let p = Pipe::new_for(Some(0));
+            assert_eq!(p.write(&chunk, Sleep::NOT), Ok(chunk.len()));
+            root_pipes.push(p);
+        }
+        assert_eq!(user_bytes(0), 0);
+        drop(root_pipes);
+    }
+
+    // Per-user quota: POLLOUT/write consistency, empty-drain refund, partial writes, and blocking wakeup.
     let uid = 4242u32;
     assert_eq!(user_bytes(uid), 0);
     let max_pipes = MAX_USER_BYTES / chunk.len();
-    let mut pipes = Vec::with_capacity(max_pipes + 1);
+    let mut pipes = Vec::with_capacity(max_pipes + 2);
     for _ in 0..max_pipes {
         let p = Pipe::new_for(Some(uid));
         assert_eq!(p.write(&chunk, Sleep::NOT), Ok(chunk.len()));
         pipes.push(p);
     }
     assert_eq!(user_bytes(uid), MAX_USER_BYTES);
+
+    // At full quota, a new pipe is NOT writable (no POLLOUT) and non-blocking write returns EAGAIN.
     let extra = Pipe::new_for(Some(uid));
-    assert_eq!(extra.write(&chunk[..4096], Sleep::NOT), Err(Errno::ENOMEM));
-    // Closing one reader frees its buffer immediately.
-    pipes[0].close_reader();
+    assert_eq!(extra.writable(), (false, true));
+    assert_eq!(extra.write(&chunk[..4096], Sleep::NOT), Err(Errno::EAGAIN));
+
+    // Draining a pipe empty via read (without closing) frees its buffer and refunds its charge.
+    let mut drain_buf = alloc::vec![0u8; chunk.len()];
+    assert_eq!(pipes[0].read(&mut drain_buf, Sleep::NOT), Ok(chunk.len()));
     assert_eq!(user_bytes(uid), MAX_USER_BYTES - chunk.len());
-    assert_eq!(extra.write(&chunk, Sleep::NOT), Ok(chunk.len()));
+    assert_eq!(extra.writable(), (true, true));
+
+    // Leave 16 KiB of remaining quota (32 KiB in pipes[0] + 16 KiB in helper) and verify partial write.
+    assert_eq!(pipes[0].write(&chunk[..32 << 10], Sleep::NOT), Ok(32 << 10));
+    let helper = Pipe::new_for(Some(uid));
+    assert_eq!(helper.write(&chunk[..16 << 10], Sleep::NOT), Ok(16 << 10));
+    assert_eq!(user_bytes(uid), MAX_USER_BYTES - (16 << 10));
+    assert_eq!(extra.writable(), (true, true));
+    assert_eq!(extra.write(&chunk, Sleep::NOT), Ok(16 << 10));
     assert_eq!(user_bytes(uid), MAX_USER_BYTES);
-    drop(extra);
-    drop(pipes);
+    assert_eq!(extra.writable(), (false, true));
+    assert_eq!(extra.write(&chunk[..4096], Sleep::NOT), Err(Errno::EAGAIN));
+
+    // Reading 8 KiB from `extra` leaves 8 KiB of existing buffer room while quota stays at 4 MiB.
+    assert_eq!(
+        extra.read(&mut drain_buf[..8 << 10], Sleep::NOT),
+        Ok(8 << 10)
+    );
+    assert_eq!(user_bytes(uid), MAX_USER_BYTES);
+    assert_eq!(extra.writable(), (true, true));
+    assert_eq!(extra.write(&chunk[..12 << 10], Sleep::NOT), Ok(8 << 10));
+    assert_eq!(extra.writable(), (false, true));
+
+    // Blocking writer at full quota wakes up and succeeds once another pipe drains empty.
+    let blocked_pipe = Pipe::new_for(Some(uid));
+    let bp = blocked_pipe.clone();
+    let done = Arc::new((AtomicBool::new(false), SpinLock::new(None)));
+    let d = done.clone();
+    let _writer = sched::spawn("[pipe-wait]", Class::Fair, move || {
+        let buf = alloc::vec![0x33u8; 4096];
+        let r = bp.write(&buf, Sleep::INTERRUPTIBLE);
+        *d.1.lock() = Some(r);
+        d.0.store(true, Ordering::Release);
+    })
+    .expect("spawn pipe-wait");
+    sched::sleep_ns(20 * MS);
+    assert!(
+        !done.0.load(Ordering::Acquire),
+        "blocking pipe write did not wait at full quota"
+    );
+    assert_eq!(pipes[1].read(&mut drain_buf, Sleep::NOT), Ok(chunk.len()));
+    let deadline = now_ns() + 2_000 * MS;
+    while !done.0.load(Ordering::Acquire) && now_ns() < deadline {
+        sched::sleep_ns(5 * MS);
+    }
+    assert!(
+        done.0.load(Ordering::Acquire),
+        "blocking pipe write did not wake"
+    );
+    assert_eq!(*done.1.lock(), Some(Ok(4096)));
+
+    // Closing a reader also frees its buffer immediately.
+    pipes[2].close_reader();
+    drop((blocked_pipe, helper, extra, pipes));
     assert_eq!(user_bytes(uid), 0);
 }
 

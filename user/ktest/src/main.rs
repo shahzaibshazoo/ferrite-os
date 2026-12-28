@@ -108,6 +108,7 @@ fn main() -> i32 {
             "threads" => memory::threads_child(),
             "tables" => memory::tables_child(),
             "pipe-quota" => files::pipe_quota_child(),
+            "pipe-inherit" => files::pipe_inherit_child(),
             "klog" => files::klog_child(),
             "ioctl" => terminals::ioctl_child(wanted.get(1).map_or("", |s| s)),
             "ctty" => terminals::ctty_child(wanted.get(1).map_or("", |s| s)),

@@ -2,7 +2,7 @@
 
 use crate::raw::call;
 use crate::{Check, check, ok};
-use fe_abi::fs::{SEEK_CUR, SEEK_SET, open};
+use fe_abi::fs::{POLLOUT, PollFd, SEEK_CUR, SEEK_SET, open};
 use fe_abi::input::{EV_KEY, EV_REL, EV_SYN, InputEvent, KEY_A, REL_X};
 use fe_abi::process::{PROT_READ, PROT_WRITE};
 use fe_abi::{Errno, nr};
@@ -140,8 +140,54 @@ pub fn pipe_limits() -> Check {
     Ok(())
 }
 
-/// Issue 3: per-user total pipe buffer byte limit and recovery on close.
+fn poll_out(fd: i32) -> Result<u16, Errno> {
+    let mut pfd = [PollFd {
+        fd,
+        events: POLLOUT,
+        revents: 0,
+    }];
+    call(nr::POLL, [pfd.as_mut_ptr() as usize, 1, 0, 0, 0, 0])?;
+    Ok(pfd[0].revents)
+}
+
+fn new_nb_pipe() -> Result<[i32; 2], Errno> {
+    let mut fds = [0i32; 2];
+    call(
+        nr::PIPE,
+        [
+            &mut fds as *mut [i32; 2] as usize,
+            open::NONBLOCK as usize,
+            0,
+            0,
+            0,
+            0,
+        ],
+    )?;
+    Ok(fds)
+}
+
+/// Issue 3: root uncapped, unprivileged quota with partial writes, drain refund, poll/write
+/// consistency, and safe accounting on inherited root-created pipes.
 pub fn pipe_user_quota() -> Check {
+    const CHUNK: usize = 64 << 10;
+    // 1. Root (uid 0) is not capped under the unprivileged 4 MiB limit.
+    let buf = vec![0xA5u8; CHUNK];
+    let mut root_pipes = Vec::new();
+    for _ in 0..66 {
+        let fds = ok!(new_nb_pipe());
+        let n = ok!(call(
+            nr::WRITE,
+            [fds[1] as usize, buf.as_ptr() as usize, CHUNK, 0, 0, 0]
+        ));
+        check!(n == CHUNK, "root pipe wrote {n}");
+        root_pipes.push(fds);
+    }
+    for fds in root_pipes {
+        let _ = call(nr::CLOSE, [fds[0] as usize, 0, 0, 0, 0, 0]);
+        let _ = call(nr::CLOSE, [fds[1] as usize, 0, 0, 0, 0, 0]);
+    }
+
+    // 2. Unprivileged user quota, drain refund, partial writes, and POLLOUT/write consistency.
     let program = env::args().next().unwrap_or_default();
     let r = ok!(Command::new(&program)
         .args(["child-pipe-quota"])
@@ -149,6 +195,64 @@ pub fn pipe_user_quota() -> Check {
         .gid(1235)
         .status());
     check!(r.code() == Some(0), "pipe quota child failed: {r:?}");
+
+    // 3. Unprivileged child inheriting a root-created pipe cannot bypass its 4 MiB quota.
+    let inherited = ok!(new_nb_pipe());
+    let arg_path = fe_abi::process::Str::new(&program);
+    let argv_list = [
+        fe_abi::process::Str::new(&program),
+        fe_abi::process::Str::new("child-pipe-inherit"),
+    ];
+    let fd_maps = [
+        fe_abi::process::FdMap {
+            parent: 1,
+            child: 1,
+        },
+        fe_abi::process::FdMap {
+            parent: 2,
+            child: 2,
+        },
+        fe_abi::process::FdMap {
+            parent: inherited[1],
+            child: 10,
+        },
+    ];
+    let args = fe_abi::process::SpawnArgs {
+        path: arg_path,
+        argv: argv_list.as_ptr(),
+        argc: argv_list.len(),
+        envp: core::ptr::null(),
+        envc: 0,
+        fds: fd_maps.as_ptr(),
+        fd_count: fd_maps.len(),
+        cwd: fe_abi::process::Str::new(""),
+        flags: 0,
+        pgid: 0,
+        ctty: -1,
+        uid: 1236,
+        gid: 1236,
+        _pad: 0,
+    };
+    let pid = ok!(call(nr::SPAWN, [&args as *const _ as usize, 0, 0, 0, 0, 0])) as i32;
+    let mut raw_status = 0i32;
+    let _ = ok!(call(
+        nr::WAITPID,
+        [
+            pid as usize,
+            &mut raw_status as *mut i32 as usize,
+            0,
+            0,
+            0,
+            0
+        ]
+    ));
+    let _ = call(nr::CLOSE, [inherited[0] as usize, 0, 0, 0, 0, 0]);
+    let _ = call(nr::CLOSE, [inherited[1] as usize, 0, 0, 0, 0, 0]);
+    let status = fe_abi::process::WaitStatus::from_raw(raw_status);
+    check!(
+        status == fe_abi::process::WaitStatus::Exited(0),
+        "inherited root pipe child failed: {status:?}"
+    );
     Ok(())
 }
 
@@ -156,24 +260,12 @@ pub fn pipe_quota_child() -> i32 {
     const CHUNK: usize = 64 << 10;
     const LIMIT_PIPES: usize = 64;
     let buf = vec![0x5Au8; CHUNK];
+    let mut drain = vec![0u8; CHUNK];
     let mut pipes: Vec<[i32; 2]> = Vec::new();
     for _ in 0..LIMIT_PIPES {
-        let mut fds = [0i32; 2];
-        if call(
-            nr::PIPE,
-            [
-                &mut fds as *mut [i32; 2] as usize,
-                open::NONBLOCK as usize,
-                0,
-                0,
-                0,
-                0,
-            ],
-        )
-        .is_err()
-        {
+        let Ok(fds) = new_nb_pipe() else {
             return 10;
-        }
+        };
         match call(
             nr::WRITE,
             [fds[1] as usize, buf.as_ptr() as usize, CHUNK, 0, 0, 0],
@@ -182,44 +274,155 @@ pub fn pipe_quota_child() -> i32 {
             _ => return 11,
         }
     }
-    let mut extra = [0i32; 2];
-    if call(
-        nr::PIPE,
-        [
-            &mut extra as *mut [i32; 2] as usize,
-            open::NONBLOCK as usize,
-            0,
-            0,
-            0,
-            0,
-        ],
-    )
-    .is_err()
-    {
+    let Ok(extra) = new_nb_pipe() else {
         return 12;
+    };
+    // At full quota: POLLOUT must be clear and non-blocking write returns EAGAIN (not ENOMEM).
+    if poll_out(extra[1]) != Ok(0) {
+        return 13;
     }
     if call(
         nr::WRITE,
         [extra[1] as usize, buf.as_ptr() as usize, 4096, 0, 0, 0],
-    ) != Err(Errno::ENOMEM)
-    {
-        return 13;
-    }
-    // Closing one reader frees its buffer immediately.
-    let _ = call(nr::CLOSE, [pipes[0][0] as usize, 0, 0, 0, 0, 0]);
-    let _ = call(nr::CLOSE, [pipes[0][1] as usize, 0, 0, 0, 0, 0]);
-    if call(
-        nr::WRITE,
-        [extra[1] as usize, buf.as_ptr() as usize, CHUNK, 0, 0, 0],
-    ) != Ok(CHUNK)
+    ) != Err(Errno::EAGAIN)
     {
         return 14;
     }
+    // Emptying pipes[0] by reading (without closing) must refund its charge immediately.
+    if call(
+        nr::READ,
+        [
+            pipes[0][0] as usize,
+            drain.as_mut_ptr() as usize,
+            CHUNK,
+            0,
+            0,
+            0,
+        ],
+    ) != Ok(CHUNK)
+    {
+        return 15;
+    }
+    if poll_out(extra[1]) != Ok(POLLOUT) {
+        return 16;
+    }
+    // Leave 16 KiB quota remaining: 32 KiB in pipes[0] + 16 KiB in helper.
+    if call(
+        nr::WRITE,
+        [
+            pipes[0][1] as usize,
+            buf.as_ptr() as usize,
+            32 << 10,
+            0,
+            0,
+            0,
+        ],
+    ) != Ok(32 << 10)
+    {
+        return 17;
+    }
+    let Ok(helper) = new_nb_pipe() else {
+        return 18;
+    };
+    if call(
+        nr::WRITE,
+        [helper[1] as usize, buf.as_ptr() as usize, 16 << 10, 0, 0, 0],
+    ) != Ok(16 << 10)
+    {
+        return 19;
+    }
+    // 16 KiB quota left: POLLOUT is set, and a 64 KiB write does a partial 16 KiB write.
+    if poll_out(extra[1]) != Ok(POLLOUT) {
+        return 20;
+    }
+    if call(
+        nr::WRITE,
+        [extra[1] as usize, buf.as_ptr() as usize, CHUNK, 0, 0, 0],
+    ) != Ok(16 << 10)
+    {
+        return 21;
+    }
+    if poll_out(extra[1]) != Ok(0) {
+        return 22;
+    }
+    if call(
+        nr::WRITE,
+        [extra[1] as usize, buf.as_ptr() as usize, 4096, 0, 0, 0],
+    ) != Err(Errno::EAGAIN)
+    {
+        return 23;
+    }
+    // Reading 8 KiB leaves 8 KiB of existing buffer room while quota stays full: must write 8 KiB.
+    if call(
+        nr::READ,
+        [
+            extra[0] as usize,
+            drain.as_mut_ptr() as usize,
+            8 << 10,
+            0,
+            0,
+            0,
+        ],
+    ) != Ok(8 << 10)
+    {
+        return 24;
+    }
+    if poll_out(extra[1]) != Ok(POLLOUT) {
+        return 25;
+    }
+    if call(
+        nr::WRITE,
+        [extra[1] as usize, buf.as_ptr() as usize, 12 << 10, 0, 0, 0],
+    ) != Ok(8 << 10)
+    {
+        return 26;
+    }
+    let _ = call(nr::CLOSE, [helper[0] as usize, 0, 0, 0, 0, 0]);
+    let _ = call(nr::CLOSE, [helper[1] as usize, 0, 0, 0, 0, 0]);
     let _ = call(nr::CLOSE, [extra[0] as usize, 0, 0, 0, 0, 0]);
     let _ = call(nr::CLOSE, [extra[1] as usize, 0, 0, 0, 0, 0]);
-    for fds in pipes.into_iter().skip(1) {
+    for fds in pipes {
         let _ = call(nr::CLOSE, [fds[0] as usize, 0, 0, 0, 0, 0]);
         let _ = call(nr::CLOSE, [fds[1] as usize, 0, 0, 0, 0, 0]);
+    }
+    0
+}
+
+pub fn pipe_inherit_child() -> i32 {
+    const CHUNK: usize = 64 << 10;
+    const LIMIT_PIPES: usize = 64;
+    let buf = vec![0x5Au8; CHUNK];
+    let mut pipes: Vec<[i32; 2]> = Vec::new();
+    for _ in 0..LIMIT_PIPES {
+        let Ok(fds) = new_nb_pipe() else {
+            return 30;
+        };
+        if call(
+            nr::WRITE,
+            [fds[1] as usize, buf.as_ptr() as usize, CHUNK, 0, 0, 0],
+        ) != Ok(CHUNK)
+        {
+            return 31;
+        }
+        pipes.push(fds);
+    }
+    // Inherited root-created pipe on fd 10 must be charged to this unprivileged child, not bypassed.
+    if poll_out(10) != Ok(0) {
+        return 32;
+    }
+    if call(nr::WRITE, [10, buf.as_ptr() as usize, 4096, 0, 0, 0]) != Err(Errno::EAGAIN) {
+        return 33;
+    }
+    for fds in pipes {
+        let _ = call(nr::CLOSE, [fds[0] as usize, 0, 0, 0, 0, 0]);
+        let _ = call(nr::CLOSE, [fds[1] as usize, 0, 0, 0, 0, 0]);
+    }
+    // After releasing our own pipes, writing to the inherited pipe succeeds.
+    if poll_out(10) != Ok(POLLOUT) {
+        return 34;
+    }
+    if call(nr::WRITE, [10, buf.as_ptr() as usize, 4096, 0, 0, 0]) != Ok(4096) {
+        return 35;
     }
     0
 }
