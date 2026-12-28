@@ -8,7 +8,7 @@ Nothing has run on a real Raspberry Pi.
 
 ## 1. Continue on another computer
 
-A 64 bit Linux with about 5 GB of free disk.
+A 64 bit Linux with about 5 GB of free disk. The repository is private, so log in to GitHub first, for example with `gh auth login`.
 
 ```
 git clone https://github.com/shahzaibshazoo/ferrite-os.git
@@ -17,7 +17,7 @@ cd ferrite-os
 tools/check.sh        # runs every check
 ```
 
-Then read `DESIGN.md`, the contract between all modules. `kernel/KERNEL.md` explains the kernel. Most crates have a `README.md`,
+The setup takes about 7 minutes with 6 cores, most of it for building the emulator. Then read `DESIGN.md`, the contract between all modules. `kernel/KERNEL.md` explains the kernel. Most crates have a `README.md`,
 for `fe-abi`, `fe-hal` and `fe-users` read the comments in `src/`.
 
 ## 2. What is done
@@ -76,6 +76,7 @@ Results of 28 and 29 December on the laptop, on the code of this commit:
 | Disks afterwards with `fsck.vfat` and `e2fsck` | clean |
 | Standard library on the kernel | passed |
 | Builds for the board, lint, format | passed, except the four unfinished programs |
+| Clean Ubuntu 24.04 with a fresh clone: `setup.sh`, then all kernel tests | passed |
 | Start to a login, SSH from outside, desktop | **not possible yet** |
 | Real Raspberry Pi 4 | **not tested** |
 
