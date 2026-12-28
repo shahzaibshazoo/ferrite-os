@@ -242,6 +242,7 @@ fn check_non_empty_file(path: &Path, label: &str) -> Result<u64, XtaskError> {
 
 fn sha256_file(path: &Path) -> Result<String, XtaskError> {
     let output = ProcessCommand::new("sha256sum")
+        .arg("--")
         .arg(path)
         .output()
         .map_err(|err| XtaskError::io("running host sha256sum", err))?;
