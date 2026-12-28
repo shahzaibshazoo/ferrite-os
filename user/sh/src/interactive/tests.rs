@@ -1026,3 +1026,85 @@ fn repl_loop_handles_trap_exit_interrupt_and_signal_dispatch() {
     assert_eq!(code4, 19);
     assert_eq!(shell4.status, 19);
 }
+
+#[test]
+fn comment_trailing_backslash_does_not_trigger_ps2() {
+    let aliases = BTreeMap::new();
+    assert!(!editor::command_needs_more_lines("# comment \\", &aliases));
+    assert!(!editor::command_needs_more_lines(
+        "echo ok # comment \\",
+        &aliases
+    ));
+    assert!(!editor::command_needs_more_lines(
+        "echo ok;# comment \\",
+        &aliases
+    ));
+    assert!(editor::command_needs_more_lines(
+        "echo foo#bar \\",
+        &aliases
+    ));
+    assert!(editor::command_needs_more_lines(
+        "echo \"# not comment\" \\",
+        &aliases
+    ));
+    assert!(editor::command_needs_more_lines(
+        "echo '# not comment' \\",
+        &aliases
+    ));
+    assert!(editor::command_needs_more_lines("echo \\# \\", &aliases));
+    assert!(editor::command_needs_more_lines(
+        "# first comment \\\necho next \\",
+        &aliases
+    ));
+
+    let mut shell = make_test_shell();
+    let (outcome, _out) = run_pty_session(
+        &mut shell,
+        (24, 80),
+        vec![MasterAction::Send(b"# comment \\\r".to_vec())],
+    );
+    assert_eq!(outcome, ReadOutcome::Line("# comment \\".into()));
+}
+
+struct CwdRestore {
+    orig: String,
+}
+
+impl Drop for CwdRestore {
+    fn drop(&mut self) {
+        let _ = env::set_current_dir(&self.orig);
+    }
+}
+
+#[test]
+fn empty_path_does_not_resolve_cwd_for_highlight_or_completion() {
+    let tmp = TempDir::new("empty-path");
+    let tool = tmp.join("local_cwd_tool");
+    fs::write(&tool, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig = env::current_dir().unwrap();
+    let _restore = CwdRestore { orig };
+    env::set_current_dir(&tmp.path).unwrap();
+
+    let mut shell = make_test_shell();
+    let _ = shell.vars.set("PATH", String::new());
+
+    assert!(
+        !highlight::command_exists(&shell, "local_cwd_tool"),
+        "empty PATH must not resolve executables from cwd"
+    );
+    let colored = highlight::highlight(&shell, "local_cwd_tool");
+    assert!(colored.contains(highlight::COLOR_ERROR));
+
+    let comp = complete::complete(&shell, "local_cwd_", 10);
+    assert!(
+        comp.candidates.is_empty(),
+        "empty PATH must not complete executables from cwd"
+    );
+
+    // Explicit relative path still works, and explicit PATH still resolves it.
+    assert!(highlight::command_exists(&shell, "./local_cwd_tool"));
+    let _ = shell.vars.set("PATH", tmp.path.clone());
+    assert!(highlight::command_exists(&shell, "local_cwd_tool"));
+}

@@ -1549,27 +1549,65 @@ pub fn command_needs_more_lines(source: &str, aliases: &BTreeMap<String, String>
 }
 
 fn has_trailing_line_continuation(source: &str) -> bool {
-    // Track quote state across `source` so a trailing `\` inside single quotes
-    // is not mistaken for a line continuation.
+    // Track quote and unquoted comment state across `source` so a trailing `\`
+    // inside single quotes or a `#` comment is not mistaken for a line
+    // continuation.
     let mut in_single = false;
     let mut in_double = false;
+    let mut in_comment = false;
     let mut escaped = false;
+    let mut at_word_start = true;
     for ch in source.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                at_word_start = true;
+            }
+            continue;
+        }
         if escaped {
             escaped = false;
+            if ch != '\n' {
+                at_word_start = false;
+            }
             continue;
         }
         if in_single {
             if ch == '\'' {
                 in_single = false;
             }
+            at_word_start = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            at_word_start = false;
             continue;
         }
         match ch {
             '\\' => escaped = true,
-            '\'' if !in_double => in_single = true,
-            '"' => in_double = !in_double,
-            _ => {}
+            '\'' => {
+                in_single = true;
+                at_word_start = false;
+            }
+            '"' => {
+                in_double = true;
+                at_word_start = false;
+            }
+            '#' if at_word_start => {
+                in_comment = true;
+                at_word_start = false;
+            }
+            ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')' | '<' | '>' => {
+                at_word_start = true;
+            }
+            _ => {
+                at_word_start = false;
+            }
         }
     }
     escaped

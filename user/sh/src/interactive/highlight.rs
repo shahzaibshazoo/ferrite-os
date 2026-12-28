@@ -581,10 +581,10 @@ pub fn command_exists(shell: &Shell, word: &str) -> bool {
     if word.contains('/') {
         return is_executable_file(word);
     }
-    if shell.find_in_path(word).is_some() {
-        return true;
-    }
     let path_var = shell.vars.value("PATH").unwrap_or("/bin");
+    if path_var.is_empty() {
+        return false;
+    }
     for dir in path_var.split(':') {
         let dir = if dir.is_empty() { "." } else { dir };
         let full = path::join(dir, word);

@@ -577,19 +577,21 @@ fn complete_commands(shell: &Shell, prefix: &str, quote: QuoteMode) -> Vec<Candi
     }
 
     let path_var = shell.vars.value("PATH").unwrap_or("/bin");
-    for dir in path_var.split(':') {
-        let dir = if dir.is_empty() { "." } else { dir };
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !name.starts_with(prefix) || map.contains_key(&name) {
+    if !path_var.is_empty() {
+        for dir in path_var.split(':') {
+            let dir = if dir.is_empty() { "." } else { dir };
+            let Ok(entries) = fs::read_dir(dir) else {
                 continue;
-            }
-            let full = path::join(dir, &name);
-            if crate::interactive::highlight::is_executable_file(&full) {
-                map.insert(name, CandidateKind::Command);
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !name.starts_with(prefix) || map.contains_key(&name) {
+                    continue;
+                }
+                let full = path::join(dir, &name);
+                if crate::interactive::highlight::is_executable_file(&full) {
+                    map.insert(name, CandidateKind::Command);
+                }
             }
         }
     }
