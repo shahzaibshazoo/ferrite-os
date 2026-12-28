@@ -48,12 +48,8 @@ impl RotatingLog {
         }
     }
 
-    /// Path of the active log file.
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
     /// Path of the rotated backup file (`<path>.1`).
+    #[cfg(test)]
     pub fn rotated_path(&self) -> &str {
         &self.rotated_path
     }

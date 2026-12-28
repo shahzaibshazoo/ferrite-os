@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+mod boot;
 mod control;
 mod log;
 mod mount;
@@ -14,19 +15,40 @@ mod service;
 mod setup;
 mod sys;
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use fe_ulib::env;
+use fe_ulib::prelude::*;
+use fe_ulib::process;
+use fe_util::args::Command;
+
 fe_ulib::entry!(main);
 
 fn main() -> i32 {
+    if process::id() != 1 {
+        let args: Vec<String> = env::args().skip(1).collect();
+        let command = Command::new("init")
+            .about("First process (pid 1): mounts, first-boot setup, services, and shutdown.")
+            .after_help("Must be started by the kernel as pid 1.");
+        match command.parse(&args) {
+            Ok(_) => {
+                eprintln!("init: pid {}: must be run as pid 1", process::id());
+                return 1;
+            }
+            Err(err) => {
+                if err.exit_code() == 0 {
+                    print!("{err}");
+                } else {
+                    eprint!("{err}");
+                }
+                return err.exit_code();
+            }
+        }
+    }
+
+    sys::RealSystem::install_signal_handlers();
     let mut sys = sys::RealSystem::live();
-    let mut init_log = log::InitLog::new(true);
-    let _mounts = mount::mount_system(&mut sys, mount::MountOptions::default(), &mut init_log);
-    setup::restore_clock(&mut sys, &mut init_log);
-    setup::ensure_user_database(&sys, &mut init_log);
-    let _ = setup::apply_setup_conf(&mut sys, &mut init_log);
-    let settings = setup::apply_system_settings(&mut sys, &mut init_log);
-    let mut sup = service::Supervisor::new(&settings);
-    sup.load_services(&sys, &mut init_log);
-    sup.start_enabled(&mut sys, &mut init_log);
-    let _ = control::ControlServer::bind(control::CONTROL_SOCKET);
+    let _ = boot::run_init(&mut sys, boot::BootOptions::live());
     0
 }

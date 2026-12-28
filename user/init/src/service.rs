@@ -507,17 +507,14 @@ impl Supervisor {
         ready
     }
 
-    /// Returns true if a named service is registered.
-    pub fn exists(&self, name: &str) -> bool {
-        self.services.contains_key(name)
-    }
-
     /// Returns the current state of `name`, if loaded.
+    #[cfg(test)]
     pub fn state(&self, name: &str) -> Option<ServiceState> {
         self.services.get(name).map(|s| s.state)
     }
 
     /// Returns the active PID of `name`, if running or stopping.
+    #[cfg(test)]
     pub fn pid(&self, name: &str) -> Option<u32> {
         self.services.get(name).and_then(|s| s.pid)
     }
@@ -784,7 +781,11 @@ impl Supervisor {
             None => return Err(format!("no such service '{name}'")),
         };
 
-        let (uid, gid, user_home) = match resolve_service_user(sys.root(), &config.user) {
+        let ResolvedUser {
+            uid,
+            gid,
+            home: user_home,
+        } = match resolve_service_user(sys.root(), &config.user) {
             Ok(info) => info,
             Err(reason) => {
                 if let Some(entry) = self.services.get_mut(name) {
@@ -1130,16 +1131,27 @@ impl Supervisor {
     }
 }
 
-fn resolve_service_user(
-    root: &str,
-    username: &str,
-) -> core::result::Result<(Option<u32>, Option<u32>, Option<String>), String> {
+struct ResolvedUser {
+    uid: Option<u32>,
+    gid: Option<u32>,
+    home: Option<String>,
+}
+
+fn resolve_service_user(root: &str, username: &str) -> core::result::Result<ResolvedUser, String> {
     if username == "root" {
-        return Ok((Some(0), Some(0), Some(String::from("/root"))));
+        return Ok(ResolvedUser {
+            uid: Some(0),
+            gid: Some(0),
+            home: Some(String::from("/root")),
+        });
     }
     let db = Database::at(root);
     match db.user(username) {
-        Ok(Some(user)) => Ok((Some(user.uid), Some(user.gid), Some(user.home))),
+        Ok(Some(user)) => Ok(ResolvedUser {
+            uid: Some(user.uid),
+            gid: Some(user.gid),
+            home: Some(user.home),
+        }),
         Ok(None) => Err(format!("unknown user '{username}'")),
         Err(e) => Err(format!("failed looking up user '{username}': {e}")),
     }

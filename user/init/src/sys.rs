@@ -14,7 +14,7 @@ use fe_ulib::io::{self, PipeReader};
 use fe_ulib::poll::{self, PollFd};
 use fe_ulib::prelude::*;
 use fe_ulib::process::{self, Command, Stdio, WNOHANG};
-use fe_ulib::signal;
+use fe_ulib::signal::{self, SIGCHLD, SIGINT, SIGPIPE, SIGTERM, SIGUSR1, SIGUSR2};
 use fe_ulib::sys::{self, Power};
 use fe_ulib::time::{Duration, Instant, SystemTime};
 use fe_ulib::{Errno, Result, env, path, thread};
@@ -130,6 +130,13 @@ impl RealSystem {
     /// Connects to the live system rooted at `/`.
     pub fn live() -> Self {
         Self::at("/")
+    }
+
+    /// Registers pid 1 signal notifications without changing child defaults across `exec`.
+    pub fn install_signal_handlers() {
+        for sig in [SIGCHLD, SIGTERM, SIGINT, SIGUSR1, SIGUSR2, SIGPIPE] {
+            let _ = signal::notify(sig);
+        }
     }
 
     /// Creates a real system backend anchored at `root`.
