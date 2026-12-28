@@ -5,8 +5,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use fe_ulib::io::Read;
 use fe_ulib::prelude::*;
+#[cfg(target_os = "none")]
+use fe_ulib::sys;
 use fe_ulib::time::SystemTime;
-use fe_ulib::{Errno, fs, path, sys};
+use fe_ulib::{Errno, fs, path};
 
 use crate::home::{self, HomeStatus};
 use crate::lock::Lock;
@@ -540,8 +542,14 @@ impl Database {
         Ok(false)
     }
 
-    /// Whether any non-zombie process owned by `uid` is currently running.
+    /// Whether any non-zombie process associated with `uid` is currently running.
+    ///
+    /// On Linux hosts this parses `/proc/<pid>/status` `Uid:` (`ruid`, `euid`,
+    /// `suid`, `fsuid`) even for `Database::system()`, so a user executing a
+    /// setuid-root binary is still detected. On Ferrite targets it queries
+    /// `sys::processes()`.
     fn has_running_processes(&self, uid: u32) -> Result<bool> {
+        #[cfg(target_os = "none")]
         if self.is_system() {
             return Ok(sys::processes()?
                 .iter()
@@ -576,6 +584,15 @@ impl Database {
 
     /// Remove a user, the group of the same name and every membership.
     pub fn remove_user(&self, name: &str, how: Removal) -> Result<User> {
+        self.remove_user_with_hook(name, how, || {})
+    }
+
+    fn remove_user_with_hook(
+        &self,
+        name: &str,
+        how: Removal,
+        after_stage: impl FnOnce(),
+    ) -> Result<User> {
         let lock = self.lock()?;
         let mut users: Table<User> = self.table(PASSWD)?;
         let user = users.find(name).cloned();
@@ -596,11 +613,29 @@ impl Database {
         if (how.home || !how.force) && self.has_running_processes(user.uid)? {
             return Err(Error::InUse);
         }
+        // Another account may share the directory. Stage and lock down the home
+        // directory before committing any database mutations so a late `InUse`
+        // or home security error leaves passwd, shadow, and group untouched.
+        let remove_home = how.home
+            && !users
+                .records()
+                .any(|u| u.name != name && u.home == user.home);
+        let staged = if remove_home {
+            home::stage_for_removal(self, &user)?
+        } else {
+            None
+        };
+        after_stage();
+        if (how.home || !how.force) && self.has_running_processes(user.uid)? {
+            if let Some(staged) = staged {
+                staged.restore();
+            }
+            return Err(Error::InUse);
+        }
+
         users.remove(name);
-        self.save_passwd(&lock, &users)?;
         let mut shadow: Table<Shadow> = self.table(SHADOW)?;
         shadow.remove(name);
-        self.save_shadow(&lock, &shadow)?;
         let mut groups: Table<Group> = self.table(GROUP)?;
         groups.update(|g| {
             let before = g.members.len();
@@ -613,14 +648,22 @@ impl Database {
         if own {
             groups.remove(name);
         }
-        self.save_group(&lock, &groups)?;
-        // Another account may share the directory. Re-confirm zero live
-        // processes before touching the home tree.
-        if how.home && !users.records().any(|u| u.home == user.home) {
-            if self.has_running_processes(user.uid)? {
-                return Err(Error::InUse);
+        if let Err(e) = lock.check() {
+            if let Some(staged) = staged {
+                staged.restore();
             }
-            home::remove(self, &user)?;
+            return Err(e);
+        }
+        if let Err(e) = self.save_passwd(&lock, &users) {
+            if let Some(staged) = staged {
+                staged.restore();
+            }
+            return Err(e);
+        }
+        self.save_shadow(&lock, &shadow)?;
+        self.save_group(&lock, &groups)?;
+        if let Some(staged) = staged {
+            staged.destroy()?;
         }
         Ok(user)
     }
@@ -843,5 +886,82 @@ mod tests {
         assert_eq!(Database::at("//").path("/etc/passwd"), "/etc/passwd");
         assert_eq!(Database::at("/tmp/x/").path("/etc"), "/tmp/x/etc");
         assert_eq!(Database::at("img").path("/etc"), "img/etc");
+    }
+
+    #[test]
+    fn proc_status_detects_real_saved_and_effective_uids_and_ignores_zombies() {
+        // Setuid-root binary executed by uid 1000: ruid=1000, euid=0, suid=0, fsuid=0.
+        let setuid = "Name:\tsudo\nState:\tS (sleeping)\nUid:\t1000\t0\t0\t0\n";
+        assert!(proc_status_matches_live_uid(setuid, 1000));
+        assert!(proc_status_matches_live_uid(setuid, 0));
+        assert!(!proc_status_matches_live_uid(setuid, 1001));
+
+        // Saved-uid match.
+        let saved = "Name:\thelper\nState:\tR (running)\nUid:\t0\t0\t1000\t0\n";
+        assert!(proc_status_matches_live_uid(saved, 1000));
+
+        // Zombie process must not block removal.
+        let zombie = "Name:\tsudo\nState:\tZ (zombie)\nUid:\t1000\t0\t0\t0\n";
+        assert!(!proc_status_matches_live_uid(zombie, 1000));
+    }
+
+    #[test]
+    fn post_stage_in_use_restores_home_and_leaves_db_files_unchanged() {
+        let dir = crate::testdir::TestDir::new("post-stage-inuse");
+        let db = Database::at(&dir.path("root"));
+        db.init().unwrap();
+        let ada = db.add_user(&NewUser::new("ada")).unwrap().user;
+        let note = db.path("/home/ada/keep.txt");
+        fs::write(&note, "precious").unwrap();
+        let before = (
+            fs::read_to_string(&db.path(PASSWD)).unwrap(),
+            fs::read_to_string(&db.path(SHADOW)).unwrap(),
+            fs::read_to_string(&db.path(GROUP)).unwrap(),
+        );
+        let proc_dir = db.path("/proc/424242");
+        let status_file = format!("{proc_dir}/status");
+
+        let res = db.remove_user_with_hook(
+            "ada",
+            Removal {
+                home: true,
+                force: true,
+            },
+            || {
+                // During the hook, `/home/ada` is already staged away while DB
+                // files remain untouched. Inject a live process now.
+                assert!(!fs::exists(&db.path("/home/ada")));
+                fs::create_dir_all(&proc_dir).unwrap();
+                fs::write(
+                    &status_file,
+                    format!(
+                        "Name:\tsudo\nState:\tS (sleeping)\nUid:\t{}\t0\t0\t0\n",
+                        ada.uid
+                    ),
+                )
+                .unwrap();
+            },
+        );
+
+        assert_eq!(res, Err(Error::InUse));
+        assert_eq!(
+            (
+                fs::read_to_string(&db.path(PASSWD)).unwrap(),
+                fs::read_to_string(&db.path(SHADOW)).unwrap(),
+                fs::read_to_string(&db.path(GROUP)).unwrap(),
+            ),
+            before
+        );
+        assert_eq!(fs::read_to_string(&note).unwrap(), "precious");
+        assert_eq!(
+            fs::symlink_metadata(&db.path("/home/ada")).unwrap().mode(),
+            0o700
+        );
+        // No leftover `.removed-*` staging directory remains under `/home`.
+        let entries: Vec<String> = fs::read_dir(&db.path("/home"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["ada"]);
     }
 }

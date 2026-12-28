@@ -1094,3 +1094,116 @@ fn existing_root_owned_home_is_repaired_and_symlink_is_refused() {
         assert_eq!(outside_meta.uid(), 0);
     }
 }
+
+#[test]
+fn existing_home_with_hardlink_is_refused() {
+    let root = Root::initialised("repair-hardlink");
+    let outside = root.dir.join("outside_secret.txt");
+    fs::write(&outside, "root secret").unwrap();
+    let home = root.dir.join("home/ada");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::hard_link(&outside, home.join("trap_link")).unwrap();
+
+    let res = root.db.add_user(&NewUser {
+        uid: Some(2000),
+        ..NewUser::new("ada")
+    });
+    assert_eq!(res.err(), Some(Error::Insecure));
+    assert!(root.db.user("ada").unwrap().is_none());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "root secret");
+    if fe_ulib::process::getuid() == 0 {
+        assert_eq!(fs::symlink_metadata(&outside).unwrap().uid(), 0);
+    }
+}
+
+#[test]
+fn remove_user_in_use_leaves_database_files_unchanged() {
+    let root = Root::initialised("remove-inuse-atomic");
+    let ada = root.add("ada");
+    let _bob = root.add("bob");
+    let note = root.dir.join("home/ada/note.txt");
+    fs::write(&note, "keep").unwrap();
+
+    // Simulate a setuid-root process whose real UID is ada while effective UID is 0.
+    let fake_proc = root.dir.join("proc/777777");
+    fs::create_dir_all(&fake_proc).unwrap();
+    fs::write(
+        fake_proc.join("status"),
+        format!(
+            "Name:\tsudo\nState:\tS (sleeping)\nUid:\t{}\t0\t0\t0\n",
+            ada.uid
+        ),
+    )
+    .unwrap();
+
+    let before = (
+        root.text("etc/passwd"),
+        root.text("etc/shadow"),
+        root.text("etc/group"),
+    );
+
+    for force in [false, true] {
+        let res = root.db.remove_user("ada", Removal { home: true, force });
+        assert_eq!(res, Err(Error::InUse));
+        assert_eq!(
+            (
+                root.text("etc/passwd"),
+                root.text("etc/shadow"),
+                root.text("etc/group"),
+            ),
+            before
+        );
+        assert_eq!(fs::read_to_string(&note).unwrap(), "keep");
+    }
+
+    // A zombie process with ada's real UID must not block removal.
+    fs::write(
+        fake_proc.join("status"),
+        format!(
+            "Name:\tsudo\nState:\tZ (zombie)\nUid:\t{}\t0\t0\t0\n",
+            ada.uid
+        ),
+    )
+    .unwrap();
+    root.db
+        .remove_user(
+            "ada",
+            Removal {
+                home: true,
+                force: false,
+            },
+        )
+        .unwrap();
+    assert!(root.db.user("ada").unwrap().is_none());
+    assert!(!root.dir.join("home/ada").exists());
+}
+
+#[test]
+fn removing_home_with_readonly_subdirs_and_symlinks_succeeds() {
+    let root = Root::initialised("remove-ro-subdir");
+    let _ada = root.add("ada");
+    let outside = root.dir.join("outside.txt");
+    fs::write(&outside, "intact").unwrap();
+
+    let ro_dir = root.dir.join("home/ada/locked_dir");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::write(ro_dir.join("inner.txt"), "remove me").unwrap();
+    std::os::unix::fs::symlink(&outside, ro_dir.join("escape")).unwrap();
+    // Make the subdirectory read-only (0500) so unlinking inside requires
+    // fd-pinned fchmod(0700) before descending.
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+    root.db
+        .remove_user(
+            "ada",
+            Removal {
+                home: true,
+                force: true,
+            },
+        )
+        .unwrap();
+
+    assert!(!root.dir.join("home/ada").exists());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "intact");
+}

@@ -14,17 +14,20 @@
 //! }
 //! ```
 #![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(target_os = "none", forbid(unsafe_code))]
+#![cfg_attr(not(target_os = "none"), deny(unsafe_code))]
 #![warn(missing_docs)]
 
 extern crate alloc;
 
-#[cfg(test)]
+#[cfg(not(target_os = "none"))]
 extern crate std;
 
 mod db;
 mod error;
 mod home;
+#[cfg(not(target_os = "none"))]
+mod host_fs;
 mod journal;
 mod lock;
 mod names;
