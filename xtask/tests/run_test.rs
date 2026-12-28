@@ -118,8 +118,9 @@ fn mock_guest_helper() {
                 return;
             }
 
+            let prompt = format!("{user}@ferrite:/home/{user}$ ");
             let _ = writeln!(out, "Last login: Mon 28 Dec 2026 12:00 UTC on console");
-            let _ = write!(out, "$ ");
+            let _ = write!(out, "{prompt}");
             let _ = out.flush();
 
             let mut line = String::new();
@@ -135,6 +136,9 @@ fn mock_guest_helper() {
                     let _ = writeln!(out, "FERRITE_LOGIN_OK");
                 } else if trimmed == "echo FERRITE''_PERSIST_WRITTEN" {
                     let _ = writeln!(out, "FERRITE_PERSIST_WRITTEN");
+                } else if trimmed == "pwd && echo FERRITE''_PWD_OK" {
+                    let _ = writeln!(out, "/home/{user}");
+                    let _ = writeln!(out, "FERRITE_PWD_OK");
                 } else if trimmed == "pwd" {
                     let _ = writeln!(out, "/home/{user}");
                 } else if trimmed == "id" {
@@ -161,7 +165,7 @@ fn mock_guest_helper() {
                     let _ = out.flush();
                     break;
                 }
-                let _ = write!(out, "$ ");
+                let _ = write!(out, "{prompt}");
                 let _ = out.flush();
             }
         }
@@ -189,6 +193,75 @@ fn mock_guest_helper() {
             }
             let _ = out.flush();
             let _ = err.flush();
+        }
+        "login_broken_pwd" | "login_broken_id" | "login_slow_argon2" => {
+            let _ = writeln!(out, "[    0.001000] Ferrite 0.1.0");
+            let _ = writeln!(out, "[    0.080000] starting /bin/init");
+            let _ = write!(out, "ferrite login: ");
+            let _ = out.flush();
+
+            let mut user = String::new();
+            if reader.read_line(&mut user).unwrap_or(0) == 0 {
+                return;
+            }
+            let user = user.trim().to_string();
+            let _ = write!(out, "Password: ");
+            let _ = out.flush();
+
+            let mut pass = String::new();
+            if reader.read_line(&mut pass).unwrap_or(0) == 0 {
+                return;
+            }
+            let pass = pass.trim().to_string();
+
+            if mode == "login_slow_argon2" {
+                thread::sleep(Duration::from_millis(350));
+            }
+
+            if user != "alice" || pass != "mock-pass-42" {
+                let _ = writeln!(out, "Login incorrect");
+                let _ = out.flush();
+                thread::sleep(Duration::from_secs(2));
+                return;
+            }
+
+            let prompt = format!("{user}@ferrite:/home/{user}$ ");
+            let _ = writeln!(out, "Last login: Mon 28 Dec 2026 12:00 UTC on console");
+            let _ = write!(out, "{prompt}");
+            let _ = out.flush();
+
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                let _ = writeln!(out, "{trimmed}");
+                if trimmed == "echo FERRITE''_LOGIN_OK" {
+                    let _ = writeln!(out, "FERRITE_LOGIN_OK");
+                } else if trimmed == "pwd" || trimmed == "pwd && echo FERRITE''_PWD_OK" {
+                    if mode == "login_broken_pwd" {
+                        let _ = writeln!(out, "pwd: command failed");
+                    } else {
+                        let _ = writeln!(out, "/home/{user}");
+                        if trimmed.contains("FERRITE''_PWD_OK") {
+                            let _ = writeln!(out, "FERRITE_PWD_OK");
+                        }
+                    }
+                } else if trimmed == "id" {
+                    if mode == "login_broken_id" {
+                        let _ = writeln!(out, "id: command failed");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "uid=1000({user}) gid=1000({user}) groups=1000({user}),10(admin)"
+                        );
+                    }
+                }
+                let _ = write!(out, "{prompt}");
+                let _ = out.flush();
+            }
         }
         _ => {}
     }
@@ -870,4 +943,37 @@ fn headless_screenshot_with_timeout_exits_cleanly_and_timeout_reports_configured
     let _ = server.join();
     let _ = fs::remove_file(&sock2);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn login_sequence_does_not_false_match_prompt_on_broken_pwd_or_id() {
+    let creds = SerialCredentials {
+        user: "alice".to_string(),
+        password: "mock-pass-42".to_string(),
+    };
+
+    let mut bad_pwd = spawn_mock_guest("login_broken_pwd", None);
+    run_boot_check(&mut bad_pwd, Duration::from_secs(5)).expect("boot");
+    let pwd_res = run_login_sequence(&mut bad_pwd, &creds, Duration::from_millis(900));
+    assert!(
+        pwd_res.is_err(),
+        "run_login_sequence must fail when pwd fails instead of matching prompt slash"
+    );
+    let _ = bad_pwd.kill_and_reap();
+
+    let mut bad_id = spawn_mock_guest("login_broken_id", None);
+    run_boot_check(&mut bad_id, Duration::from_secs(5)).expect("boot");
+    let id_res = run_login_sequence(&mut bad_id, &creds, Duration::from_millis(900));
+    assert!(
+        id_res.is_err(),
+        "run_login_sequence must fail when id omits uid= instead of matching prompt username"
+    );
+    let _ = bad_id.kill_and_reap();
+
+    let mut slow = spawn_mock_guest("login_slow_argon2", None);
+    run_boot_check(&mut slow, Duration::from_secs(5)).expect("boot");
+    let detail = run_login_sequence(&mut slow, &creds, Duration::from_secs(5))
+        .expect("slow Argon2id login should succeed by waiting for prompt");
+    assert!(detail.contains("alice"));
+    let _ = slow.kill_and_reap();
 }

@@ -409,20 +409,33 @@ pub fn run_login_sequence(
         });
     }
 
-    session.send_line("pwd")?;
+    session.send_line("pwd && echo FERRITE''_PWD_OK")?;
     let rem = remaining_budget(deadline, "login")?;
-    let (idx, _) = session.wait_for_any(&["/", "kernel panic"], rem)?;
+    let (idx, captured) = session.wait_for_any(&["FERRITE_PWD_OK", "kernel panic"], rem)?;
     if idx == 1 {
         return Err(XtaskError::Process {
             program: "login".to_string(),
             reason: "kernel panic detected while running pwd".to_string(),
         });
     }
+    let saw_abs_path = captured.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with('/') && !trimmed.contains("pwd") && !trimmed.contains("$ ")
+    });
+    if !saw_abs_path {
+        return Err(XtaskError::Process {
+            program: "login".to_string(),
+            reason: format!(
+                "pwd did not print an absolute directory path: {}",
+                captured.trim()
+            ),
+        });
+    }
 
     session.send_line("id")?;
     let rem = remaining_budget(deadline, "login")?;
-    let (idx, _) = session.wait_for_any(&["uid=", &creds.user, "kernel panic"], rem)?;
-    if idx == 2 {
+    let (idx, _) = session.wait_for_any(&["uid=", "kernel panic"], rem)?;
+    if idx == 1 {
         return Err(XtaskError::Process {
             program: "login".to_string(),
             reason: "kernel panic detected while running id".to_string(),
@@ -451,9 +464,22 @@ fn authenticate_serial(
     }
 
     session.send_line(&creds.password)?;
-    // Give login and the user shell a short moment to initialize before typing.
-    let settle = remaining_budget(deadline, "login")?.min(Duration::from_millis(150));
-    thread::sleep(settle);
+    // Wait for a shell prompt or explicit authentication failure so slow Argon2id
+    // verification under TCG emulation never races command input.
+    let rem = remaining_budget(deadline, "login")?;
+    let (idx, _) = session.wait_for_any(&["$ ", "# ", "Login incorrect", "kernel panic"], rem)?;
+    if idx == 2 {
+        return Err(XtaskError::Process {
+            program: "login".to_string(),
+            reason: "serial credentials rejected (Login incorrect)".to_string(),
+        });
+    }
+    if idx == 3 {
+        return Err(XtaskError::Process {
+            program: "login".to_string(),
+            reason: "kernel panic detected during serial authentication".to_string(),
+        });
+    }
     Ok(())
 }
 
