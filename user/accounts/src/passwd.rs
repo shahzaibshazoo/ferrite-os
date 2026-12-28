@@ -1,12 +1,11 @@
 //! `passwd`: change a password.
 
-use fe_ulib::fs::File;
 use fe_ulib::prelude::*;
 use fe_users::{Error, PasswordState, Secret, Strength};
 use fe_util::args;
 
 use crate::auth;
-use crate::context::{Context, arguments};
+use crate::context::{self, Context, arguments};
 use crate::terminal::{self, Answer, Terminal};
 
 fn spec() -> args::Command {
@@ -78,9 +77,11 @@ fn change(context: &Context, args: &args::Matches) -> Result<&'static str, Strin
     let (lock, unlock, stdin) = (args.flag("lock"), args.flag("unlock"), args.flag("stdin"));
     if context.ruid != 0 {
         if caller.as_ref().is_none_or(|u| u.name != name) {
+            let _ = context::drop_privileges();
             return Err("only root may change the password of somebody else".into());
         }
         if lock || unlock || stdin {
+            let _ = context::drop_privileges();
             return Err("only root may use this option".into());
         }
     }
@@ -107,8 +108,8 @@ fn change(context: &Context, args: &args::Matches) -> Result<&'static str, Strin
         };
     }
     let new = if stdin {
-        let mut input = File::open("/dev/stdin").map_err(|e| format!("standard input: {e}"))?;
-        line(terminal::read_line(&mut input, None))?
+        let input = terminal::stdin().map_err(|e| format!("standard input: {e}"))?;
+        line(terminal::read_line(&input, None))?
     } else {
         interactive(context, &name)?
     };
@@ -125,6 +126,13 @@ pub fn main(context: &Context, args: &[String]) -> i32 {
     };
     if matches.flag("lock") && matches.flag("unlock") {
         eprintln!("{}", spec().error("--lock and --unlock exclude each other"));
+        return 2;
+    }
+    if (matches.flag("lock") || matches.flag("unlock")) && matches.flag("stdin") {
+        eprintln!(
+            "{}",
+            spec().error("--stdin cannot be combined with --lock or --unlock")
+        );
         return 2;
     }
     match change(context, &matches) {

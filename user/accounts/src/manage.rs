@@ -1,21 +1,24 @@
 //! `useradd`, `userdel` and `usermod`. Only root may use them.
 
-use fe_ulib::fs::File;
 use fe_ulib::prelude::*;
 use fe_users::{HomeStatus, NewUser, Removal, UserChange};
 use fe_util::args;
 
 use crate::context::{self, Context, arguments};
-use crate::terminal::{Answer, read_line};
+use crate::terminal::{self, Answer, read_line};
 
 /// Refuse everybody but root. The rights of the file are given up first, so
 /// that nothing later in the program can use them.
 fn only_root(context: &Context, program: &str) -> bool {
-    if context.ruid == 0 {
+    if context.ruid == 0 && context.privileged {
         return true;
     }
     if context::drop_privileges() {
-        eprintln!("{program}: only root may do this, try sudo {program}");
+        if context.ruid != 0 {
+            eprintln!("{program}: only root may do this, try sudo {program}");
+        } else {
+            eprintln!("{program}: must be owned by root and have the set-user-id bit");
+        }
     }
     false
 }
@@ -38,6 +41,7 @@ fn useradd_spec() -> args::Command {
         .option('c', "comment", "NAME", "The full name")
         .option('s', "shell", "PATH", "The login shell")
         .option('G', "groups", "LIST", "Further groups, separated by commas")
+        .option('u', "uid", "NUMBER", "User number")
         .flag('a', "admin", "Let the user run sudo")
         .flag('M', "no-create-home", "Do not make a home directory")
         .flag(
@@ -54,12 +58,19 @@ pub fn useradd(context: &Context, args: &[String]) -> i32 {
         Ok(m) => m,
         Err(code) => return code,
     };
+    let uid = match matches.parsed::<u32>("uid") {
+        Ok(uid) => uid,
+        Err(e) => {
+            eprintln!("{e}");
+            return e.exit_code();
+        }
+    };
     if !only_root(context, "useradd") {
         return 1;
     }
     let name = matches.positional(0).unwrap_or_default();
     let password = if matches.flag("password-stdin") {
-        match File::open("/dev/stdin").and_then(|mut f| read_line(&mut f, None)) {
+        match terminal::stdin().and_then(|f| read_line(&f, None)) {
             Ok(Answer::Line(line)) => Some(line),
             _ => {
                 eprintln!("useradd: no password on standard input");
@@ -75,6 +86,7 @@ pub fn useradd(context: &Context, args: &[String]) -> i32 {
     if let Some(shell) = matches.value("shell") {
         new.shell = shell;
     }
+    new.uid = uid;
     new.password = password.as_ref().map(|p| p.as_slice());
     new.admin = matches.flag("admin");
     new.groups = &groups;

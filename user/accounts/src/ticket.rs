@@ -9,7 +9,7 @@
 
 use fe_ulib::fs::File;
 use fe_ulib::prelude::*;
-use fe_ulib::{process, sys};
+use fe_ulib::{process, sys, term};
 use fe_users::state::StateDir;
 
 /// How long a ticket counts.
@@ -33,10 +33,16 @@ impl Binding {
     /// cannot be identified, and then nothing is remembered.
     pub fn current(uid: u32) -> Option<Binding> {
         let terminal = File::options().read(true).open("/dev/tty").ok()?;
+        if !term::is_terminal(&terminal) {
+            return None;
+        }
         let meta = terminal.metadata().ok()?;
         let processes = sys::processes().ok()?;
         let me = process::id() as i32;
         let session = processes.iter().find(|p| p.pid == me)?.sid;
+        if session <= 0 {
+            return None;
+        }
         let started = processes.iter().find(|p| p.pid == session)?.start_ns;
         Some(Binding {
             uid,

@@ -10,6 +10,9 @@
 #![cfg_attr(not(test), no_main)]
 #![warn(missing_docs)]
 
+#[cfg(test)]
+extern crate std;
+
 mod auth;
 mod checkpass;
 mod context;
@@ -55,7 +58,31 @@ fn open_standard_descriptors() {
     }
 }
 
-const PROGRAMS: &str = "login passwd sudo su useradd userdel usermod groups id whoami checkpass";
+/// Every command provided by this binary, in the order `--list` prints them.
+const COMMANDS: &[&str] = &[
+    "login",
+    "passwd",
+    "sudo",
+    "su",
+    "useradd",
+    "userdel",
+    "usermod",
+    "groups",
+    "id",
+    "whoami",
+    "checkpass",
+];
+
+fn print_help() {
+    println!("Usage: accounts COMMAND [ARGUMENT]...");
+    println!("Login, password, privilege and account commands.");
+    println!();
+    println!("Options:");
+    println!("  --list  Print each command name on its own line");
+    println!("  --help  Show this help");
+    println!();
+    println!("Commands: {}", COMMANDS.join(" "));
+}
 
 fn main() -> i32 {
     open_standard_descriptors();
@@ -71,9 +98,40 @@ fn main() -> i32 {
         .unwrap_or("")
         .trim_start_matches('-')
         .to_string();
-    if name == "accounts" && args.len() > 1 {
-        args.remove(0);
-        name = args[0].clone();
+    if name == "accounts" {
+        match args.get(1).map(String::as_str) {
+            Some("--list") => {
+                if !context::drop_privileges() {
+                    return 1;
+                }
+                if args.len() > 2 {
+                    eprintln!("accounts: --list takes no extra arguments");
+                    return 2;
+                }
+                for command in COMMANDS {
+                    println!("{command}");
+                }
+                return 0;
+            }
+            Some("--help") => {
+                if !context::drop_privileges() {
+                    return 1;
+                }
+                print_help();
+                return 0;
+            }
+            Some(_) => {
+                args.remove(0);
+                name = args[0].clone();
+            }
+            None => {
+                if !context::drop_privileges() {
+                    return 1;
+                }
+                eprintln!("accounts: start it as one of: {}", COMMANDS.join(" "));
+                return 2;
+            }
+        }
     }
     let args = args.get(1..).unwrap_or_default();
     let context = Context::new();
@@ -95,7 +153,7 @@ fn main() -> i32 {
                 "id" => query::id(&context, args),
                 "whoami" => query::whoami(&context, args),
                 _ => {
-                    eprintln!("accounts: start it as one of: {PROGRAMS}");
+                    eprintln!("accounts: start it as one of: {}", COMMANDS.join(" "));
                     2
                 }
             }

@@ -1,14 +1,13 @@
 //! `checkpass`: tell whether standard input holds the password of the calling
 //! user. Lock screens run as the user, who cannot read `/etc/shadow`.
 
-use fe_ulib::fs::File;
 use fe_ulib::prelude::*;
 use fe_users::Error;
 use fe_util::args;
 
 use crate::auth;
 use crate::context::{Context, arguments};
-use crate::terminal::{Answer, Terminal, read_line};
+use crate::terminal::{self, Answer, Terminal, read_line};
 
 fn spec() -> args::Command {
     args::Command::new("checkpass")
@@ -21,7 +20,7 @@ fn password() -> fe_ulib::Result<Answer> {
     if let Ok(mut terminal) = Terminal::standard() {
         return terminal.ask_secret("Password: ", None);
     }
-    read_line(&mut File::open("/dev/stdin")?, None)
+    read_line(&terminal::stdin()?, None)
 }
 
 /// Run `checkpass`.

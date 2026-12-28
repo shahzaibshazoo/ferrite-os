@@ -75,13 +75,13 @@ fn ask(context: &Context, caller: &User) -> Result<(), i32> {
     Err(1)
 }
 
-/// Make sure that the caller may do this. `Err` holds the exit code.
-fn permit(context: &Context, caller: &User, reset: bool) -> Result<(), i32> {
+/// Check whether the caller is allowed to use `sudo`. `Err` holds the exit code.
+fn authorize(context: &Context, caller: &User) -> Result<(), i32> {
     if context.ruid == 0 {
         return Ok(());
     }
     match context.db.is_admin(caller) {
-        Ok(true) => {}
+        Ok(true) => Ok(()),
         Ok(false) => {
             log(
                 context,
@@ -91,17 +91,30 @@ fn permit(context: &Context, caller: &User, reset: bool) -> Result<(), i32> {
                 "sudo: {} is not in the admin group, this has been logged",
                 caller.name
             );
-            return Err(1);
+            Err(1)
         }
         Err(e) => {
             eprintln!("sudo: cannot read the groups: {e}");
-            return Err(1);
+            Err(1)
         }
+    }
+}
+
+/// Verify the caller's password or reuse a valid ticket. `Err` holds the exit code.
+fn authenticate(context: &Context, caller: &User, reset: bool) -> Result<(), i32> {
+    if context.ruid == 0 {
+        return Ok(());
     }
     // Trouble with the tickets only means that the password is asked for.
     let tickets = Tickets::open(&context.db.path(TICKETS)).ok();
     let place = Binding::current(context.ruid);
     let memory = tickets.as_ref().zip(place.as_ref());
+    if reset
+        && let Some((tickets, place)) = memory
+        && let Err(e) = tickets.remove(place)
+    {
+        eprintln!("sudo: cannot forget the password: {e}");
+    }
     // A locked account does not keep its rights for the rest of the five
     // minutes.
     let remembered = !reset
@@ -168,6 +181,9 @@ pub fn main(context: &Context, args: &[String]) -> i32 {
         eprintln!("sudo: user number {} has no account", context.ruid);
         return 1;
     };
+    if let Err(code) = authorize(context, &caller) {
+        return code;
+    }
     let name = matches.value("user").unwrap_or("root");
     let target = match context.db.user(name) {
         Ok(Some(target)) => target,
@@ -180,7 +196,7 @@ pub fn main(context: &Context, args: &[String]) -> i32 {
             return 1;
         }
     };
-    if let Err(code) = permit(context, &caller, reset) {
+    if let Err(code) = authenticate(context, &caller, reset) {
         return code;
     }
 

@@ -31,7 +31,7 @@ impl Context {
             delay: Duration::from_secs(2),
         };
         #[cfg(not(target_os = "none"))]
-        let context = context.from_environment();
+        let context = context.with_environment();
         context
     }
 
@@ -42,7 +42,7 @@ impl Context {
     /// still opened with the rights of whoever runs the program, and a program
     /// with more rights than its caller ignores the variables.
     #[cfg(not(target_os = "none"))]
-    fn from_environment(mut self) -> Context {
+    fn with_environment(mut self) -> Context {
         use fe_ulib::env::var;
         let plain =
             process::getuid() == process::getruid() && process::getgid() == process::getrgid();
@@ -56,6 +56,23 @@ impl Context {
                 .and_then(|u| u.parse().ok())
             {
                 self.ruid = uid;
+                self.rgid = self
+                    .db
+                    .user_by_id(uid)
+                    .ok()
+                    .flatten()
+                    .map_or(uid, |u| u.gid);
+            }
+            if let Some(gid) = var("FERRITE_ACCOUNTS_GID")
+                .ok()
+                .and_then(|g| g.parse().ok())
+            {
+                self.rgid = gid;
+            }
+            if let Ok(flag) = var("FERRITE_ACCOUNTS_PRIVILEGED")
+                && matches!(flag.as_str(), "0" | "false")
+            {
+                self.privileged = false;
             }
             if let Some(ms) = var("FERRITE_ACCOUNTS_DELAY_MS")
                 .ok()
