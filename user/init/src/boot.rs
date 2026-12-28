@@ -113,6 +113,7 @@ impl EmergencyConsole {
             tty: Some(String::from(EMERGENCY_TTY)),
             nice: None,
             new_session: true,
+            controlling_tty: true,
             capture_logs: false,
         };
         match sys.spawn(&req) {
@@ -192,9 +193,13 @@ pub fn run_init(sys: &mut dyn System, opts: BootOptions) -> BootSummary {
     let setup_outcome = setup::apply_setup_conf(sys, !mounts.tmpfs_fallback, &mut init_log);
     let settings = setup::apply_system_settings(sys, &mut init_log);
 
-    // 4. Load /etc/services/*.conf and launch enabled services in dependency order.
+    // 4. Load /etc/services/*.conf and suppress console login if emergency mode is needed.
     let mut supervisor = Supervisor::new(&settings);
     supervisor.load_services(sys, &mut init_log);
+    let mut emergency_active = !setup::has_non_root_account(sys.root()) || mount_error;
+    if emergency_active {
+        supervisor.suppress_tty(EMERGENCY_TTY, sys, &mut init_log);
+    }
     supervisor.start_enabled(sys, &mut init_log);
 
     // 5. Bind the local control socket ("init").
@@ -219,7 +224,11 @@ pub fn run_init(sys: &mut dyn System, opts: BootOptions) -> BootSummary {
     // or boot failed completely (no running services and no persistent data).
     let mut emergency = EmergencyConsole::new();
     let boot_failed = mount_error || (!supervisor.has_running_services() && mounts.tmpfs_fallback);
-    if !setup::has_non_root_account(sys.root()) || boot_failed {
+    if boot_failed && !emergency_active {
+        emergency_active = true;
+        supervisor.suppress_tty(EMERGENCY_TTY, sys, &mut init_log);
+    }
+    if emergency_active {
         let reason = if boot_failed {
             "boot failed with no running services"
         } else {
@@ -229,7 +238,9 @@ pub fn run_init(sys: &mut dyn System, opts: BootOptions) -> BootSummary {
             sys.now_monotonic(),
             &format!("Entering emergency console ({reason})"),
         );
-        emergency.maybe_spawn(sys, &settings, &mut init_log);
+        if !supervisor.is_tty_busy(EMERGENCY_TTY) {
+            emergency.maybe_spawn(sys, &settings, &mut init_log);
+        }
     }
 
     // 7. Main event loop: poll control socket + service log pipes, reap orphans, enforce backoff.
@@ -244,8 +255,21 @@ pub fn run_init(sys: &mut dyn System, opts: BootOptions) -> BootSummary {
             emergency.pid = None;
             emergency.next_spawn_at = Some(sys.now_monotonic() + EMERGENCY_RESPAWN_DELAY);
         }
-        if emergency.started_count > 0 && !setup::has_non_root_account(sys.root()) {
-            emergency.maybe_spawn(sys, &settings, &mut init_log);
+        if emergency_active {
+            let still_needs_emergency = boot_failed || !setup::has_non_root_account(sys.root());
+            if still_needs_emergency {
+                if !supervisor.is_tty_busy(EMERGENCY_TTY) {
+                    emergency.maybe_spawn(sys, &settings, &mut init_log);
+                }
+            } else if emergency.pid.is_none() {
+                emergency_active = false;
+                emergency.next_spawn_at = None;
+                init_log.info(
+                    sys.now_monotonic(),
+                    &format!("Emergency console exited, resuming tty services on {EMERGENCY_TTY}"),
+                );
+                supervisor.release_tty(EMERGENCY_TTY, sys, &mut init_log);
+            }
         }
 
         if let Some(server) = control.as_mut()
@@ -264,7 +288,11 @@ pub fn run_init(sys: &mut dyn System, opts: BootOptions) -> BootSummary {
         }
         supervisor.collect_poll_fds(&mut poll_buf);
 
-        let wait = supervisor.next_wakeup(sys.now_monotonic());
+        let now = sys.now_monotonic();
+        let mut wait = supervisor.next_wakeup(now);
+        if emergency_active && let Some(at) = emergency.next_spawn_at {
+            wait = wait.min(at.saturating_sub(now));
+        }
         match sys.poll_fds(&mut poll_buf, Some(wait)) {
             Ok(_) | Err(Errno::EINTR) => {}
             Err(e) => {
@@ -582,5 +610,52 @@ mod tests {
         );
         assert_eq!(summary.power_action, Some(Power::Reboot));
         assert_eq!(sys.power_calls, [Power::Reboot]);
+    }
+
+    #[test]
+    fn emergency_shell_suppresses_serial_login_and_claims_controlling_tty() {
+        let mut sys = MockSystem::new("boot_emerg_exclusive");
+        sys.realtime = SystemTime::from_unix_nanos(1_760_000_000 * 1_000_000_000);
+        sys.add_device(
+            "blk0p2",
+            Duration::ZERO,
+            MockSystem::make_ext2_image("FERRITE_DATA"),
+        );
+        fs::write(
+            &sys.resolve("/usr/share/defaults/etc/services/serial-login.conf"),
+            "exec = /bin/login\nuser = root\ntty = /dev/console\nrestart = always\nenabled = true\n",
+        )
+        .unwrap();
+        sys.pending_signals.push_back(SIGUSR2);
+
+        let opts = BootOptions {
+            mount: MountOptions {
+                wait_limit: Duration::from_secs(1),
+                poll_step: Duration::from_millis(10),
+            },
+            socket_name: format!("init-boot-emerg-excl-{}", process::id()),
+            console_log: false,
+            run_forever: false,
+        };
+        let summary = run_init(&mut sys, opts);
+
+        assert!(summary.emergency_shell_started);
+        let emerg_req = sys
+            .spawn_log
+            .iter()
+            .find(|r| r.program == EMERGENCY_SHELL && r.tty.as_deref() == Some(EMERGENCY_TTY))
+            .expect("emergency shell spawned on /dev/console");
+        assert!(
+            emerg_req.new_session,
+            "emergency shell must start a new session"
+        );
+        assert!(
+            emerg_req.controlling_tty,
+            "emergency shell must claim /dev/console as its controlling terminal"
+        );
+        assert!(
+            !sys.spawn_log.iter().any(|r| r.program == "/bin/login"),
+            "serial-login must not be spawned on /dev/console while emergency shell is active"
+        );
     }
 }

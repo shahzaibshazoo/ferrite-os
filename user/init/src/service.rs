@@ -1,6 +1,6 @@
 //! Service configuration parsing, dependency-ordered supervision, backoff, and shutdown.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -34,6 +34,8 @@ pub const HEALTHY_UPTIME: Duration = Duration::from_secs(60);
 pub const MAX_RAPID_CRASHES: u32 = 5;
 /// Backoff delays (in seconds) applied on consecutive rapid crashes.
 const BACKOFF_SECS: &[u64] = &[1, 2, 4, 8, 16, 30];
+/// Short pause before respawning a tty login service after a clean logout.
+const TTY_CLEAN_RESTART_DELAY: Duration = Duration::from_millis(200);
 
 /// Restart policy configured in a service `.conf` file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -249,6 +251,9 @@ struct ServiceEntry {
     kill_deadline: Option<Duration>,
     kill_sent: bool,
     stop_then_restart: bool,
+    restart_seqeration: u64,
+    pending_restart_seq: Option<u64>,
+    last_restart_result: Option<(u64, core::result::Result<(), String>)>,
     boot_attempted: bool,
     last_exit: Option<String>,
     log_pipe: Option<PipeReader>,
@@ -275,6 +280,9 @@ impl ServiceEntry {
             kill_deadline: None,
             kill_sent: false,
             stop_then_restart: false,
+            restart_seqeration: 0,
+            pending_restart_seq: None,
+            last_restart_result: None,
             boot_attempted: false,
             last_exit: None,
             log_pipe: None,
@@ -324,6 +332,7 @@ pub struct Supervisor {
     base_env: BTreeMap<String, String>,
     log_limit: u64,
     shutting_down: bool,
+    suppressed_ttys: BTreeSet<String>,
     /// Number of non-service orphan processes reaped by init.
     pub orphans_reaped: u64,
 }
@@ -345,6 +354,7 @@ impl Supervisor {
             base_env,
             log_limit,
             shutting_down: false,
+            suppressed_ttys: BTreeSet::new(),
             orphans_reaped: 0,
         }
     }
@@ -489,6 +499,14 @@ impl Supervisor {
             if !entry.config.enabled || entry.boot_attempted {
                 continue;
             }
+            if entry
+                .config
+                .tty
+                .as_deref()
+                .is_some_and(|t| self.suppressed_ttys.contains(t))
+            {
+                continue;
+            }
             if entry.state != ServiceState::Stopped {
                 continue;
             }
@@ -529,6 +547,73 @@ impl Supervisor {
     /// Returns true when any service has an active child process.
     pub fn has_running_services(&self) -> bool {
         self.services.values().any(|s| s.pid.is_some())
+    }
+
+    /// Suppresses all services bound to `tty`, stopping any currently active process on it.
+    pub fn suppress_tty(&mut self, tty: &str, sys: &mut dyn System, log: &mut InitLog) {
+        self.suppressed_ttys.insert(String::from(tty));
+        let affected: Vec<String> = self
+            .services
+            .iter()
+            .filter(|(_, entry)| entry.config.tty.as_deref() == Some(tty))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in affected {
+            if let Some(entry) = self.services.get_mut(&name) {
+                entry.next_restart_at = None;
+                if entry.pid.is_none() && entry.state == ServiceState::Backoff {
+                    entry.state = if entry.config.enabled {
+                        ServiceState::Stopped
+                    } else {
+                        ServiceState::Disabled
+                    };
+                }
+            }
+            if self.services.get(&name).is_some_and(|e| e.pid.is_some()) {
+                let _ = self.stop_service(sys, &name, log);
+            }
+        }
+    }
+
+    /// Releases a previously suppressed `tty` and starts any enabled service attached to it.
+    pub fn release_tty(&mut self, tty: &str, sys: &mut dyn System, log: &mut InitLog) {
+        self.suppressed_ttys.remove(tty);
+        if self.shutting_down {
+            return;
+        }
+        let to_start: Vec<String> = self
+            .services
+            .iter()
+            .filter(|(_, entry)| {
+                entry.config.tty.as_deref() == Some(tty)
+                    && entry.config.enabled
+                    && entry.pid.is_none()
+                    && matches!(entry.state, ServiceState::Stopped | ServiceState::Backoff)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in to_start {
+            if let Some(entry) = self.services.get_mut(&name) {
+                entry.boot_attempted = true;
+                entry.next_restart_at = None;
+            }
+            let _ = self.spawn_service(sys, &name, log, false);
+        }
+    }
+
+    /// Returns true if any supervised service still holds an active process on `tty`.
+    pub fn is_tty_busy(&self, tty: &str) -> bool {
+        self.services
+            .values()
+            .any(|s| s.config.tty.as_deref() == Some(tty) && s.pid.is_some())
+    }
+
+    /// Returns the outcome of an asynchronous restart for generation `seq`, if completed.
+    pub fn restart_result(&self, name: &str, seq: u64) -> Option<core::result::Result<(), String>> {
+        self.services
+            .get(name)
+            .and_then(|entry| entry.last_restart_result.as_ref())
+            .and_then(|(recorded_seq, res)| (*recorded_seq == seq).then(|| res.clone()))
     }
 
     /// Formats `list` output lines (`name state pid restarts uptime`).
@@ -629,6 +714,9 @@ impl Supervisor {
         entry.rapid_crashes = 0;
         entry.next_restart_at = None;
         entry.stop_then_restart = false;
+        if let Some(seq) = entry.pending_restart_seq.take() {
+            entry.last_restart_result = Some((seq, Err(String::from("restart cancelled by stop"))));
+        }
         self.spawn_service(sys, name, log, false)
     }
 
@@ -687,13 +775,14 @@ impl Supervisor {
 
     /// Restarts a service: if running, stops it cleanly and spawns again once it exits.
     ///
-    /// Returns `Ok(true)` when waiting for the running process to stop before restart.
+    /// Returns `Ok(Some(seq))` when waiting for the running process to stop before restart,
+    /// where `seq` identifies the restart attempt for [`Self::restart_result`].
     pub fn restart_service(
         &mut self,
         sys: &mut dyn System,
         name: &str,
         log: &mut InitLog,
-    ) -> core::result::Result<bool, String> {
+    ) -> core::result::Result<Option<u64>, String> {
         if self.shutting_down {
             return Err(String::from("system is shutting down"));
         }
@@ -703,14 +792,18 @@ impl Supervisor {
         if self.services[name].pid.is_some() {
             let stopping = self.stop_service(sys, name, log)?;
             if stopping {
+                let mut seq = 0;
                 if let Some(entry) = self.services.get_mut(name) {
+                    entry.restart_seqeration = entry.restart_seqeration.saturating_add(1);
+                    seq = entry.restart_seqeration;
                     entry.stop_then_restart = true;
+                    entry.pending_restart_seq = Some(seq);
                 }
-                return Ok(true);
+                return Ok(Some(seq));
             }
         }
         self.start_service(sys, name, log)?;
-        Ok(false)
+        Ok(None)
     }
 
     /// Persists `enabled = true` in `/etc/services/<name>.conf`.
@@ -780,6 +873,13 @@ impl Supervisor {
             Some(entry) => entry.config.clone(),
             None => return Err(format!("no such service '{name}'")),
         };
+        if let Some(tty) = config.tty.as_deref()
+            && self.suppressed_ttys.contains(tty)
+        {
+            return Err(format!(
+                "terminal '{tty}' is reserved for emergency console"
+            ));
+        }
 
         let ResolvedUser {
             uid,
@@ -816,6 +916,7 @@ impl Supervisor {
             tty: config.tty.clone(),
             nice: config.nice,
             new_session: is_tty,
+            controlling_tty: false,
             capture_logs: !is_tty,
         };
 
@@ -917,6 +1018,7 @@ impl Supervisor {
         };
 
         let mut restart_now = false;
+        let mut restart_seq = None;
         if let Some(entry) = self.services.get_mut(&name) {
             entry.drain_pipe();
             entry.log_pipe = None;
@@ -932,25 +1034,41 @@ impl Supervisor {
 
             if entry.state == ServiceState::Stopping || self.shutting_down {
                 restart_now = entry.stop_then_restart && !self.shutting_down;
+                restart_seq = entry.pending_restart_seq.take();
                 entry.stop_then_restart = false;
                 entry.state = if entry.config.enabled {
                     ServiceState::Stopped
                 } else {
                     ServiceState::Disabled
                 };
+                if !restart_now && let Some(seq) = restart_seq.take() {
+                    let reason = if self.shutting_down {
+                        String::from("system is shutting down")
+                    } else {
+                        String::from("restart aborted")
+                    };
+                    entry.last_restart_result = Some((seq, Err(reason)));
+                }
                 log.info(
                     now,
                     &format!("Service '{name}' stopped ({})", format_wait_status(status)),
                 );
             } else {
+                let is_tty = entry.config.tty.is_some();
+                let suppressed = entry
+                    .config
+                    .tty
+                    .as_deref()
+                    .is_some_and(|t| self.suppressed_ttys.contains(t));
                 let clean = matches!(status, WaitStatus::Exited(0));
-                let should_restart = match entry.config.restart {
-                    RestartPolicy::Always => true,
-                    RestartPolicy::OnFailure => !clean,
-                    RestartPolicy::Never => false,
-                };
+                let should_restart = !suppressed
+                    && match entry.config.restart {
+                        RestartPolicy::Always => true,
+                        RestartPolicy::OnFailure => !clean,
+                        RestartPolicy::Never => false,
+                    };
                 if !should_restart {
-                    entry.state = if clean {
+                    entry.state = if clean || suppressed {
                         if entry.config.enabled {
                             ServiceState::Stopped
                         } else {
@@ -966,6 +1084,40 @@ impl Supervisor {
                             format_wait_status(status)
                         ),
                     );
+                } else if is_tty {
+                    // Terminal login services must never give up after short sessions.
+                    if clean {
+                        entry.rapid_crashes = 0;
+                        entry.state = ServiceState::Backoff;
+                        entry.next_restart_at = Some(now + TTY_CLEAN_RESTART_DELAY);
+                        log.info(
+                            now,
+                            &format!(
+                                "Service '{name}' exited ({}), restarting tty session",
+                                format_wait_status(status)
+                            ),
+                        );
+                    } else {
+                        if ran_for >= HEALTHY_UPTIME {
+                            entry.rapid_crashes = 0;
+                        }
+                        let idx = usize::try_from(entry.rapid_crashes)
+                            .unwrap_or(BACKOFF_SECS.len() - 1)
+                            .min(BACKOFF_SECS.len() - 1);
+                        let delay = Duration::from_secs(BACKOFF_SECS[idx]);
+                        entry.rapid_crashes = entry.rapid_crashes.saturating_add(1);
+                        entry.state = ServiceState::Backoff;
+                        entry.next_restart_at = Some(now + delay);
+                        log.warn(
+                            now,
+                            &format!(
+                                "Service '{name}' exited ({}), restarting tty service in {}s (attempt {})",
+                                format_wait_status(status),
+                                delay.as_secs(),
+                                entry.rapid_crashes
+                            ),
+                        );
+                    }
                 } else {
                     if ran_for >= HEALTHY_UPTIME {
                         entry.rapid_crashes = 0;
@@ -1007,7 +1159,12 @@ impl Supervisor {
             if let Some(entry) = self.services.get_mut(&name) {
                 entry.rapid_crashes = 0;
             }
-            let _ = self.spawn_service(sys, &name, log, true);
+            let result = self.spawn_service(sys, &name, log, true);
+            if let Some(seq) = restart_seq
+                && let Some(entry) = self.services.get_mut(&name)
+            {
+                entry.last_restart_result = Some((seq, result));
+            }
         }
     }
 
@@ -1047,6 +1204,11 @@ impl Supervisor {
 
             if !self.shutting_down
                 && entry.state == ServiceState::Backoff
+                && !entry
+                    .config
+                    .tty
+                    .as_deref()
+                    .is_some_and(|t| self.suppressed_ttys.contains(t))
                 && let Some(at) = entry.next_restart_at
                 && now >= at
             {
@@ -1054,6 +1216,7 @@ impl Supervisor {
             }
         }
 
+        let mut post_kill_restarts: Vec<(String, Option<u64>)> = Vec::new();
         for (name, pid) in to_kill {
             let res = sys.kill(pid, SIGKILL);
             if let Some(entry) = self.services.get_mut(&name) {
@@ -1067,12 +1230,32 @@ impl Supervisor {
                     } else {
                         ServiceState::Disabled
                     };
+                    if entry.stop_then_restart && !self.shutting_down {
+                        entry.stop_then_restart = false;
+                        let seq = entry.pending_restart_seq.take();
+                        post_kill_restarts.push((name.clone(), seq));
+                    } else if let Some(seq) = entry.pending_restart_seq.take() {
+                        entry.last_restart_result =
+                            Some((seq, Err(String::from("restart aborted"))));
+                    }
                 }
             }
             log.warn(
                 now,
                 &format!("Service '{name}' (pid {pid}) did not exit after 5s, sent SIGKILL"),
             );
+        }
+
+        for (name, seq) in post_kill_restarts {
+            if let Some(entry) = self.services.get_mut(&name) {
+                entry.rapid_crashes = 0;
+            }
+            let result = self.spawn_service(sys, &name, log, true);
+            if let Some(seq) = seq
+                && let Some(entry) = self.services.get_mut(&name)
+            {
+                entry.last_restart_result = Some((seq, result));
+            }
         }
 
         for name in to_abandon {
@@ -1084,6 +1267,11 @@ impl Supervisor {
                 entry.stop_deadline = None;
                 entry.kill_deadline = None;
                 entry.kill_sent = false;
+                entry.stop_then_restart = false;
+                if let Some(seq) = entry.pending_restart_seq.take() {
+                    entry.last_restart_result =
+                        Some((seq, Err(String::from("service did not stop cleanly"))));
+                }
                 entry.state = ServiceState::Stopped;
             }
         }
@@ -1365,6 +1553,104 @@ mod tests {
         sys.sleep(Duration::from_secs(1));
         sup.tick(&mut sys, &mut log);
         assert_eq!(sup.state("flaky"), Some(ServiceState::Running));
+    }
+
+    #[test]
+    fn tty_service_never_hits_crash_limit_on_repeated_short_sessions() {
+        let mut sys = MockSystem::new("svc_tty_nolimit");
+        let mut log = InitLog::new(false);
+        write_service(
+            &sys,
+            "serial-login",
+            "exec = /bin/login\ntty = /dev/console\nrestart = always\n",
+        );
+        sys.script_program(
+            "/bin/login",
+            MockProcBehavior {
+                exit_after: Some(Duration::from_millis(100)),
+                exit_status: WaitStatus::Exited(0),
+                ignore_sigterm: false,
+            },
+        );
+
+        let mut sup = Supervisor::new(&SystemSettings::default());
+        sup.load_services(&sys, &mut log);
+        sup.start_enabled(&mut sys, &mut log);
+        assert_eq!(sup.state("serial-login"), Some(ServiceState::Running));
+
+        // 10 consecutive short clean logouts must never mark the tty service failed.
+        for cycle in 0..10 {
+            sys.sleep(Duration::from_millis(150));
+            sup.tick(&mut sys, &mut log);
+            assert_ne!(
+                sup.state("serial-login"),
+                Some(ServiceState::Failed),
+                "tty service failed after clean short session {cycle}"
+            );
+            sys.sleep(Duration::from_secs(1));
+            sup.tick(&mut sys, &mut log);
+            assert_eq!(
+                sup.state("serial-login"),
+                Some(ServiceState::Running),
+                "tty service did not restart after clean short session {cycle}"
+            );
+        }
+
+        // 8 consecutive rapid crashes must still back off without ever entering Failed.
+        sys.scripted.clear();
+        sys.script_program(
+            "/bin/login",
+            MockProcBehavior {
+                exit_after: Some(Duration::from_millis(100)),
+                exit_status: WaitStatus::Exited(1),
+                ignore_sigterm: false,
+            },
+        );
+        for cycle in 0..8 {
+            sys.sleep(Duration::from_millis(150));
+            sup.tick(&mut sys, &mut log);
+            assert_eq!(
+                sup.state("serial-login"),
+                Some(ServiceState::Backoff),
+                "tty service must back off rather than fail on rapid crash {cycle}"
+            );
+            sys.sleep(Duration::from_secs(31));
+            sup.tick(&mut sys, &mut log);
+            assert_eq!(
+                sup.state("serial-login"),
+                Some(ServiceState::Running),
+                "tty service did not recover after backoff on crash {cycle}"
+            );
+        }
+    }
+
+    #[test]
+    fn suppress_and_release_tty_coordinates_console_exclusivity() {
+        let mut sys = MockSystem::new("svc_tty_suppress");
+        let mut log = InitLog::new(false);
+        write_service(
+            &sys,
+            "serial-login",
+            "exec = /bin/login\ntty = /dev/console\nrestart = always\n",
+        );
+        write_service(&sys, "netd", "exec = /bin/netd\nrestart = always\n");
+
+        let mut sup = Supervisor::new(&SystemSettings::default());
+        sup.load_services(&sys, &mut log);
+        sup.suppress_tty("/dev/console", &mut sys, &mut log);
+        sup.start_enabled(&mut sys, &mut log);
+
+        assert_eq!(sup.state("netd"), Some(ServiceState::Running));
+        assert_eq!(sup.state("serial-login"), Some(ServiceState::Stopped));
+        assert!(!sup.is_tty_busy("/dev/console"));
+        assert!(
+            sup.start_service(&mut sys, "serial-login", &mut log)
+                .is_err()
+        );
+
+        sup.release_tty("/dev/console", &mut sys, &mut log);
+        assert_eq!(sup.state("serial-login"), Some(ServiceState::Running));
+        assert!(sup.is_tty_busy("/dev/console"));
     }
 
     #[test]

@@ -38,6 +38,8 @@ pub struct SpawnRequest {
     pub nice: Option<i32>,
     /// Start the child in its own session without claiming a controlling tty.
     pub new_session: bool,
+    /// Claim the opened tty (fd 0) as the child session's controlling terminal.
+    pub controlling_tty: bool,
     /// Capture stdout and stderr through a pipe for rotating service logs.
     pub capture_logs: bool,
 }
@@ -184,11 +186,17 @@ impl RealSystem {
                 path::join(root, tty_path.trim_start_matches('/'))
             };
             let tty_in = File::options().read(true).write(true).open(&resolved)?;
+            // Reset terminal modes to sane cooked defaults before each login or shell start.
+            let _ = fe_ulib::term::set_attributes(&tty_in, &fe_ulib::term::Termios::default());
             let tty_out = tty_in.try_clone()?;
             let tty_err = tty_in.try_clone()?;
             cmd.stdin(tty_in);
             cmd.stdout(tty_out);
             cmd.stderr(tty_err);
+            if req.controlling_tty {
+                cmd.controlling_terminal(0);
+                cmd.foreground(true);
+            }
         } else if req.capture_logs {
             let (reader, writer) = io::pipe()?;
             let writer_err = writer.try_clone()?;
@@ -806,5 +814,54 @@ pub mod mock {
         fn take_signal(&mut self) -> Option<i32> {
             self.pending_signals.pop_front()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fe_ulib::poll::AsFd;
+    use fe_ulib::process;
+    use fe_ulib::term::{self, Pty, Termios};
+
+    #[test]
+    fn spawn_real_resets_tty_modes_to_cooked_defaults_and_sets_ctty() {
+        let _guard = crate::service::test_lock::RealProcGuard::acquire();
+        let pty = Pty::open().expect("open pty");
+        term::set_attributes(&pty.slave, &Termios::raw()).expect("set raw mode");
+        assert_eq!(term::attributes(&pty.slave).unwrap(), Termios::raw());
+
+        let slave_path = fs::read_link(&format!("/proc/self/fd/{}", pty.slave.as_raw_fd()))
+            .expect("resolve pty slave path");
+
+        let req = SpawnRequest {
+            program: String::from("/bin/sh"),
+            args: alloc::vec![
+                String::from("-c"),
+                String::from("exec < /dev/tty >/dev/tty 2>&1"),
+            ],
+            env: BTreeMap::new(),
+            uid: None,
+            gid: None,
+            tty: Some(slave_path),
+            nice: None,
+            new_session: true,
+            controlling_tty: true,
+            capture_logs: false,
+        };
+        let spawned = RealSystem::spawn_real("/", &req).expect("spawn on pty");
+        let (_, status) = process::waitpid(spawned.pid as i32, 0)
+            .expect("wait child")
+            .expect("child exited");
+        assert_eq!(
+            status.status(),
+            WaitStatus::Exited(0),
+            "child with controlling_tty=true must be able to open /dev/tty read-write"
+        );
+        assert_eq!(
+            term::attributes(&pty.slave).unwrap(),
+            Termios::default(),
+            "tty modes must be reset to cooked defaults before spawning"
+        );
     }
 }

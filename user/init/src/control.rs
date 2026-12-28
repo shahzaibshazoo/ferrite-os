@@ -53,13 +53,21 @@ pub enum DispatchOutcome {
     WaitStop {
         /// Service currently in the `Stopping` state.
         service: String,
+        /// Optional restart generation to report spawn failures after stop.
+        restart_seq: Option<u64>,
     },
 }
 
 enum ClientPhase {
     Reading,
-    WaitingStop { service: String },
-    Writing { data: Vec<u8>, offset: usize },
+    WaitingStop {
+        service: String,
+        restart_seq: Option<u64>,
+    },
+    Writing {
+        data: Vec<u8>,
+        offset: usize,
+    },
 }
 
 struct ClientConn {
@@ -193,10 +201,15 @@ impl ControlServer {
                                             offset: 0,
                                         };
                                     }
-                                    DispatchOutcome::WaitStop { service } => {
+                                    DispatchOutcome::WaitStop {
+                                        service,
+                                        restart_seq,
+                                    } => {
                                         self.clients[idx].deadline = now + Duration::from_secs(10);
-                                        self.clients[idx].phase =
-                                            ClientPhase::WaitingStop { service };
+                                        self.clients[idx].phase = ClientPhase::WaitingStop {
+                                            service,
+                                            restart_seq,
+                                        };
                                     }
                                 }
                             } else if eof {
@@ -204,12 +217,21 @@ impl ControlServer {
                             }
                         }
                     }
-                    ClientPhase::WaitingStop { service } => {
+                    ClientPhase::WaitingStop {
+                        service,
+                        restart_seq,
+                    } => {
                         if !sup.is_stopping(service) {
-                            self.clients[idx].phase = ClientPhase::Writing {
-                                data: b"ok\n".to_vec(),
-                                offset: 0,
+                            let data = if let Some(seq) = *restart_seq {
+                                match sup.restart_result(service, seq) {
+                                    Some(Ok(())) => b"ok\n".to_vec(),
+                                    Some(Err(reason)) => format_error(&reason),
+                                    None => format_error("service failed to restart"),
+                                }
+                            } else {
+                                b"ok\n".to_vec()
                             };
+                            self.clients[idx].phase = ClientPhase::Writing { data, offset: 0 };
                         }
                     }
                     ClientPhase::Writing { .. } => {}
@@ -333,15 +355,17 @@ pub fn dispatch_command(
                 "stop" => match sup.stop_service(sys, name, log) {
                     Ok(true) => DispatchOutcome::WaitStop {
                         service: String::from(name),
+                        restart_seq: None,
                     },
                     Ok(false) => reply_ok(&[]),
                     Err(e) => reply_err(&e),
                 },
                 "restart" => match sup.restart_service(sys, name, log) {
-                    Ok(true) => DispatchOutcome::WaitStop {
+                    Ok(Some(seq)) => DispatchOutcome::WaitStop {
                         service: String::from(name),
+                        restart_seq: Some(seq),
                     },
-                    Ok(false) => reply_ok(&[]),
+                    Ok(None) => reply_ok(&[]),
                     Err(e) => reply_err(&e),
                 },
                 "enable" => match sup.enable_service(sys, name, log) {
@@ -529,6 +553,71 @@ mod tests {
                 action: ControlAction::Power(Power::Off),
             }
         );
+    }
+
+    #[test]
+    fn restart_reports_error_when_post_stop_spawn_fails() {
+        let mut sys = MockSystem::new("ctrl_restart_fail");
+        let mut log = InitLog::new(false);
+        fs::create_dir_all(&sys.resolve("/etc")).unwrap();
+        fs::create_dir_all(&sys.resolve("/home")).unwrap();
+        fs::create_dir_all(&sys.resolve(SERVICES_DIR)).unwrap();
+        fs::write(
+            &sys.resolve("/etc/services/demo.conf"),
+            "exec = /bin/demo\nrestart = on-failure\n",
+        )
+        .unwrap();
+        let db = Database::at(sys.root());
+        db.init().unwrap();
+        let cur_uid = process::getuid();
+        if cur_uid != 0 {
+            let mut req = NewUser::new("tester");
+            req.uid = Some(cur_uid);
+            req.create_home = false;
+            req.admin = true;
+            db.add_user(&req).unwrap();
+        }
+
+        let mut sup = Supervisor::new(&SystemSettings::default());
+        sup.load_services(&sys, &mut log);
+        sup.start_enabled(&mut sys, &mut log);
+        assert_eq!(sup.state("demo"), Some(ServiceState::Running));
+
+        // Break subsequent spawns so restart's post-stop start fails.
+        sys.fail_spawns
+            .insert(String::from("/bin/demo"), Errno::ENOENT);
+
+        let sock_name = format!("init-ctrl-restart-fail-{}", process::id());
+        let mut server = ControlServer::bind(&sock_name).unwrap();
+        let mut client = LocalStream::connect(&sock_name).unwrap();
+        client.set_nonblocking(true).unwrap();
+        client.write_all(b"restart demo\n").unwrap();
+
+        let mut reply = Vec::new();
+        let mut buf = [0u8; 512];
+        for _ in 0..20 {
+            let _ = server.serve(&mut sup, &mut sys, &mut log);
+            sys.sleep(Duration::from_millis(50));
+            sup.tick(&mut sys, &mut log);
+            let _ = server.serve(&mut sup, &mut sys, &mut log);
+            loop {
+                match client.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => reply.extend_from_slice(&buf[..n]),
+                    Err(Errno::EAGAIN | Errno::EINTR) => break,
+                    Err(_) => break,
+                }
+            }
+            if !reply.is_empty() {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            text.starts_with("error "),
+            "restart must return an error when respawn fails, got: {text:?}"
+        );
+        assert_eq!(sup.state("demo"), Some(ServiceState::Failed));
     }
 
     #[test]
