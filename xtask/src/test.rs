@@ -488,6 +488,73 @@ where
     Ok(format!("verified {persist_path} survived clean restart"))
 }
 
+/// Waits for early kernel output, checks for panics during settle, captures a QMP screenshot and validates it.
+pub fn run_screenshot_sequence(
+    session: &mut QemuSession,
+    shot_path: &Path,
+    settle_delay: Duration,
+    timeout: Duration,
+) -> Result<(u32, u32, usize), XtaskError> {
+    let deadline = Instant::now() + timeout;
+
+    let rem = remaining_budget(deadline, "screenshot")?;
+    let (idx, _) = session.wait_for_any(&["Ferrite ", "kernel panic"], rem)?;
+    if idx == 1 {
+        return Err(XtaskError::Process {
+            program: "screenshot".to_string(),
+            reason: "kernel panic detected before screenshot capture".to_string(),
+        });
+    }
+
+    let settle = remaining_budget(deadline, "screenshot")?.min(settle_delay);
+    let settle_until = Instant::now() + settle;
+    while Instant::now() < settle_until {
+        if session.serial_log().contains("kernel panic") {
+            return Err(XtaskError::Process {
+                program: "screenshot".to_string(),
+                reason: "kernel panic detected during screenshot settle wait".to_string(),
+            });
+        }
+        if let Some(status) = session.try_wait()? {
+            if session.serial_log().contains("kernel panic") {
+                return Err(XtaskError::Process {
+                    program: "screenshot".to_string(),
+                    reason: "kernel panic detected during screenshot settle wait".to_string(),
+                });
+            }
+            return Err(XtaskError::Process {
+                program: "screenshot".to_string(),
+                reason: format!(
+                    "emulator exited with {status} before screenshot capture (stderr: {})",
+                    session.stderr_log().trim()
+                ),
+            });
+        }
+        let step = settle_until
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(25));
+        if !step.is_zero() {
+            thread::sleep(step);
+        }
+    }
+
+    if session.serial_log().contains("kernel panic") {
+        return Err(XtaskError::Process {
+            program: "screenshot".to_string(),
+            reason: "kernel panic detected before QMP screenshot capture".to_string(),
+        });
+    }
+
+    let rem = remaining_budget(deadline, "screenshot")?;
+    let mut qmp = session.connect_qmp(rem)?;
+    let rem = remaining_budget(deadline, "screenshot")?;
+    qmp.screendump(shot_path, rem)?;
+    let bytes =
+        fs::read(shot_path).map_err(|e| XtaskError::io(shot_path.display().to_string(), e))?;
+    let (width, height) = validate_screenshot_bytes(&bytes)?;
+    Ok((width, height, bytes.len()))
+}
+
 /// Polls `127.0.0.1:<port>` until an SSH server sends its `SSH-2.0-` banner.
 pub fn wait_for_ssh_banner(port: u16, timeout: Duration) -> Result<String, XtaskError> {
     let deadline = Instant::now() + timeout;
@@ -1248,41 +1315,24 @@ impl<'a> LiveTestContext<'a> {
     }
 
     fn test_screenshot(&self, timeout: Duration) -> Result<(TestStatus, String), XtaskError> {
-        let deadline = Instant::now() + timeout;
         let qmp_sock = unique_qmp_socket_path(&self.run_dir, "shot")?;
         let disk = self.copy_optional_disk_for_test("screenshot")?;
         let cfg = self.base_launch_config(disk, 0, Some(qmp_sock));
         let log_path = self.run_dir.join("screenshot-serial.log");
         let mut session = QemuSession::spawn_qemu(&cfg, Some(&log_path), false, true)?;
-
-        let rem = remaining_budget(deadline, "screenshot")?;
-        let (idx, _) = session.wait_for_any(&["Ferrite ", "kernel panic"], rem)?;
-        if idx == 1 {
-            return Err(XtaskError::Process {
-                program: "screenshot".to_string(),
-                reason: "kernel panic detected before screenshot capture".to_string(),
-            });
-        }
-
-        let settle = remaining_budget(deadline, "screenshot")?.min(Duration::from_millis(500));
-        thread::sleep(settle);
-
-        let rem = remaining_budget(deadline, "screenshot")?;
-        let mut qmp = session.connect_qmp(rem)?;
         let shot_path = self.run_dir.join("screenshot.png");
-        let rem = remaining_budget(deadline, "screenshot")?;
-        qmp.screendump(&shot_path, rem)?;
-        let bytes =
-            fs::read(&shot_path).map_err(|e| XtaskError::io(shot_path.display().to_string(), e))?;
-        let (width, height) = validate_screenshot_bytes(&bytes)?;
+
+        let (width, height, byte_len) = run_screenshot_sequence(
+            &mut session,
+            &shot_path,
+            Duration::from_millis(500),
+            timeout,
+        )?;
         let _ = session.shutdown_or_kill(Duration::from_secs(2));
 
         Ok((
             TestStatus::Pass,
-            format!(
-                "captured valid {width}x{height} PNG ({} bytes)",
-                bytes.len()
-            ),
+            format!("captured valid {width}x{height} PNG ({byte_len} bytes)"),
         ))
     }
 }

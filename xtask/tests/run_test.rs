@@ -27,7 +27,7 @@ use xtask::run::{
 };
 use xtask::test::{
     SerialCredentials, format_test_list, run_boot_check, run_login_sequence, run_persist_sequence,
-    wait_for_ssh_banner,
+    run_screenshot_sequence, wait_for_ssh_banner,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -163,6 +163,20 @@ fn mock_guest_helper() {
                 let _ = write!(out, "$ ");
                 let _ = out.flush();
             }
+        }
+        "early_exit" => {
+            let _ = writeln!(out, "[    0.001000] Ferrite early boot failure");
+            let _ = out.flush();
+            let _ = writeln!(std::io::stderr(), "qemu-mock: fatal config error");
+            std::process::exit(42);
+        }
+        "panic_after_banner" => {
+            let _ = writeln!(out, "[    0.001200] Ferrite 0.1.0");
+            let _ = out.flush();
+            thread::sleep(Duration::from_millis(120));
+            let _ = writeln!(out, "[    0.050000] kernel panic: framebuffer init failed");
+            let _ = out.flush();
+            thread::sleep(Duration::from_secs(5));
         }
         _ => {}
     }
@@ -638,5 +652,84 @@ fn qemu_live_smoke_version_qmp_screendump_and_usb_flags() {
         .expect("qemu usb clean exit");
     assert!(status_usb.success(), "qemu usb exited with {status_usb}");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn spawn_mock_guest_with_qmp(mode: &str, qmp_sock: PathBuf) -> QemuSession {
+    let exe = env::current_exe().expect("current test executable");
+    let mut cmd = ProcessCommand::new(exe);
+    cmd.args([
+        "--exact",
+        "mock_guest_helper",
+        "--ignored",
+        "--nocapture",
+        "--quiet",
+    ]);
+    cmd.env("FERRITE_MOCK_GUEST_MODE", mode);
+    QemuSession::spawn_command(cmd, "mock-guest", Some(qmp_sock), true, None, false)
+        .expect("spawn mock guest with qmp")
+}
+
+#[test]
+fn connect_qmp_fails_fast_when_child_exits_early() {
+    let dir = temp_test_dir("qmp-early-exit");
+    let sock_path = unique_qmp_socket_path(&dir, "never").expect("sock path");
+    let mut session = spawn_mock_guest_with_qmp("early_exit", sock_path);
+
+    let start = Instant::now();
+    let err = session
+        .connect_qmp(Duration::from_secs(4))
+        .err()
+        .expect("connect_qmp must fail when child exits early");
+    let elapsed = start.elapsed();
+    let msg = err.to_string();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "connect_qmp stalled for {elapsed:?} instead of failing fast: {msg}"
+    );
+    assert!(
+        msg.contains("42"),
+        "expected exit status in error, got: {msg}"
+    );
+    assert!(
+        msg.contains("Ferrite early boot failure"),
+        "expected serial tail in error, got: {msg}"
+    );
+    assert!(
+        msg.contains("qemu-mock: fatal config error"),
+        "expected stderr in error, got: {msg}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn screenshot_sequence_detects_panic_during_settle_before_qmp() {
+    let dir = temp_test_dir("shot-panic");
+    let sock_path = unique_qmp_socket_path(&dir, "panic").expect("sock path");
+    let shot_path = dir.join("out.png");
+    let mut session = spawn_mock_guest_with_qmp("panic_after_banner", sock_path);
+
+    let start = Instant::now();
+    let err = run_screenshot_sequence(
+        &mut session,
+        &shot_path,
+        Duration::from_millis(600),
+        Duration::from_secs(4),
+    )
+    .unwrap_err();
+    let elapsed = start.elapsed();
+    let msg = err.to_string();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "screenshot sequence stalled for {elapsed:?}: {msg}"
+    );
+    assert!(
+        msg.contains("kernel panic"),
+        "expected kernel panic error, got: {msg}"
+    );
+    let _ = session.kill_and_reap();
     let _ = fs::remove_dir_all(&dir);
 }

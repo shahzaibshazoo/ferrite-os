@@ -414,11 +414,24 @@ pub struct QmpClient {
 impl QmpClient {
     /// Connects to a QMP Unix socket, reads the greeting and enables capabilities.
     pub fn connect(socket_path: &Path, timeout: Duration) -> Result<Self, XtaskError> {
+        Self::connect_with_check(socket_path, timeout, || Ok(()))
+    }
+
+    fn connect_with_check<F>(
+        socket_path: &Path,
+        timeout: Duration,
+        mut on_retry: F,
+    ) -> Result<Self, XtaskError>
+    where
+        F: FnMut() -> Result<(), XtaskError>,
+    {
         let deadline = Instant::now() + timeout;
         let stream = loop {
+            on_retry()?;
             match UnixStream::connect(socket_path) {
                 Ok(s) => break s,
                 Err(err) => {
+                    on_retry()?;
                     if Instant::now() >= deadline {
                         return Err(XtaskError::Process {
                             program: "qmp".to_string(),
@@ -1453,14 +1466,51 @@ impl QemuSession {
     }
 
     /// Connects a [`QmpClient`] to this session's QMP socket.
-    pub fn connect_qmp(&self, timeout: Duration) -> Result<QmpClient, XtaskError> {
-        let Some(ref sock) = self.qmp_socket else {
+    ///
+    /// Polls child process exit between connection retries so early emulator
+    /// failures report the exit status, serial tail and stderr immediately.
+    pub fn connect_qmp(&mut self, timeout: Duration) -> Result<QmpClient, XtaskError> {
+        let Some(sock) = self.qmp_socket.clone() else {
             return Err(XtaskError::config(
                 "qmp",
                 "session was started without a QMP socket",
             ));
         };
-        QmpClient::connect(sock, timeout)
+        let result = QmpClient::connect_with_check(&sock, timeout, || {
+            if let Some(status) = self.try_wait()? {
+                return Err(self.early_exit_qmp_error(&sock, status));
+            }
+            Ok(())
+        });
+        match result {
+            Ok(client) => Ok(client),
+            Err(err) => {
+                if let Some(status) = self.try_wait()? {
+                    return Err(self.early_exit_qmp_error(&sock, status));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn early_exit_qmp_error(&mut self, sock: &Path, status: ExitStatus) -> XtaskError {
+        self.join_readers();
+        let tail = self.serial_tail(400);
+        let err_tail = self.stderr_tail(300);
+        let mut reason = format!(
+            "exited with {status} before QMP socket {} became ready",
+            sock.display()
+        );
+        if !tail.is_empty() {
+            reason.push_str(&format!(" (serial tail: {tail})"));
+        }
+        if !err_tail.is_empty() {
+            reason.push_str(&format!(" (stderr: {err_tail})"));
+        }
+        XtaskError::Process {
+            program: self.program_label.clone(),
+            reason,
+        }
     }
 
     /// Returns all serial bytes captured so far as lossy UTF-8.
@@ -1477,6 +1527,14 @@ impl QemuSession {
         self.stderr_shared
             .lock()
             .map(|g| String::from_utf8_lossy(&g).into_owned())
+            .unwrap_or_default()
+    }
+
+    fn serial_tail(&self, max_chars: usize) -> String {
+        self.serial_shared
+            .0
+            .lock()
+            .map(|g| tail_preview(&g.buf, max_chars))
             .unwrap_or_default()
     }
 
