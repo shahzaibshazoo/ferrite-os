@@ -121,8 +121,21 @@ pub fn translate(pattern: &str, syntax: Syntax, sed: bool) -> Result<String, Str
                         at_start = matches!(e, '(' | '|');
                         continue;
                     }
-                    'w' | 'W' | 's' | 'S' | 'b' | 'B' | '<' | '>' | 'n' | 't' | 'r' | 'f' | 'v'
-                    | 'x' | '1'..='9' => {
+                    'w'
+                    | 'W'
+                    | 's'
+                    | 'S'
+                    | 'b'
+                    | 'B'
+                    | '<'
+                    | '>'
+                    | 'n'
+                    | 't'
+                    | 'r'
+                    | 'f'
+                    | 'v'
+                    | 'x'
+                    | '1'..='9' => {
                         out.push('\\');
                         out.push(e);
                     }
@@ -153,7 +166,9 @@ pub fn translate(pattern: &str, syntax: Syntax, sed: bool) -> Result<String, Str
             }
             '$' if basic => {
                 let rest = &chars[i + 1..];
-                if rest.is_empty() || rest.starts_with(&['\\', ')']) || rest.starts_with(&['\\', '|'])
+                if rest.is_empty()
+                    || rest.starts_with(&['\\', ')'])
+                    || rest.starts_with(&['\\', '|'])
                 {
                     out.push('$');
                 } else {
@@ -339,16 +354,14 @@ impl Matcher {
                 One::Literal {
                     needle,
                     ignore_case,
-                } => {
-                    if *ignore_case {
-                        find_folded(text, needle, start)
-                    } else {
-                        text.get(start..)
-                            .and_then(|t| t.find(needle.as_str()))
-                            .map(|at| at + start)
-                    }
-                    .map(|at| (at, at + needle.len()))
+                } => if *ignore_case {
+                    find_folded(text, needle, start)
+                } else {
+                    text.get(start..)
+                        .and_then(|t| t.find(needle.as_str()))
+                        .map(|at| at + start)
                 }
+                .map(|at| (at, at + needle.len())),
             };
             if let Some((s, e)) = found
                 && best.is_none_or(|(bs, be)| s < bs || (s == bs && e > be))
@@ -370,13 +383,20 @@ fn find_folded(text: &str, needle: &str, start: usize) -> Option<usize> {
     let last = hay.len().checked_sub(needle.len())?;
     let upper = first.to_ascii_uppercase();
     (start..=last).find(|&i| {
-        (hay[i] == first || hay[i] == upper) && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        (hay[i] == first || hay[i] == upper)
+            && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
     })
 }
 
 /// Expand the replacement of `sed s`: `&`, `\1` to `\9`, `\n`, `\t`, `\&` and
 /// the case changes `\U \L \u \l \E`.
-pub fn expand(template: &str, caps: &Captures<'_, '_>, hay: &Hay<'_>, bytes: &[u8], out: &mut Vec<u8>) {
+pub fn expand(
+    template: &str,
+    caps: &Captures<'_, '_>,
+    hay: &Hay<'_>,
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+) {
     #[derive(Clone, Copy)]
     enum Case {
         Upper,
@@ -406,8 +426,9 @@ pub fn expand(template: &str, caps: &Captures<'_, '_>, hay: &Hay<'_>, bytes: &[u
         }
     };
     let group = |i: usize| -> &[u8] {
-        caps.get(i)
-            .map_or(&[][..], |m| &bytes[hay.to_bytes(m.start())..hay.to_bytes(m.end())])
+        caps.get(i).map_or(&[][..], |m| {
+            &bytes[hay.to_bytes(m.start())..hay.to_bytes(m.end())]
+        })
     };
     while let Some(c) = chars.next() {
         match c {
@@ -470,8 +491,12 @@ mod tests {
 
     #[test]
     fn leftmost_and_longest_among_patterns() {
-        let m = Matcher::new(&["bc".into(), "abcd".into(), "ab".into()], Syntax::Fixed, false)
-            .unwrap();
+        let m = Matcher::new(
+            &["bc".into(), "abcd".into(), "ab".into()],
+            Syntax::Fixed,
+            false,
+        )
+        .unwrap();
         assert_eq!(m.find_at("xxabcd", 0), Some((2, 6)));
         assert_eq!(m.find_at("xxabcd", 3), Some((3, 5)));
         let folded = Matcher::new(&["AbC".into()], Syntax::Fixed, true).unwrap();

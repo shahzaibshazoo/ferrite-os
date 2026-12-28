@@ -235,7 +235,12 @@ pub fn df(args: &[String]) -> i32 {
         .flag('T', "print-type", "Show the type of each file system")
         .flag('i', "inodes", "Show inodes instead of blocks")
         .flag('a', "all", "Include file systems without blocks")
-        .positional("FILE", "Show the file system that holds FILE", 0, usize::MAX);
+        .positional(
+            "FILE",
+            "Show the file system that holds FILE",
+            0,
+            usize::MAX,
+        );
     let matches = match options(&command, args) {
         Ok(m) => m,
         Err(code) => return code,

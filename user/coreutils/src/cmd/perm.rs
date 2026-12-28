@@ -338,7 +338,10 @@ pub fn chmod(args: &[String]) -> i32 {
                 )
                 .as_bytes());
             } else if report.verbose {
-                put(format!("mode of {} retained as {}\n", quote(p), describe(old, meta)).as_bytes());
+                put(
+                    format!("mode of {} retained as {}\n", quote(p), describe(old, meta))
+                        .as_bytes(),
+                );
             }
         });
     }

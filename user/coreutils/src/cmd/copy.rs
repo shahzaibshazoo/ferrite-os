@@ -230,10 +230,7 @@ impl Copier {
         let mut source = match File::open(from) {
             Ok(f) => f,
             Err(e) => {
-                return self.fail(format_args!(
-                    "cannot open {} for reading: {e}",
-                    quote(from)
-                ));
+                return self.fail(format_args!("cannot open {} for reading: {e}", quote(from)));
             }
         };
         if there.is_some_and(Metadata::is_symlink) && fs::metadata(to).is_err() {
@@ -346,10 +343,7 @@ impl Copier {
 }
 
 /// Split the operands into sources and the destination of each.
-fn pairs(
-    name: &str,
-    matches: &Matches,
-) -> core::result::Result<Vec<(String, String)>, i32> {
+fn pairs(name: &str, matches: &Matches) -> core::result::Result<Vec<(String, String)>, i32> {
     let mut operands: Vec<String> = matches.positionals().to_vec();
     let target = matches.value("target-directory").map(String::from);
     let no_target = matches.flag("no-target-directory");
@@ -413,7 +407,11 @@ pub fn cp(args: &[String]) -> i32 {
         .flag('R', "", "The same as -r")
         .flag('a', "archive", "Copy everything as it is, the same as -dpr")
         .flag('p', "preserve", "Keep mode, owner and times")
-        .flag('d', "", "Copy links as links and keep files with several names")
+        .flag(
+            'd',
+            "",
+            "Copy links as links and keep files with several names",
+        )
         .flag('P', "no-dereference", "Never follow symbolic links")
         .flag('L', "dereference", "Always follow symbolic links")
         .flag('H', "", "Follow links named on the command line")

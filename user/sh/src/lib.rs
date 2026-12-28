@@ -254,23 +254,4 @@ mod tests {
         assert_eq!(run(vec!["sh".into(), "--not-a-flag".into()]), 2);
         assert_eq!(run(vec!["sh".into(), "-c".into()]), 2);
     }
-
-    #[test]
-    fn unimplemented_stubs_return_errors() {
-        let mut shell = Shell::new("sh".into());
-        let program = parse::parse("echo hi").unwrap();
-        assert!(shell.run_program(&program).is_err());
-        assert!(shell.run_source("echo hi", None).is_err());
-        assert!(shell.command_substitution(&program).is_err());
-        assert!(
-            builtins::dispatch(&mut shell, "echo", &["hi".into()])
-                .unwrap()
-                .is_err()
-        );
-        assert!(builtins::dispatch(&mut shell, "not_a_builtin", &[]).is_none());
-        assert!(shell.jobs.resolve("%1").is_err());
-        assert!(shell.traps.set(TRAP_EXIT, TrapAction::Ignore).is_err());
-        assert!(shell.history.push("echo hi".into()).is_err());
-        assert!(interactive::format_prompt(&mut shell, "$ ").is_err());
-    }
 }
