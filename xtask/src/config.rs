@@ -392,6 +392,10 @@ impl SetupConf {
 
     /// Validates all fields for reading by `init` (allows `password_hash`, `password`, or `ssh_key`).
     pub fn validate(&self) -> Result<(), XtaskError> {
+        self.validate_inner(true)
+    }
+
+    fn validate_inner(&self, require_auth: bool) -> Result<(), XtaskError> {
         if !valid_username(&self.user) {
             return Err(XtaskError::config(
                 "setup.conf user",
@@ -428,7 +432,11 @@ impl SetupConf {
                 "invalid OpenSSH public key, expected ssh-ed25519, ecdsa-sha2-nistp256 or 2048 to 8192 bit ssh-rsa",
             ));
         }
-        if self.password_hash.is_none() && self.password.is_none() && self.ssh_key.is_none() {
+        if require_auth
+            && self.password_hash.is_none()
+            && self.password.is_none()
+            && self.ssh_key.is_none()
+        {
             return Err(XtaskError::config(
                 "setup.conf",
                 "at least one of password_hash or ssh_key is required",
@@ -536,6 +544,10 @@ pub struct ImageConfig {
     /// Optional first-boot configuration written to `/boot/setup.conf`.
     pub setup: Option<SetupConf>,
     /// Prompt on the terminal without echo to hash a password into `setup`.
+    ///
+    /// Set by default whenever `--user` is given without `--password-hash`
+    /// (including with `--ssh-key` so `sudo` works on the board), unless
+    /// `--no-password` is explicitly passed alongside `--ssh-key`.
     pub prompt_password: bool,
     /// Whether to write a sparse image file when supported by the host OS.
     pub sparse: bool,
@@ -594,12 +606,7 @@ impl ImageConfig {
                         "xtask never writes plaintext passwords",
                     ));
                 }
-                if !valid_username(&setup.user) {
-                    return Err(XtaskError::config(
-                        "setup.conf user",
-                        "must match [a-z][a-z0-9_-]{0,31} and cannot be a reserved name (root, admin, video)",
-                    ));
-                }
+                setup.validate_inner(false)?;
             } else {
                 setup.validate_for_write()?;
             }

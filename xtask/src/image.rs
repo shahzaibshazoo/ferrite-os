@@ -45,6 +45,11 @@ pub fn command() -> Command {
             "HASH",
             "Precomputed argon2id PHC hash for /boot/setup.conf",
         )
+        .flag(
+            None,
+            "no-password",
+            "Skip the password prompt when --ssh-key is given (sudo needs a password later)",
+        )
         .option(
             None,
             "ssh-key",
@@ -104,6 +109,7 @@ pub fn parse_args(paths: &WorkspacePaths, args: &[String]) -> Result<ImageOption
     let user = matches.value("user");
     let password_flag = matches.flag("password");
     let password_hash = matches.value("password-hash");
+    let no_password = matches.flag("no-password");
     let ssh_key_file = matches.value("ssh-key").map(PathBuf::from);
     let hostname = matches.value("hostname");
     let timezone = matches.value("timezone");
@@ -115,10 +121,19 @@ pub fn parse_args(paths: &WorkspacePaths, args: &[String]) -> Result<ImageOption
             .error("--password and --password-hash cannot be combined")
             .into());
     }
+    if no_password && (password_flag || password_hash.is_some()) {
+        return Err(cmd
+            .error("--no-password cannot be combined with --password or --password-hash")
+            .into());
+    }
+    if no_password && ssh_key_file.is_none() {
+        return Err(cmd.error("--no-password requires --ssh-key").into());
+    }
 
     let any_setup = user.is_some()
         || password_flag
         || password_hash.is_some()
+        || no_password
         || ssh_key_file.is_some()
         || hostname.is_some()
         || timezone.is_some()
@@ -145,8 +160,9 @@ pub fn parse_args(paths: &WorkspacePaths, args: &[String]) -> Result<ImageOption
         conf.keyboard = keyboard.unwrap_or(DEFAULT_KEYBOARD).to_string();
         conf.theme = canonical.to_string();
 
-        // Ask on the terminal without echo when neither hash nor SSH key was supplied.
-        let need_prompt = password_flag || (password_hash.is_none() && ssh_key_file.is_none());
+        // Keep asking for a password even with --ssh-key so sudo works on first
+        // boot, unless the caller explicitly opted out with --no-password.
+        let need_prompt = password_flag || (password_hash.is_none() && !no_password);
         (Some(conf), need_prompt)
     } else {
         (None, false)
@@ -193,4 +209,151 @@ pub fn execute(_paths: &WorkspacePaths, _opts: &ImageOptions) -> Result<(), Xtas
 pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<(), XtaskError> {
     let opts = parse_args(paths, args)?;
     execute(paths, &opts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{EXIT_FAILURE, EXIT_USAGE};
+
+    const SAMPLE_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA";
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn paths() -> WorkspacePaths {
+        WorkspacePaths::new("/repo", "/target")
+    }
+
+    #[test]
+    fn image_ssh_key_still_prompts_for_password_unless_no_password_is_passed() {
+        let p = paths();
+        let with_key = parse_args(
+            &p,
+            &args(&["--user", "alice", "--ssh-key", "id_ed25519.pub"]),
+        )
+        .expect("user with ssh-key should succeed");
+        assert!(with_key.config.prompt_password);
+        assert_eq!(with_key.ssh_key_file, Some(PathBuf::from("id_ed25519.pub")));
+        assert_eq!(with_key.config.setup.as_ref().unwrap().password_hash, None);
+
+        let key_only = parse_args(
+            &p,
+            &args(&[
+                "--user",
+                "alice",
+                "--ssh-key",
+                "id_ed25519.pub",
+                "--no-password",
+            ]),
+        )
+        .expect("user with ssh-key and --no-password should succeed");
+        assert!(!key_only.config.prompt_password);
+        assert_eq!(key_only.ssh_key_file, Some(PathBuf::from("id_ed25519.pub")));
+        assert_eq!(key_only.config.setup.as_ref().unwrap().password_hash, None);
+
+        let key_and_password = parse_args(
+            &p,
+            &args(&[
+                "--user",
+                "alice",
+                "--ssh-key",
+                "id_ed25519.pub",
+                "--password",
+            ]),
+        )
+        .expect("user with ssh-key and --password should succeed");
+        assert!(key_and_password.config.prompt_password);
+
+        let key_and_hash = parse_args(
+            &p,
+            &args(&[
+                "--user",
+                "alice",
+                "--ssh-key",
+                "id_ed25519.pub",
+                "--password-hash",
+                SAMPLE_HASH,
+            ]),
+        )
+        .expect("user with ssh-key and --password-hash should succeed");
+        assert!(!key_and_hash.config.prompt_password);
+        assert_eq!(
+            key_and_hash
+                .config
+                .setup
+                .as_ref()
+                .unwrap()
+                .password_hash
+                .as_deref(),
+            Some(SAMPLE_HASH)
+        );
+
+        let help = command().help();
+        assert!(help.contains("--no-password"));
+    }
+
+    #[test]
+    fn image_rejects_conflicting_or_standalone_no_password() {
+        let p = paths();
+        for bad in [
+            &["--user", "alice", "--no-password"][..],
+            &["--no-password"][..],
+            &["--ssh-key", "id_ed25519.pub", "--no-password"][..],
+            &[
+                "--user",
+                "alice",
+                "--ssh-key",
+                "id_ed25519.pub",
+                "--no-password",
+                "--password",
+            ][..],
+            &[
+                "--user",
+                "alice",
+                "--ssh-key",
+                "id_ed25519.pub",
+                "--no-password",
+                "--password-hash",
+                SAMPLE_HASH,
+            ][..],
+        ] {
+            let err = parse_args(&p, &args(bad)).unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                EXIT_USAGE,
+                "expected usage error for {bad:?}"
+            );
+        }
+
+        let bad_host = parse_args(
+            &p,
+            &args(&[
+                "--user",
+                "alice",
+                "--ssh-key",
+                "id_ed25519.pub",
+                "--hostname",
+                "-bad",
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(bad_host.exit_code(), EXIT_FAILURE);
+
+        let bad_tz = parse_args(
+            &p,
+            &args(&[
+                "--user",
+                "alice",
+                "--ssh-key",
+                "id_ed25519.pub",
+                "--no-password",
+                "--timezone",
+                "Mars/Olympus",
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(bad_tz.exit_code(), EXIT_FAILURE);
+    }
 }

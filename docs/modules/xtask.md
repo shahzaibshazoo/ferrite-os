@@ -80,6 +80,13 @@ Format: plain UTF-8 `key = value` lines with `#` comments parsed by `fe-util::co
 | `keyboard` | No | `us` | Layout matching `[a-z][a-z0-9_-]{0,31}`, written to `/etc/ferrite.conf` |
 | `theme` | No | `core-light` | One of `core-light`, `core-dark`, `basalt`, `paper`, `moss`, `high-contrast` (normalized to lowercase hyphenated id), written to `/home/<user>/.config/appearance.conf` |
 
+`ImageConfig` and `xtask image` password prompting contract:
+
+* Whenever `--user` is supplied without `--password-hash`, `image::parse_args` sets `ImageConfig::prompt_password = true`, even when `--ssh-key` is also provided. That ensures the initial administrator account gets a password and `sudo` works on the board.
+* To write a key-only `/boot/setup.conf` without prompting for a password, pass `--no-password` together with `--ssh-key` (`ImageConfig::prompt_password = false`). In that mode `sudo` cannot authenticate until a password is set.
+* `--no-password` requires `--ssh-key` and is rejected when combined with `--password` or `--password-hash`.
+* Reserved usernames created by `fe_users::Database::init` (`root`, `admin`, `video`) are rejected by `valid_username` and `SetupConf::validate`.
+
 First-boot lifecycle in `user/init`:
 
 1. Mount `/data` (ext2 label `ferrite-data`, or tmpfs fallback) and `/boot` (FAT32).
@@ -98,7 +105,7 @@ Host build outputs live in `$CARGO_TARGET_DIR`: `kernel8.img`, `system.img`, and
 
 * Track 15 (`build.rs`, `image.rs`, `flash.rs`, `update.rs`, `assets/`):
   * `build`: compile kernel and user programs in release mode, convert kernel ELF to `kernel8.img` with a small pure-Rust ELF reader, strip and validate user ELFs (entry point, no W^X segments, no Cortex-A72 crypto extension encodings), collect applet lists via `--list` (adding `--list` to `accounts`), and pack `system.img` with `fe-vfs::romfs::build`
-  * `image`: create sparse MBR `ferrite.img` via `fe-fat` and `fe-ext2`, populate firmware, `config.txt`, `kernel8.img`, `system.img` and optional `/boot/setup.conf` (prompting without echo and hashing with argon2id when `--password` is needed), and verify with `fsck.vfat -n`, `e2fsck -fn`, `sfdisk -l` and `mdir`
+  * `image`: create sparse MBR `ferrite.img` via `fe-fat` and `fe-ext2`, populate firmware, `config.txt`, `kernel8.img`, `system.img` and optional `/boot/setup.conf` (prompting without echo and hashing with argon2id whenever `ImageConfig::prompt_password` is true (default with `--user` unless `--password-hash` or `--ssh-key --no-password` is given)), and verify with `fsck.vfat -n`, `e2fsck -fn`, `sfdisk -l` and `mdir`
   * `flash`: inspect removable USB/MMC device model, serial, size and partitions, reject root/build disks and disks above 256 GB, require typing the serial number, write and verify by reading back, support `--dry-run`
   * `update`: upload `kernel8.img` and `system.img` over SFTP to `/tmp`, verify checksums, move into `/boot` via `sudo` keeping `.prev` backups, and reboot
 * Track 16 (`run.rs`, `test.rs`):
