@@ -623,6 +623,7 @@ impl Ui<'_> {
             if (next - *value).abs() > f32::EPSILON {
                 *value = next;
                 resp.changed = true;
+                self.request_repaint();
             }
         }
         let frac = ((*value - min) / span).clamp(0.0, 1.0);
@@ -748,6 +749,7 @@ impl Ui<'_> {
             if changed {
                 *text = buf.as_str().to_string();
                 resp.changed = true;
+                self.request_repaint();
             }
         }
 
@@ -833,6 +835,9 @@ impl Ui<'_> {
             }
             if self.input().key_pressed_or_repeat(KEY_DELETE) {
                 resp.changed |= buffer.delete_forward();
+            }
+            if resp.changed {
+                self.request_repaint();
             }
         }
         let style = self.fonts().body;

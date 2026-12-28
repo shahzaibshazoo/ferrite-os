@@ -488,4 +488,54 @@ mod tests {
             state.greedy_col2
         );
     }
+
+    #[test]
+    fn click_requests_followup_repaint_for_preceding_label() {
+        #[derive(Default)]
+        struct CounterApp {
+            count: u32,
+            name: String,
+        }
+
+        impl App for CounterApp {
+            fn update(&mut self, ui: &mut Ui<'_>) {
+                ui.label(&format!("Count: {}", self.count));
+                ui.label(&format!("Mirror: {}", self.name));
+                if ui.button("Increment").clicked {
+                    self.count += 1;
+                }
+                ui.text_field("Input", &mut self.name);
+            }
+        }
+
+        let cfg = TestConfig::new(360.0, 260.0).fonts(test_fonts());
+        let mut app = TestApp::new(CounterApp::default(), cfg).expect("test app builds");
+        assert!(app.labels().contains(&"Count: 0"));
+        assert_eq!(app.repaint_after(), None);
+
+        app.click_label("Increment").expect("button exists");
+        assert_eq!(app.app().count, 1);
+        assert_eq!(
+            app.repaint_after(),
+            Some(Duration::ZERO),
+            "click must request an immediate follow-up repaint"
+        );
+        app.step();
+        assert!(app.labels().contains(&"Count: 1"));
+        assert_eq!(app.repaint_after(), None);
+        assert!(app.assert_damage_matches_full().is_ok());
+
+        app.click_label("Input").expect("text field exists");
+        app.step();
+        app.type_text("Hi");
+        assert_eq!(app.app().name, "Hi");
+        assert_eq!(
+            app.repaint_after(),
+            Some(Duration::ZERO),
+            "text edit must request an immediate follow-up repaint"
+        );
+        app.step();
+        assert!(app.labels().contains(&"Mirror: Hi"));
+        assert!(app.assert_damage_matches_full().is_ok());
+    }
 }

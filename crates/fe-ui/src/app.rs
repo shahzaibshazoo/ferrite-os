@@ -288,7 +288,9 @@ pub fn run_with_proxy<A: App>(
     let mut last_tick = Instant::now();
 
     loop {
-        let timeout = if (needs_update && !buffer.is_pending()) || proxy.has_pending_wake() {
+        let timeout = if buffer.is_pending() {
+            Some(Duration::from_millis(50))
+        } else if needs_update || proxy.has_pending_wake() {
             Some(Duration::ZERO)
         } else if let Some(deadline) = next_deadline {
             let now = Instant::now();
@@ -367,7 +369,11 @@ pub fn run_with_proxy<A: App>(
             let (repaint_after, pointer_shape, commands) = ui.finish();
 
             if let Some(delay) = repaint_after {
-                next_deadline = Instant::now().checked_add(delay);
+                let candidate = Instant::now().checked_add(delay);
+                next_deadline = match (next_deadline, candidate) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
             }
             if pointer_shape != last_pointer {
                 last_pointer = pointer_shape;

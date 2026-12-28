@@ -694,8 +694,12 @@ impl<'a> Ui<'a> {
 
         let mut scroll = *self.state.get_or_insert_with(id, ScrollState::default);
         scroll.viewport_size = Size::new(rect.w, rect.h);
+        let prev_offset = scroll.offset;
         if hovered && (delta.x != 0.0 || delta.y != 0.0) {
             scroll.scroll_by(Vec2::new(-delta.x, -delta.y));
+            if scroll.offset != prev_offset {
+                self.request_repaint();
+            }
         }
 
         let content_rect = RectF::new(
@@ -782,8 +786,12 @@ impl<'a> Ui<'a> {
         let mut scroll = *self.state.get_or_insert_with(id, ScrollState::default);
         scroll.viewport_size = Size::new(rect.w, rect.h);
         scroll.content_size = Size::new(rect.w, item_count as f32 * item_height.max(1.0));
+        let prev_offset = scroll.offset;
         if hovered && self.input.pointer.scroll_delta.y != 0.0 {
             scroll.scroll_by(Vec2::new(0.0, -self.input.pointer.scroll_delta.y));
+            if scroll.offset != prev_offset {
+                self.request_repaint();
+            }
         }
         scroll.clamp();
         let range = VirtualListRange::compute(item_count, item_height, scroll.offset.y, rect.h, 1);
@@ -856,9 +864,18 @@ impl<'a> Ui<'a> {
             resp.clicked = true;
         }
 
+        let mut interacted =
+            resp.clicked || resp.double_clicked || resp.secondary_clicked || resp.dragged;
+        if hovered && self.input.pointer.primary_pressed() {
+            interacted = true;
+        }
         if hovered && self.input.pointer.just_pressed == Some(PointerButton::Secondary) && focusable
         {
             self.state.request_focus(id, false);
+            interacted = true;
+        }
+        if interacted {
+            self.request_repaint();
         }
 
         resp
@@ -892,7 +909,11 @@ impl<'a> Ui<'a> {
         if !self.registered_shortcuts.iter().any(|s| s == spec) {
             self.registered_shortcuts.push(spec.to_string());
         }
-        self.input.shortcut_pressed(spec)
+        let triggered = self.input.shortcut_pressed(spec);
+        if triggered {
+            self.request_repaint();
+        }
+        triggered
     }
 
     /// Requests a pointer cursor shape for this frame.
