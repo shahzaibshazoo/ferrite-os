@@ -30,12 +30,12 @@ pub fn warn_args(name: &str, what: fmt::Arguments<'_>) {
 }
 
 /// `warn!("cp", "{path}: {e}")`.
-macro_rules! warn {
+macro_rules! warn_impl {
     ($name:expr, $($arg:tt)*) => {
         $crate::util::warn_args($name, ::core::format_args!($($arg)*))
     };
 }
-pub(crate) use warn;
+pub(crate) use warn_impl as warn;
 
 /// Write bytes to standard output. A closed pipe ends the program quietly
 /// inside the call, other failures are reported when the program ends.
