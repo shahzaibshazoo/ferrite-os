@@ -72,7 +72,12 @@ fn read_options(mut request: Request, options: &[String]) -> Result<Request, Str
             "rw" => request.read_only = false,
             "bind" => request.bind = true,
             "defaults" | "" => {}
-            other => return Err(format!("unknown mount option '{}'", common::sanitize(other))),
+            other => {
+                return Err(format!(
+                    "unknown mount option '{}'",
+                    common::sanitize(other)
+                ));
+            }
         }
     }
     if request.fs_type.as_deref() == Some("bind") {
@@ -113,7 +118,12 @@ fn list_mounts(fs_type: Option<&str>) -> i32 {
 pub fn mount(args: &[String]) -> i32 {
     let command = Command::new("mount")
         .about("Attach a file system to a directory. Without arguments, list what is mounted.")
-        .option('t', "types", "TYPE", "ext2, fat or tmpfs. Found out when left out")
+        .option(
+            't',
+            "types",
+            "TYPE",
+            "ext2, fat or tmpfs. Found out when left out",
+        )
         .flag('r', "read-only", "Nothing may be written")
         .flag('B', "bind", "Show a directory in a second place")
         .option('o', "options", "LIST", "ro, rw or bind")
@@ -286,7 +296,10 @@ fn block_table(mut blocks: Vec<Block>, mounts: &[Mount], bytes: bool) -> Vec<Str
                 .join(","),
         ]);
     };
-    for disk in blocks.iter().filter(|b| parent_disk(&b.name, &blocks).is_none()) {
+    for disk in blocks
+        .iter()
+        .filter(|b| parent_disk(&b.name, &blocks).is_none())
+    {
         add(disk, "", "disk");
         let parts: Vec<&Block> = blocks
             .iter()
@@ -350,7 +363,11 @@ fn parse_usb(text: &str) -> Vec<UsbDevice> {
         };
         let rest = rest.trim();
         if tag == "T" {
-            let number = |key| usb_field(rest, key).and_then(|v| v.parse().ok()).unwrap_or(0);
+            let number = |key| {
+                usb_field(rest, key)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            };
             out.push(UsbDevice {
                 bus: number("Bus="),
                 number: number("Dev#="),
@@ -471,7 +488,9 @@ mod tests {
             .collect();
         assert_eq!(
             firsts,
-            ["NAME", "sd0", "sda", "`-sda1", "usb0", "|-usb0p1", "`-usb0p2", "usb00"]
+            [
+                "NAME", "sd0", "sda", "`-sda1", "usb0", "|-usb0p1", "`-usb0p2", "usb00"
+            ]
         );
         let boot = lines.iter().find(|l| l.contains("usb0p1")).unwrap();
         assert!(boot.ends_with("part  fat     /boot"), "{boot}");

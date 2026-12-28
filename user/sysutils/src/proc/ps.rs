@@ -47,14 +47,24 @@ const FIELDS: &[(&[&str], Field, &str, bool)] = &[
     (&["group"], Field::Group, "GROUP", false),
     (&["ni", "nice"], Field::Nice, "NI", true),
     (&["stat", "state", "s"], Field::State, "STAT", false),
-    (&["comm", "cmd", "args", "name", "command"], Field::Name, "COMMAND", false),
+    (
+        &["comm", "cmd", "args", "name", "command"],
+        Field::Name,
+        "COMMAND",
+        false,
+    ),
     (&["time", "cputime"], Field::Time, "TIME", true),
     (&["etime", "elapsed"], Field::Elapsed, "ELAPSED", true),
     (&["pcpu", "%cpu", "cpu"], Field::Cpu, "%CPU", true),
     (&["c"], Field::CpuWhole, "C", true),
     (&["pmem", "%mem"], Field::Mem, "%MEM", true),
     (&["rss", "mem"], Field::Rss, "RSS", true),
-    (&["nlwp", "thcount", "threads"], Field::Threads, "NLWP", true),
+    (
+        &["nlwp", "thcount", "threads"],
+        Field::Threads,
+        "NLWP",
+        true,
+    ),
     (&["psr"], Field::Core, "PSR", true),
     (&["stime", "start"], Field::Start, "START", true),
 ];
@@ -222,12 +232,31 @@ fn command() -> Command {
         .flag('e', "all", "Every process")
         .flag('A', "", "The same as -e")
         .flag('f', "full", "More columns")
-        .flag(None, "user-format", "Columns with processor and memory use, as in 'ps aux'")
-        .option('o', "format", "LIST", "Choose columns, for example pid,user,pcpu,comm")
+        .flag(
+            None,
+            "user-format",
+            "Columns with processor and memory use, as in 'ps aux'",
+        )
+        .option(
+            'o',
+            "format",
+            "LIST",
+            "Choose columns, for example pid,user,pcpu,comm",
+        )
         .option('p', "pid", "LIST", "Only these process numbers")
         .option('u', "user", "LIST", "Only the processes of these users")
-        .option('C', "command-name", "LIST", "Only programs with these names")
-        .option('k', "sort", "KEY", "Sort by a column, -KEY for largest first")
+        .option(
+            'C',
+            "command-name",
+            "LIST",
+            "Only programs with these names",
+        )
+        .option(
+            'k',
+            "sort",
+            "KEY",
+            "Sort by a column, -KEY for largest first",
+        )
         .flag('H', "forest", "Show children under their parents")
         .flag(None, "tree", "The same as --forest")
         .flag(None, "no-headers", "Leave out the heading line")
@@ -237,7 +266,7 @@ fn command() -> Command {
         )
 }
 
-fn numbers<'a>(values: &'a [String]) -> impl Iterator<Item = &'a str> {
+fn numbers(values: &[String]) -> impl Iterator<Item = &str> {
     values
         .iter()
         .flat_map(|v| v.split([',', ' ']))

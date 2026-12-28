@@ -72,8 +72,18 @@ fn log_line(time: &str, tag: &str, message: &str) -> String {
 pub fn logger(args: &[String]) -> i32 {
     let command = Command::new("logger")
         .about("Add a message to the system log. Without one, every line of standard input.")
-        .option('t', "tag", "NAME", "Who is speaking, the user name by default")
-        .option('f', "file", "FILE", "Another log file than /var/log/messages")
+        .option(
+            't',
+            "tag",
+            "NAME",
+            "Who is speaking, the user name by default",
+        )
+        .option(
+            'f',
+            "file",
+            "FILE",
+            "Another log file than /var/log/messages",
+        )
         .flag('k', "kernel", "Write to the kernel log instead (root only)")
         .flag('s', "stderr", "Also print to standard error")
         .trailing()
@@ -84,8 +94,7 @@ pub fn logger(args: &[String]) -> i32 {
     };
     let tag = match m.value("tag") {
         Some(t) => t.to_string(),
-        None => env::var("USER")
-            .unwrap_or_else(|_| Accounts::load().user(process::getuid())),
+        None => env::var("USER").unwrap_or_else(|_| Accounts::load().user(process::getuid())),
     };
     let kernel = m.flag("kernel");
     let target = if kernel {
@@ -184,7 +193,11 @@ pub fn last(args: &[String]) -> i32 {
     let command = Command::new("last")
         .about("Show when each user last logged in.")
         .option('n', "limit", "COUNT", "Show at most this many lines")
-        .flag('l', "log", "Print the log of logins and account changes (root only)")
+        .flag(
+            'l',
+            "log",
+            "Print the log of logins and account changes (root only)",
+        )
         .positional("USER", "Only this user", 0, 1);
     let m = match common::parse(&command, args) {
         Ok(m) => m,
@@ -242,7 +255,10 @@ mod tests {
     fn a_message_is_always_one_line() {
         let line = log_line("T", "me\n", "a\nb\x1b[2J");
         assert_eq!(line, "T me?: a?b?[2J\n");
-        assert_eq!(log_line("T", "me", &"é".repeat(2000)).len(), 7 + MESSAGE_MAX);
+        assert_eq!(
+            log_line("T", "me", &"é".repeat(2000)).len(),
+            7 + MESSAGE_MAX
+        );
     }
 
     #[test]

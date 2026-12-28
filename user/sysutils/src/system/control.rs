@@ -5,13 +5,13 @@
 //! answer is any number of lines of data followed by `ok`, or a line
 //! `error REASON`.
 
+use fe_ulib::Errno;
 use fe_ulib::io::{Read, Write};
 use fe_ulib::net::LocalStream;
 use fe_ulib::poll;
 use fe_ulib::prelude::*;
 use fe_ulib::sys::{self, Power};
 use fe_ulib::time::Instant;
-use fe_ulib::Errno;
 use fe_util::args::Command;
 
 use crate::common::{self, Table};
@@ -120,9 +120,11 @@ pub fn request(socket: &str, command: &str, timeout: Duration) -> Result<Vec<Str
 
 /// `reboot`, `poweroff` and `halt`.
 fn power(name: &'static str, about: &'static str, what: Power, args: &[String]) -> i32 {
-    let command = Command::new(name)
-        .about(about)
-        .flag('f', "force", "Tell the kernel directly, without stopping services");
+    let command = Command::new(name).about(about).flag(
+        'f',
+        "force",
+        "Tell the kernel directly, without stopping services",
+    );
     let m = match common::parse(&command, args) {
         Ok(m) => m,
         Err(code) => return code,
@@ -145,15 +147,30 @@ fn power(name: &'static str, about: &'static str, what: Power, args: &[String]) 
 }
 
 pub fn reboot(args: &[String]) -> i32 {
-    power("reboot", "Stop the services and start the machine again.", Power::Reboot, args)
+    power(
+        "reboot",
+        "Stop the services and start the machine again.",
+        Power::Reboot,
+        args,
+    )
 }
 
 pub fn poweroff(args: &[String]) -> i32 {
-    power("poweroff", "Stop the services and switch the machine off.", Power::Off, args)
+    power(
+        "poweroff",
+        "Stop the services and switch the machine off.",
+        Power::Off,
+        args,
+    )
 }
 
 pub fn halt(args: &[String]) -> i32 {
-    power("halt", "Stop the services and the processors, power stays on.", Power::Halt, args)
+    power(
+        "halt",
+        "Stop the services and the processors, power stays on.",
+        Power::Halt,
+        args,
+    )
 }
 
 const ACTIONS: &[&str] = &[
@@ -354,12 +371,14 @@ mod tests {
     fn the_service_list_is_a_table() {
         let lines = owned(&["netd running 3 1 3660", "httpd stopped 0 0 0", "odd"]);
         let table = service_table(&lines);
-        assert_eq!(table[1].split_whitespace().collect::<Vec<_>>(), [
-            "netd", "running", "3", "1", "1:01"
-        ]);
-        assert_eq!(table[2].split_whitespace().collect::<Vec<_>>(), [
-            "httpd", "stopped", "-", "0", "-"
-        ]);
+        assert_eq!(
+            table[1].split_whitespace().collect::<Vec<_>>(),
+            ["netd", "running", "3", "1", "1:01"]
+        );
+        assert_eq!(
+            table[2].split_whitespace().collect::<Vec<_>>(),
+            ["httpd", "stopped", "-", "0", "-"]
+        );
         assert_eq!(table[3], "odd");
     }
 }

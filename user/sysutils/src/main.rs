@@ -71,7 +71,9 @@ fn find(name: &str) -> Option<Applet> {
 
 fn main() -> i32 {
     let args: Vec<String> = env::args().collect();
-    let called = args.first().map_or("", |a| path::file_name(a).unwrap_or(""));
+    let called = args
+        .first()
+        .map_or("", |a| path::file_name(a).unwrap_or(""));
     if let Some(applet) = find(called) {
         return applet(&args[1..]);
     }
@@ -117,4 +119,28 @@ fn help() {
         line.push_str(name);
     }
     println!("  {line}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn applets_list_is_sorted_unique_and_complete() {
+        for pair in APPLETS.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "APPLETS out of order or duplicate: {} >= {}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        let expected_net = [
+            "curl", "fetch", "host", "httpd", "ifconfig", "ip", "nc", "netspeed", "netstat",
+            "nslookup", "ping", "ss", "wget", "wol",
+        ];
+        for name in expected_net {
+            assert!(find(name).is_some(), "missing network command {name}");
+        }
+    }
 }

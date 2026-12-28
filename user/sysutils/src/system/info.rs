@@ -184,11 +184,7 @@ fn layout(facts: &[(&str, String)], colour: bool, width: usize) -> Vec<String> {
         })
         .collect();
     let art = |l: &str| {
-        if colour {
-            coloured(l)
-        } else {
-            l.to_string()
-        }
+        if colour { coloured(l) } else { l.to_string() }
     };
     let longest = facts.iter().map(|(_, v)| str_width(v)).max().unwrap_or(0);
     if width < logo_width + 3 + labels + 2 + longest.min(30) {
@@ -202,7 +198,9 @@ fn layout(facts: &[(&str, String)], colour: bool, width: usize) -> Vec<String> {
             let left = LOGO.get(i).copied().unwrap_or("");
             let fill = logo_width - str_width(left);
             let right = texts.get(i).map_or("", String::as_str);
-            format!("{}{:fill$}   {right}", art(left), "").trim_end().to_string()
+            format!("{}{:fill$}   {right}", art(left), "")
+                .trim_end()
+                .to_string()
         })
         .collect()
 }
@@ -235,11 +233,13 @@ fn addresses() -> Vec<String> {
 }
 
 fn facts(info: &SysInfo, uname: &sys::Uname) -> Vec<(&'static str, String)> {
-    let user = env::var("USER").unwrap_or_else(|_| {
-        common::Accounts::load().user(fe_ulib::process::getuid())
-    });
+    let user = env::var("USER")
+        .unwrap_or_else(|_| common::Accounts::load().user(fe_ulib::process::getuid()));
     let mut facts = vec![
-        ("", format!("{}@{}", sanitize(&user), sanitize(&uname.hostname))),
+        (
+            "",
+            format!("{}@{}", sanitize(&user), sanitize(&uname.hostname)),
+        ),
         ("System", sanitize(&uname.sysname)),
         (
             "Kernel",
@@ -251,7 +251,11 @@ fn facts(info: &SysInfo, uname: &sys::Uname) -> Vec<(&'static str, String)> {
         ),
     ];
     if let Some(model) = board_name(info.board_revision) {
-        let emulated = if info.flags & 1 != 0 { " (emulated)" } else { "" };
+        let emulated = if info.flags & 1 != 0 {
+            " (emulated)"
+        } else {
+            ""
+        };
         facts.push(("Model", format!("{model}{emulated}")));
     }
     let mut processor = format!("{} cores", info.cpus);
@@ -265,7 +269,11 @@ fn facts(info: &SysInfo, uname: &sys::Uname) -> Vec<(&'static str, String)> {
     let used = info.mem_total.saturating_sub(info.mem_free);
     facts.push((
         "Memory",
-        format!("{} used of {}", human_size(used), human_size(info.mem_total)),
+        format!(
+            "{} used of {}",
+            human_size(used),
+            human_size(info.mem_total)
+        ),
     ));
     let data = if fs::exists("/data") { "/data" } else { "/" };
     if let Some(space) = crate::system::storage::space(data) {
@@ -364,6 +372,9 @@ mod tests {
     #[test]
     fn the_theme_comes_from_the_settings() {
         assert_eq!(theme_of(""), "default");
-        assert_eq!(theme_of("theme = basalt\naccent = cobalt\n"), "basalt, cobalt accent");
+        assert_eq!(
+            theme_of("theme = basalt\naccent = cobalt\n"),
+            "basalt, cobalt accent"
+        );
     }
 }

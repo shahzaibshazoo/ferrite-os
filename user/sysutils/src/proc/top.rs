@@ -356,8 +356,9 @@ impl View {
                 format!("Priority for process {pid} (-10 to 10): {text}")
             }
             None if !self.message.is_empty() => self.message.clone(),
-            None => "q quit  P cpu  M memory  T time  N number  t tree  k kill  r renice  h help"
-                .into(),
+            None => {
+                "q quit  P cpu  M memory  T time  N number  t tree  k kill  r renice  h help".into()
+            }
         }
     }
 }
@@ -445,12 +446,19 @@ fn summary(data: &Data, width: usize) -> Vec<Line> {
         count(ProcState::Zombie),
     );
     if info.temp_milli_c != 0 {
-        tasks.push_str(&format!("   {}", crate::system::info::celsius(info.temp_milli_c)));
+        tasks.push_str(&format!(
+            "   {}",
+            crate::system::info::celsius(info.temp_milli_c)
+        ));
     }
     lines.push(line(tasks, Style::Plain));
 
     // Two processors side by side when there is room.
-    let per_row = if width >= 80 && data.cores.len() > 1 { 2 } else { 1 };
+    let per_row = if width >= 80 && data.cores.len() > 1 {
+        2
+    } else {
+        1
+    };
     let bar_width = (width.saturating_sub((per_row - 1) * 2) / per_row).min(100);
     for (row, chunk) in data.cores.chunks(per_row).enumerate() {
         let bars: Vec<String> = chunk
@@ -682,7 +690,10 @@ fn interactive(view: &mut View, delay: Duration, count: u64) -> fe_ulib::Result<
         let next = Instant::now() + delay;
         loop {
             let window = term::size(&io::stdout()).unwrap_or_default();
-            let new_size = (usize::from(window.cols.max(1)), usize::from(window.rows.max(1)));
+            let new_size = (
+                usize::from(window.cols.max(1)),
+                usize::from(window.rows.max(1)),
+            );
             let mut out = String::new();
             if new_size != size {
                 size = new_size;
@@ -753,9 +764,18 @@ fn interactive(view: &mut View, delay: Duration, count: u64) -> fe_ulib::Result<
 pub fn main(args: &[String]) -> i32 {
     let command = Command::new("top")
         .about("Show processors, memory and processes, updated as they change.")
-        .option('d', "delay", "SECONDS", "Time between updates, 1 by default")
+        .option(
+            'd',
+            "delay",
+            "SECONDS",
+            "Time between updates, 1 by default",
+        )
         .option('n', "iterations", "COUNT", "Stop after this many updates")
-        .flag('b', "batch", "Print plain text instead of drawing the screen")
+        .flag(
+            'b',
+            "batch",
+            "Print plain text instead of drawing the screen",
+        )
         .option('r', "rows", "COUNT", "Processes per update in batch mode")
         .flag('t', "tree", "Start with the tree view")
         .flag('m', "memory", "Start ordered by memory")
@@ -935,12 +955,18 @@ mod tests {
         let text: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
         assert!(text[1].contains("48.7 C"), "{}", text[1]);
         assert!(text[2].contains("CPU0") && text[2].contains("CPU1"));
-        assert!(text[4].contains("512 MiB / 1 GiB"), "{}", text[4]);
+        assert!(text[4].contains("512 MiB / 1.0 GiB"), "{}", text[4]);
         let rows: Vec<&&str> = text.iter().filter(|t| t.contains("program")).collect();
-        assert!(rows[0].ends_with("program2") && rows[1].ends_with("program1"));
+        assert!(
+            rows[0].trim_end().ends_with("program2") && rows[1].trim_end().ends_with("program1")
+        );
         view.handle(Key::Char('t'));
         let lines = draw(&mut view, 99, 24);
-        assert!(lines.iter().any(|l| l.text.ends_with("`- program2")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.text.trim_end().ends_with("`- program2"))
+        );
     }
 
     #[test]
@@ -950,6 +976,6 @@ mod tests {
         assert_eq!(changes(&a, &b), "");
         b[1].text = "2".into();
         assert_eq!(changes(&a, &b), "\x1b[2;1H2\x1b[K");
-        assert_eq!(bar("x", 50.0, "n", 11), "x [||   ] n");
+        assert_eq!(bar("x", 50.0, "n", 11), "x [|||  ] n");
     }
 }

@@ -226,6 +226,7 @@ impl Accounts {
     }
 
     /// The number of a group given by name or number.
+    #[allow(dead_code)]
     pub fn gid(&self, group: &str) -> Option<u32> {
         Self::id_of(&self.groups, group)
     }
@@ -317,7 +318,10 @@ mod tests {
 
     #[test]
     fn escape_sequences_do_not_survive() {
-        assert_eq!(sanitize("a\x1b[2Jb\r\n\u{9b}31m\u{202e}z"), "a?[2Jb???31m?z");
+        assert_eq!(
+            sanitize("a\x1b[2Jb\r\n\u{9b}31m\u{202e}z"),
+            "a?[2Jb???31m?z"
+        );
         let mut f = TerminalFilter::default();
         assert_eq!(f.push(b"ok\r\n\ttab\x1b]0;x\x07"), "ok\n\ttab?]0;x?");
         // A character split between two reads is put together again.
