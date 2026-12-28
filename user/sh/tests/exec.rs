@@ -4,10 +4,22 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use sh::{Flow, JobState, Opt, Shell, TRAP_EXIT, TrapAction};
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+// Synchronize tests that mutate process-global state (waitpid(-1), signals,
+// or open file descriptors in-process) against concurrent subprocess tests.
+static PROCESS_STATE: RwLock<()> = RwLock::new(());
+
+fn process_read_lock() -> RwLockReadGuard<'static, ()> {
+    PROCESS_STATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn process_write_lock() -> RwLockWriteGuard<'static, ()> {
+    PROCESS_STATE.write().unwrap_or_else(|e| e.into_inner())
+}
 
 fn sh_bin() -> &'static str {
     env!("CARGO_BIN_EXE_sh")
@@ -87,6 +99,7 @@ fn compare_with_bash(name: &str, posix: bool, flags: &[&str], script: &str, extr
 
 #[test]
 fn review_finding_1_bundled_short_options() {
+    let _guard = process_read_lock();
     compare_with_dash(
         "ce_errexit",
         &["-ce"],
@@ -135,6 +148,7 @@ fn review_finding_1_bundled_short_options() {
 
 #[test]
 fn review_finding_2_stdin_streams_incrementally_before_eof() {
+    let _guard = process_read_lock();
     let mut child = Command::new(sh_bin())
         .arg("-s")
         .stdin(Stdio::piped())
@@ -213,6 +227,7 @@ fn review_finding_2_stdin_streams_incrementally_before_eof() {
 
 #[test]
 fn review_finding_3_exit_trap_exit_codes() {
+    let _guard = process_write_lock();
     // 1. Normal return from EXIT trap preserves pre-trap exit code even if last
     // command inside trap fails.
     let mut shell = Shell::new("sh".into());
@@ -269,6 +284,7 @@ fn review_finding_3_exit_trap_exit_codes() {
 
 #[test]
 fn differential_table_posix_against_dash() {
+    let _guard = process_read_lock();
     let cases: &[(&str, &[&str], &str, &[&str])] = &[
         // Quoting & basic commands
         ("single_quotes", &["-c"], "/bin/echo 'hello $USER * ?'", &[]),
@@ -537,6 +553,7 @@ fn differential_table_posix_against_dash() {
 
 #[test]
 fn differential_table_bash_extensions() {
+    let _guard = process_read_lock();
     let cases: &[(&str, &[&str], &str, &[&str])] = &[
         (
             "brace_expansion",
@@ -638,6 +655,7 @@ fn differential_table_bash_extensions() {
 
 #[test]
 fn non_executable_file_returns_126_and_script_file_execution() {
+    let _guard = process_read_lock();
     let dir = make_temp_dir("exec_perms");
     let noexec = dir.join("not_exec");
     fs::write(&noexec, "#!/bin/sh\necho hi\n").unwrap();
@@ -672,6 +690,7 @@ fn non_executable_file_returns_126_and_script_file_execution() {
 
 #[test]
 fn large_pipeline_and_large_command_substitution_do_not_deadlock() {
+    let _guard = process_read_lock();
     let dir = make_temp_dir("large_pipe");
     // Stream 256 KiB through a 3-stage pipeline.
     let (rc, out, err) = run_shell(
@@ -702,6 +721,7 @@ fn large_pipeline_and_large_command_substitution_do_not_deadlock() {
 
 #[test]
 fn background_jobs_wait_signal_and_notify() {
+    let _guard = process_write_lock();
     let mut shell = Shell::new("sh".into());
     shell.self_path = sh_bin().into();
 
@@ -745,6 +765,7 @@ fn background_jobs_wait_signal_and_notify() {
 
 #[test]
 fn call_external_bypasses_functions_and_exec_replace_clears_exit_trap() {
+    let _guard = process_write_lock();
     let mut shell = Shell::new("sh".into());
     shell.self_path = sh_bin().into();
 
@@ -798,6 +819,7 @@ fn parser_fuzz_random_inputs_never_panic_or_hang() {
 
 #[test]
 fn review2_finding_1_empty_and_comment_exit_status() {
+    let _guard = process_write_lock();
     // Empty and comment-only run_source / run_file reset stale non-zero status to 0.
     let mut shell = Shell::new("sh".into());
     shell.self_path = sh_bin().into();
@@ -842,6 +864,7 @@ fn review2_finding_1_empty_and_comment_exit_status() {
 
 #[test]
 fn review2_finding_2_exec_prefix_assignments_exported() {
+    let _guard = process_write_lock();
     // Prefix assignments on `exec` with a command operand must be exported to the child.
     let mut shell = Shell::new("sh".into());
     shell.self_path = sh_bin().into();
@@ -880,6 +903,7 @@ fn review2_finding_2_exec_prefix_assignments_exported() {
 
 #[test]
 fn review2_finding_3_private_fds_do_not_leak_to_user_redirs() {
+    let _guard = process_read_lock();
     let dir = make_temp_dir("private_fd");
 
     // `>&60` must fail with bad file descriptor rather than duplicating the saved stdout slot.
@@ -942,6 +966,7 @@ fn review2_finding_3_private_fds_do_not_leak_to_user_redirs() {
 
 #[test]
 fn review2_finding_5_bare_exit_in_trap_preserves_pre_trap_status() {
+    let _guard = process_write_lock();
     // Bare `exit` after a failing command inside an EXIT trap preserves pre-trap status (7).
     let mut shell = Shell::new("sh".into());
     shell.self_path = sh_bin().into();
@@ -1045,6 +1070,7 @@ fn review2_finding_5_bare_exit_in_trap_preserves_pre_trap_status() {
 
 #[test]
 fn review2_finding_6_wait_and_notify_evict_pid_statuses() {
+    let _guard = process_write_lock();
     let mut shell = Shell::new("sh".into());
     shell.self_path = sh_bin().into();
 
@@ -1079,6 +1105,7 @@ fn review2_finding_6_wait_and_notify_evict_pid_statuses() {
 
 #[test]
 fn review2_finding_7_xtrace_fast_pipeline_and_declaration_args() {
+    let _guard = process_read_lock();
     let dir = make_temp_dir("xtrace_fix");
 
     // Fast-path pipeline stages must still emit xtrace lines when `-x` is enabled.
@@ -1118,6 +1145,7 @@ fn review2_finding_7_xtrace_fast_pipeline_and_declaration_args() {
 
 #[test]
 fn review2_finding_8_partial_pipeline_spawn_failure_cleans_up_children() {
+    let _guard = process_write_lock();
     let mut shell = Shell::new("sh".into());
     // Stage 0 (`/bin/sleep 297`) uses the fast external path and succeeds;
     // Stage 1 (`{ /bin/true; }`) requires a subshell and fails to spawn.
