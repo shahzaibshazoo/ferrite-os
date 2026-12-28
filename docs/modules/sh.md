@@ -33,8 +33,15 @@ The shell crate compiles cleanly with a shared core and three non-overlapping im
 
 ### Track 6: builtins
 
-- Owned files: `user/sh/src/builtins/mod.rs` and any submodules added under `user/sh/src/builtins/`
+- Owned files: `user/sh/src/builtins/mod.rs` and submodules `nav.rs`, `io.rs`, `vars.rs`, `test_cmd.rs`, `lookup.rs`, `control.rs`, `jobs.rs`, `misc.rs`, and `tests.rs`
 - Public interface: `BUILTINS`, `SPECIAL_BUILTINS`, `DECLARATION_BUILTINS`, `names() -> &'static [&'static str]`, `is_builtin(&str) -> bool`, `is_special(&str) -> bool`, `is_declaration(&str) -> bool`, `options_for(&str) -> &'static [&'static str]`, `dispatch(&mut Shell, &str, &[String]) -> Option<Exec<i32>>`, `dispatch_declaration(&mut Shell, &str, &[Arg]) -> Option<Exec<i32>>`
+- Implemented: all 44 builtins in `BUILTINS` (`cd`, `pwd`, `echo`, `printf`, `read`, `export`, `readonly`, `local`, `declare`, `typeset`, `unset`, `set`, `shopt`, `shift`, `getopts`, `let`, `test`, `[`, `true`, `false`, `:`, `alias`, `unalias`, `type`, `command`, `which`, `eval`, `source`, `.`, `exec`, `exit`, `return`, `break`, `continue`, `trap`, `jobs`, `fg`, `bg`, `wait`, `kill`, `umask`, `times`, `history`, `help`) plus option lists in `options_for` for Track 7 completion
+- Integration notes:
+  - `eval` and `source`/`.` delegate execution to `Shell::run_source`, `exec` delegates to `Shell::exec_replace`, `command` delegates non-builtin execution to `Shell::call_external`, `fg`/`bg`/`wait`/`kill` delegate to `Shell::{foreground_job, background_job, wait_jobs, send_signal}`, `jobs` reads `shell.jobs` (calling `reap` best-effort), `trap` delegates to `Shell::set_trap` and checks `Traps::parse_signal` with a built-in signal table fallback, and `history` delegates `-r`/`-w`/`-c`/`-d` to `shell.history`
+  - `type`, `command -v/-V`, `which`, and `source`/`.` check `Shell::find_in_path` when looking up a single `PATH` match and fall back to scanning `PATH` directly so multi-match `-a` and standalone unit tests work before Track 5 lands
+  - `umask` validates options (`-S`, `-p`) and octal/symbolic mode syntax, then returns exit status 1 with a clear error because `fe-abi` and `fe-ulib` do not yet expose a `umask` system call
+  - `times` prints `fe_ulib::time::process_cpu_time()` for shell CPU time and `0m0.000s` for split system and child fields because the ABI exposes total process CPU time only
+  - Special builtin error policy: `shift` out-of-range counts, invalid identifiers passed to `export`/`readonly`/`declare`/`local`/`unset`, and `unset` on readonly variables follow bash-compatible non-aborting semantics by reporting an error and returning status 1 rather than aborting non-interactive scripts. `break` and `continue` outside any loop warn and return status 0, and `cd` returns status 1 without aborting when `PWD` or `OLDPWD` is readonly.
 
 ### Track 7: interactive editing and history
 
