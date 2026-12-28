@@ -28,6 +28,7 @@ const MAX_BLOCK: usize = 1024 * 1024;
 const MAX_DURATION_MS: u32 = 300_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const POLL_STEP: Duration = Duration::from_millis(200);
+const MAX_DEADLINE_SLACK: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Handshake {
@@ -209,10 +210,22 @@ fn send_stream(
     })
 }
 
+fn recv_deadline(req: &Handshake, io_timeout: Duration, start: Instant) -> Instant {
+    let slack = io_timeout.min(MAX_DEADLINE_SLACK);
+    let base_ms = if req.duration_ms > 0 {
+        u64::from(req.duration_ms)
+    } else {
+        u64::from(MAX_DURATION_MS)
+    };
+    start + Duration::from_millis(base_ms).saturating_add(slack)
+}
+
 fn recv_stream(
     stream: &mut TcpStream,
     block_size: usize,
-    max_bytes: Option<u64>,
+    max_bytes: u64,
+    io_timeout: Duration,
+    deadline: Option<Instant>,
 ) -> io::Result<Summary> {
     let mut buf = vec![0u8; block_size];
     let start = Instant::now();
@@ -222,17 +235,28 @@ fn recv_stream(
         if interrupted() {
             break;
         }
+        if let Some(dl) = deadline {
+            let left = dl.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Errno::ETIMEDOUT);
+            }
+            stream.set_read_timeout(Some(left.min(io_timeout).max(Duration::from_millis(1))))?;
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 got = got.saturating_add(n as u64);
-                if let Some(limit) = max_bytes
-                    && got > limit
-                {
+                if got > max_bytes {
                     return Err(Errno::EFBIG);
+                }
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    return Err(Errno::ETIMEDOUT);
                 }
             }
             Err(Errno::EINTR) => continue,
+            Err(Errno::EAGAIN | Errno::ETIMEDOUT) => return Err(Errno::ETIMEDOUT),
             Err(e) => return Err(e),
         }
     }
@@ -266,8 +290,13 @@ fn handle_client(mut stream: TcpStream, io_timeout: Duration) -> io::Result<(Han
 
     let block = req.block_size as usize;
     let summary = if req.mode == MODE_UPLOAD {
-        let cap = (req.target_bytes > 0).then_some(req.target_bytes.saturating_add(block as u64));
-        let stats = recv_stream(&mut stream, block, cap)?;
+        let cap = if req.target_bytes > 0 {
+            req.target_bytes.saturating_add(block as u64).min(MAX_BYTES)
+        } else {
+            MAX_BYTES
+        };
+        let dl = recv_deadline(&req, io_timeout, Instant::now());
+        let stats = recv_stream(&mut stream, block, cap, io_timeout, Some(dl))?;
         stream.write_all(&stats.encode())?;
         stats
     } else {
@@ -308,8 +337,13 @@ fn run_client_addr(target: SocketAddr, req: Handshake, timeout: Duration) -> io:
             Err(_) => Ok(local),
         }
     } else {
-        let cap = (req.target_bytes > 0).then_some(req.target_bytes.saturating_add(block as u64));
-        recv_stream(&mut stream, block, cap)
+        let cap = if req.target_bytes > 0 {
+            req.target_bytes.saturating_add(block as u64).min(MAX_BYTES)
+        } else {
+            MAX_BYTES
+        };
+        let dl = (req.duration_ms > 0).then(|| recv_deadline(&req, timeout, Instant::now()));
+        recv_stream(&mut stream, block, cap, timeout, dl)
     }
 }
 
@@ -605,5 +639,64 @@ mod tests {
             ]),
             2
         );
+    }
+    #[test]
+    fn slow_drip_upload_client_is_cut_off_at_deadline() {
+        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let started = Instant::now();
+            let res = handle_client(stream, Duration::from_millis(250));
+            (res, started.elapsed())
+        });
+
+        let mut cli = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+        let _ = cli.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = cli.set_write_timeout(Some(Duration::from_millis(250)));
+        let req = Handshake {
+            mode: MODE_UPLOAD,
+            duration_ms: 150,
+            block_size: 4096,
+            target_bytes: 0,
+        };
+        cli.write_all(&req.encode()).unwrap();
+        let mut ack = [0u8; 8];
+        cli.read_exact(&mut ack).unwrap();
+        assert_eq!(&ack[0..4], &MAGIC);
+        assert_eq!(ack[4], 0);
+
+        for _ in 0..30 {
+            thread::sleep(Duration::from_millis(40));
+            if cli.write_all(&[0x5Au8]).is_err() {
+                break;
+            }
+        }
+        drop(cli);
+
+        let (res, elapsed) = srv.join().unwrap();
+        assert_eq!(res.unwrap_err(), Errno::ETIMEDOUT);
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "server took too long: {elapsed:?}"
+        );
+
+        // Legitimate duration-mode upload finishes cleanly within the deadline.
+        let listener2 = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = thread::spawn(move || {
+            let (stream, _) = listener2.accept().unwrap();
+            handle_client(stream, Duration::from_secs(2)).unwrap()
+        });
+        let req2 = Handshake {
+            mode: MODE_UPLOAD,
+            duration_ms: 80,
+            block_size: 4096,
+            target_bytes: 0,
+        };
+        let cli_summary = run_client_addr(addr2, req2, Duration::from_secs(2)).unwrap();
+        let (_, srv_summary) = srv2.join().unwrap();
+        assert!(cli_summary.bytes > 0);
+        assert_eq!(cli_summary.bytes, srv_summary.bytes);
     }
 }

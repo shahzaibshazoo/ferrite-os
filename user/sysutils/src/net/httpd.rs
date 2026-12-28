@@ -9,6 +9,7 @@ use fe_ulib::fs::{self, File};
 use fe_ulib::io::{Read, Seek, SeekFrom, Write};
 use fe_ulib::net::{TcpListener, TcpStream};
 use fe_ulib::prelude::*;
+use fe_ulib::time::Instant;
 use fe_ulib::{Errno, io, path, poll, signal, thread};
 use fe_util::args::Command;
 use fe_util::text::size::human_size;
@@ -25,6 +26,7 @@ const MAX_DIR_ENTRIES: usize = 4096;
 const MAX_WORKERS: usize = 16;
 const FILE_CHUNK: usize = 32 * 1024;
 const POLL_STEP: Duration = Duration::from_millis(200);
+const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
 struct ServerConfig {
@@ -305,10 +307,16 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, u16> {
+fn read_request(stream: &mut TcpStream, timeout: Duration) -> Result<Option<Request>, u16> {
+    let deadline = Instant::now() + timeout;
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     let header_end = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(408);
+        }
+        let _ = stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
         match stream.read(&mut chunk) {
             Ok(0) => {
                 if buf.is_empty() {
@@ -324,6 +332,9 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<Request>, u16> {
                 buf.extend_from_slice(&chunk[..take]);
                 if let Some(end) = find_header_end(&buf) {
                     break end;
+                }
+                if Instant::now() >= deadline {
+                    return Err(408);
                 }
             }
             Err(Errno::EINTR) => continue,
@@ -520,7 +531,7 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, cfg: &ServerConfig
     let _ = stream.set_read_timeout(Some(cfg.timeout));
     let _ = stream.set_write_timeout(Some(cfg.timeout));
 
-    let req = match read_request(&mut stream) {
+    let req = match read_request(&mut stream, cfg.timeout) {
         Ok(Some(r)) => r,
         Ok(None) => return,
         Err(status) => {
@@ -715,6 +726,7 @@ pub fn main(args: &[String]) -> i32 {
                 let prev = active.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_WORKERS {
                     active.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(cfg.timeout.min(OVERLOAD_WRITE_TIMEOUT)));
                     let _ = send_simple(&mut stream, 503, "", false);
                     continue;
                 }
@@ -961,5 +973,58 @@ mod tests {
         assert_eq!(main(&[path::join(&root, "no-such-dir")]), 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn slowloris_drip_returns_408_request_timeout() {
+        let root = make_temp_dir("slowloris");
+        fs::write(&path::join(&root, "index.html"), b"hi").unwrap();
+        let cfg = ServerConfig {
+            root: root.clone(),
+            allow_listing: false,
+            quiet: true,
+            timeout: Duration::from_millis(200),
+        };
+        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (s, peer) = listener.accept().unwrap();
+            handle_connection(s, peer, &cfg);
+        });
+
+        let started = fe_ulib::time::Instant::now();
+        let mut cli = TcpStream::connect(addr).unwrap();
+        let _ = cli.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = cli.set_write_timeout(Some(Duration::from_secs(1)));
+        cli.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+
+        let mut got_response = false;
+        for _ in 0..16 {
+            if poll::wait_readable(&cli, Some(Duration::from_millis(45))).unwrap_or(false) {
+                got_response = true;
+                break;
+            }
+            if cli.write_all(b"X-Drip: a\r\n").is_err() {
+                got_response = true;
+                break;
+            }
+        }
+        if !got_response {
+            let _ = cli.shutdown(fe_ulib::net::Shutdown::Write);
+        }
+        let mut resp = Vec::new();
+        let _ = cli.read_to_end(&mut resp);
+        let elapsed = started.elapsed();
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&root);
+
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 408 Request Timeout\r\n"),
+            "expected 408, got: {text:?} after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "slowloris timeout took too long: {elapsed:?}"
+        );
     }
 }
