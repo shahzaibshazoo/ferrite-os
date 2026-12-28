@@ -515,9 +515,9 @@ fn fold_line(
     for ch in line.chars() {
         let next = next_col(col, ch, bytes_mode);
         if next > width && !cur.is_empty() {
-            if spaces && let Some(pos) = cur.rfind(|c: char| c == ' ' || c == '\t') {
+            if spaces && let Some(pos) = cur.rfind([' ', '\t']) {
                 let split_at = pos + 1;
-                out.extend_from_slice(cur[..split_at].as_bytes());
+                out.extend_from_slice(&cur.as_bytes()[..split_at]);
                 out.push(b'\n');
                 let rem = String::from(&cur[split_at..]);
                 cur = rem;
