@@ -1,0 +1,9 @@
+[package]
+name = "fe-font"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "TrueType fonts, glyph cache and text layout"
+
+[dependencies]
+libm = "0.2"

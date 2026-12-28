@@ -1,0 +1,10 @@
+# A small image builder for kernel tests. Not part of the workspace, `xtask` builds the real image.
+[package]
+name = "mkimg"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fe-vfs = { path = "../../../crates/fe-vfs" }
+
+[workspace]

@@ -1,0 +1,15 @@
+[package]
+name = "viewer"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Image viewer"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-image = { workspace = true }
+fe-ulib = { workspace = true }
+fe-ui = { workspace = true }
+fe-gfx = { workspace = true }
+fe-font = { workspace = true }
+fe-theme = { workspace = true }

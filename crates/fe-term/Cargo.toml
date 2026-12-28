@@ -1,0 +1,9 @@
+[package]
+name = "fe-term"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Terminal emulator state machine"
+
+[dependencies]
+fe-abi = { workspace = true }

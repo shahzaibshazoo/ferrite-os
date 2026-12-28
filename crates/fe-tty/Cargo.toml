@@ -1,0 +1,10 @@
+[package]
+name = "fe-tty"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Terminal line discipline and pseudo terminals"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-util = { workspace = true }

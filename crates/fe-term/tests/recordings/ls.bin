@@ -1,0 +1,22 @@
+ README.md             backup.tar.gz   [0m[01;36mlink-to-readme[0m@   [01;32mrun.sh[0m*
+'a name with spaces'   [01;34mbin[0m/            notes.txt         song.mp3
+ archive.zip           [01;36mbroken-link[0m@    photo.png         [01;34msrc[0m/
+ [01;34massets[0m/               [01;34mdocs[0m/           [33mpipe[0m|             漢字ファイル.txt
+
+total 4
+-rw-rw-r-- 1  0 2026  README.md
+-rw-rw-r-- 1  0 2026 'a name with spaces'
+-rw-rw-r-- 1  0 2026  archive.zip
+drwxrwxr-x 2 40 2026  [0m[01;34massets[0m
+-rw-rw-r-- 1  0 2026  backup.tar.gz
+drwxrwxr-x 2 40 2026  [01;34mbin[0m
+lrwxrwxrwx 1  7 2026  [01;36mbroken-link[0m -> missing
+drwxrwxr-x 2 60 2026  [01;34mdocs[0m
+lrwxrwxrwx 1  9 2026  [01;36mlink-to-readme[0m -> README.md
+-rw-rw-r-- 1  0 2026  notes.txt
+-rw-rw-r-- 1  0 2026  photo.png
+prw-rw-r-- 1  0 2026  [33mpipe[0m
+-rwxrwxr-x 1 10 2026  [01;32mrun.sh[0m
+-rw-rw-r-- 1  0 2026  song.mp3
+drwxrwxr-x 2 40 2026  [01;34msrc[0m
+-rw-rw-r-- 1  0 2026  漢字ファイル.txt

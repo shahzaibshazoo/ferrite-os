@@ -1,0 +1,11 @@
+[package]
+name = "fe-theme"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Colours, icons, logo and wallpapers"
+
+[dependencies]
+fe-gfx = { workspace = true }
+fe-font = { workspace = true }
+libm = "0.2"

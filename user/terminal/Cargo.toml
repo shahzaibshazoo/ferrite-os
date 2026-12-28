@@ -1,0 +1,15 @@
+[package]
+name = "terminal"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Terminal window"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-ulib = { workspace = true }
+fe-ui = { workspace = true }
+fe-gfx = { workspace = true }
+fe-font = { workspace = true }
+fe-theme = { workspace = true }
+fe-term = { workspace = true }

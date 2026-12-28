@@ -1,0 +1,10 @@
+[package]
+name = "fe-display"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Protocol between the compositor and its clients"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-ulib = { workspace = true }

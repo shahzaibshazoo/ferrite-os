@@ -1,0 +1,372 @@
+//! tmpfs and directory listings.
+
+mod common;
+
+use common::*;
+use fe_abi::Errno;
+use fe_abi::fs::{FileType, open};
+use fe_hal::fs::{FileSystem, NewNode};
+use std::collections::{BTreeMap, HashSet};
+
+#[test]
+fn files_are_sparse_and_read_zeros_in_holes() {
+    let s = sys();
+    let f = s
+        .open("/f", open::READ | open::WRITE | open::CREATE)
+        .unwrap();
+    f.write(10_000, b"far").unwrap();
+    let st = f.stat().unwrap();
+    assert_eq!((st.size, st.allocated), (10_003, 4096));
+    let data = read_all(&f).unwrap();
+    assert_eq!(&data[10_000..], b"far");
+    assert!(data[..10_000].iter().all(|&b| b == 0));
+    // A terabyte of nothing costs nothing.
+    f.truncate(1 << 40).unwrap();
+    assert_eq!(f.stat().unwrap().allocated, 4096);
+    let mut buf = [1; 8];
+    assert_eq!(f.read((1 << 40) - 4, &mut buf), Ok(4));
+    assert_eq!(buf[..4], [0; 4]);
+    assert_eq!(f.read(u64::MAX, &mut buf), Ok(0));
+    assert_eq!(f.write(u64::MAX - 1, b"ab"), Err(Errno::EFBIG));
+    assert_eq!(f.truncate(u64::MAX), Err(Errno::EFBIG));
+}
+
+#[test]
+fn shrinking_and_growing_does_not_bring_data_back() {
+    let s = sys();
+    let f = s
+        .open("/f", open::READ | open::WRITE | open::CREATE)
+        .unwrap();
+    f.write(0, &[7; 9000]).unwrap();
+    f.truncate(5000).unwrap();
+    assert_eq!(f.stat().unwrap().allocated, 8192);
+    f.truncate(9000).unwrap();
+    let data = read_all(&f).unwrap();
+    assert!(data[..5000].iter().all(|&b| b == 7));
+    assert!(data[5000..].iter().all(|&b| b == 0));
+    f.truncate(0).unwrap();
+    assert_eq!(f.stat().unwrap().allocated, 0);
+}
+
+#[test]
+fn random_writes_and_truncates_match_a_vector() {
+    let s = sys();
+    let f = s
+        .open("/f", open::READ | open::WRITE | open::CREATE)
+        .unwrap();
+    let mut model: Vec<u8> = Vec::new();
+    let mut rng = Rng(99);
+    for step in 0..2000 {
+        let at = rng.below(30_000) as usize;
+        if rng.below(5) == 0 {
+            f.truncate(at as u64).unwrap();
+            model.resize(at, 0);
+        } else {
+            let data = vec![step as u8 | 1; rng.below(9000) as usize];
+            f.write(at as u64, &data).unwrap();
+            if !data.is_empty() {
+                model.resize(model.len().max(at + data.len()), 0);
+                model[at..at + data.len()].copy_from_slice(&data);
+            }
+        }
+        if step % 50 == 0 {
+            assert_eq!(read_all(&f).unwrap(), model, "step {step}");
+        }
+    }
+    assert_eq!(read_all(&f).unwrap(), model);
+}
+
+#[test]
+fn the_size_limit_holds_and_space_comes_back() {
+    let s = sys();
+    s.mkdir("/t").unwrap();
+    let fs = tmpfs(16 * 4096);
+    s.vfs
+        .mount(
+            &s.su,
+            &s.root,
+            "/t",
+            fs.clone(),
+            fe_vfs::MountOptions::new(""),
+        )
+        .unwrap();
+    let f = s.open("/t/f", open::WRITE | open::CREATE).unwrap();
+    // Only part fits, then nothing.
+    assert_eq!(f.write(0, &[1; 20 * 4096]).unwrap().0, 16 * 4096);
+    assert_eq!(f.write(16 * 4096, b"x"), Err(Errno::ENOSPC));
+    assert_eq!(f.stat().unwrap().size, 16 * 4096);
+    // Writing over what is there needs no space.
+    assert_eq!(f.write(100, b"x").unwrap().0, 1);
+    let info = fs.statfs().unwrap();
+    assert_eq!((info.total_bytes, info.free_bytes), (16 * 4096, 0));
+    assert_eq!(fe_abi::sys::text(&info.fs_type), "tmpfs");
+
+    // An open file keeps its space until it is closed.
+    s.vfs.unlink(&s.su, &s.root, "/t/f").unwrap();
+    assert_eq!(fs.statfs().unwrap().free_bytes, 0);
+    assert_eq!(s.write("/t/g", b"x"), Err(Errno::ENOSPC));
+    drop(f);
+    assert_eq!(fs.statfs().unwrap().free_bytes, 16 * 4096);
+    s.write("/t/g", b"x").unwrap();
+}
+
+#[test]
+fn the_number_of_files_is_limited() {
+    let s = sys();
+    s.mkdir("/t").unwrap();
+    let fs = tmpfs(4096);
+    s.vfs
+        .mount(
+            &s.su,
+            &s.root,
+            "/t",
+            fs.clone(),
+            fe_vfs::MountOptions::new(""),
+        )
+        .unwrap();
+    s.write("/t/a", b"").unwrap();
+    let mut made = 1;
+    let error = loop {
+        match s.vfs.link(&s.su, &s.root, "/t/a", &format!("/t/l{made}")) {
+            Ok(()) => made += 1,
+            Err(e) => break e,
+        }
+    };
+    // The root and 1023 names.
+    assert_eq!((error, made), (Errno::ENOSPC, 1023));
+    assert_eq!(s.write("/t/b", b""), Err(Errno::ENOSPC));
+    s.vfs.unlink(&s.su, &s.root, "/t/l1").unwrap();
+    s.write("/t/b", b"").unwrap();
+    assert_eq!(fs.statfs().unwrap().free_inodes, 0);
+}
+
+#[test]
+fn hard_links_share_one_file() {
+    let s = sys();
+    let (v, su, cwd) = (&s.vfs, &s.su, &s.root);
+    s.write("/a", b"one").unwrap();
+    v.link(su, cwd, "/a", "/b").unwrap();
+    s.write("/b", b"two").unwrap();
+    assert_eq!(s.read("/a").unwrap(), b"two");
+    assert_eq!(v.stat(su, cwd, "/a", 0).unwrap().nlink, 2);
+    // Moving one name of a file onto the other does nothing.
+    v.rename(su, cwd, "/a", "/b").unwrap();
+    assert_eq!(s.names("/"), ["a", "b"]);
+    v.unlink(su, cwd, "/a").unwrap();
+    assert_eq!(v.stat(su, cwd, "/b", 0).unwrap().nlink, 1);
+    s.mkdir("/d").unwrap();
+    assert_eq!(v.link(su, cwd, "/d", "/e"), Err(Errno::EPERM));
+    // A link to a link is a second name of the link itself.
+    v.symlink(su, cwd, "b", "/s").unwrap();
+    v.link(su, cwd, "/s", "/s2").unwrap();
+    assert_eq!(v.stat(su, cwd, "/s2", 1).unwrap().kind, FileType::Symlink);
+}
+
+#[test]
+fn directory_link_counts_and_times() {
+    let s = sys();
+    let (v, su, cwd) = (&s.vfs, &s.su, &s.root);
+    let stat = |p: &str| v.stat(su, cwd, p, 0).unwrap();
+    s.mkdir("/a").unwrap();
+    s.mkdir("/b").unwrap();
+    s.mkdir("/a/x").unwrap();
+    assert_eq!((stat("/").nlink, stat("/a").nlink), (4, 3));
+    let before = stat("/b");
+    v.rename(su, cwd, "/a/x", "/b/x").unwrap();
+    assert_eq!((stat("/a").nlink, stat("/b").nlink), (2, 3));
+    assert!(stat("/b").mtime > before.mtime);
+    let created = stat("/b/x").mtime;
+    s.write("/b/x/f", b"1").unwrap();
+    assert!(stat("/b/x").mtime > created);
+    v.chmod(su, cwd, "/b/x/f", 0o600).unwrap();
+    let f = stat("/b/x/f");
+    assert!(f.ctime > f.mtime);
+}
+
+#[test]
+fn records_are_packed_and_small_buffers_are_refused() {
+    let s = sys();
+    s.write("/a", b"").unwrap();
+    s.mkdir("/a-directory-with-a-longer-name").unwrap();
+    s.vfs.symlink(&s.su, &s.root, "a", "/l").unwrap();
+    let dir = s.open("/", open::READ).unwrap();
+    let mut buf = [0xAA; 256];
+    let (used, cookie) = dir.readdir(0, &mut buf).unwrap();
+    let entries = records(&buf[..used]);
+    let kinds: Vec<(&str, u8)> = entries.iter().map(|e| (e.0.as_str(), e.2)).collect();
+    assert_eq!(
+        kinds,
+        [
+            ("a", FileType::File as u8),
+            ("a-directory-with-a-longer-name", FileType::Dir as u8),
+            ("l", FileType::Symlink as u8)
+        ]
+    );
+    assert_eq!(dir.readdir(cookie, &mut buf), Ok((0, cookie)));
+    // One record of "a" takes 24 bytes.
+    assert_eq!(dir.readdir(0, &mut buf[..23]), Err(Errno::EINVAL));
+    let (used, next) = dir.readdir(0, &mut buf[..24]).unwrap();
+    assert_eq!(used, 24);
+    // The next one does not fit: an error, not the end.
+    assert_eq!(dir.readdir(next, &mut buf[..24]), Err(Errno::EINVAL));
+    assert_eq!(list(&dir, 56).len(), 3);
+    let file = s.open("/a", open::READ).unwrap();
+    assert_eq!(file.readdir(0, &mut buf), Err(Errno::ENOTDIR));
+}
+
+#[test]
+fn deleting_while_listing_removes_everything() {
+    let s = sys();
+    s.mkdir("/d").unwrap();
+    for i in 0..500 {
+        s.write(&format!("/d/file-{i}"), b"").unwrap();
+    }
+    let dir = s.open("/d", open::READ).unwrap();
+    let mut buf = [0; 200];
+    let mut cookie = 0;
+    let mut seen = 0;
+    loop {
+        let (used, next) = dir.readdir(cookie, &mut buf).unwrap();
+        if used == 0 {
+            break;
+        }
+        cookie = next;
+        for (name, ..) in records(&buf[..used]) {
+            s.vfs.unlink(&s.su, &s.root, &format!("/d/{name}")).unwrap();
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 500);
+    s.vfs.rmdir(&s.su, &s.root, "/d").unwrap();
+}
+
+#[test]
+fn entries_that_stay_are_listed_exactly_once() {
+    let s = sys();
+    s.mkdir("/d").unwrap();
+    for i in 0..300 {
+        s.write(&format!("/d/stays-{i}"), b"").unwrap();
+    }
+    for i in 0..300 {
+        s.write(&format!("/d/goes-{i}"), b"").unwrap();
+    }
+    let dir = s.open("/d", open::READ).unwrap();
+    let mut buf = [0; 128];
+    let mut cookie = 0;
+    let mut rng = Rng(7);
+    let mut count: BTreeMap<String, u32> = BTreeMap::new();
+    let mut added = 0;
+    let mut gone = HashSet::new();
+    loop {
+        let (used, next) = dir.readdir(cookie, &mut buf).unwrap();
+        if used == 0 {
+            break;
+        }
+        cookie = next;
+        for (name, ..) in records(&buf[..used]) {
+            assert!(!gone.contains(&name), "{name} was listed after removal");
+            *count.entry(name).or_default() += 1;
+        }
+        let victim = format!("goes-{}", rng.below(300));
+        if gone.insert(victim.clone()) {
+            s.vfs
+                .unlink(&s.su, &s.root, &format!("/d/{victim}"))
+                .unwrap();
+        }
+        if added < 100 {
+            s.write(&format!("/d/new-{added}"), b"").unwrap();
+            added += 1;
+        }
+    }
+    assert!(count.values().all(|&n| n == 1));
+    assert_eq!(
+        count.keys().filter(|n| n.starts_with("stays-")).count(),
+        300
+    );
+}
+
+#[test]
+fn renaming_within_a_directory_does_not_list_twice() {
+    let s = sys();
+    s.mkdir("/d").unwrap();
+    for i in 0..50 {
+        s.write(&format!("/d/{i}"), b"").unwrap();
+    }
+    let dir = s.open("/d", open::READ).unwrap();
+    let mut buf = [0; 24];
+    let mut cookie = 0;
+    let mut seen = 0;
+    loop {
+        let (used, next) = dir.readdir(cookie, &mut buf).unwrap();
+        if used == 0 {
+            break;
+        }
+        cookie = next;
+        seen += 1;
+        assert!(seen <= 50, "the listing does not end");
+        let name = records(&buf[..used])[0].0.clone();
+        s.vfs
+            .rename(
+                &s.su,
+                &s.root,
+                &format!("/d/{name}"),
+                &format!("/d/{name}.bak"),
+            )
+            .unwrap();
+    }
+    assert_eq!(seen, 50);
+}
+
+#[test]
+fn the_file_system_alone_checks_names_and_kinds() {
+    let fs = tmpfs(1 << 16);
+    let node = fe_hal::fs::NewNode::default();
+    let dir = fs.mkdir(1, "d", node).unwrap();
+    let file = fs.create(1, "f", node).unwrap();
+    for bad in ["", ".", "..", "a/b"] {
+        assert_eq!(fs.create(1, bad, node), Err(Errno::EINVAL), "{bad:?}");
+    }
+    assert_eq!(fs.create(file, "x", node), Err(Errno::ENOTDIR));
+    assert_eq!(fs.lookup(file, "x"), Err(Errno::ENOTDIR));
+    assert_eq!(fs.unlink(1, "d", 0), Err(Errno::EISDIR));
+    assert_eq!(fs.rmdir(1, "f", 0), Err(Errno::ENOTDIR));
+    let below = fs.mkdir(dir, "e", node).unwrap();
+    assert_eq!(fs.rename(1, "d", below, "d", 0), Err(Errno::EINVAL));
+    assert_eq!(fs.rename(1, "d", 1, "f", 0), Err(Errno::ENOTDIR));
+    assert_eq!(fs.rename(1, "f", 1, "d", 0), Err(Errno::EISDIR));
+    // Calls on inodes that do not exist are errors, not panics.
+    assert_eq!(fs.read(999, 0, &mut [0]), Err(Errno::ENOENT));
+    fs.hold(999);
+    fs.forget(999);
+    fs.forget(1);
+    assert!(fs.stat(1).is_ok());
+}
+
+/// Any user can make links in /tmp, so their targets must not be free memory.
+#[test]
+fn long_link_targets_count_against_the_size_limit() {
+    let fs = tmpfs(4 * 4096);
+    let node = NewNode {
+        mode: 0o777,
+        uid: 1,
+        gid: 1,
+        now: 2,
+    };
+    let long = "x".repeat(4096);
+    for name in ["a", "b", "c", "d"] {
+        fs.symlink(1, name, &long, node).unwrap();
+    }
+    assert_eq!(fs.statfs().unwrap().free_bytes, 0);
+    assert_eq!(fs.symlink(1, "e", &long, node), Err(Errno::ENOSPC));
+    fs.symlink(1, "short", "target", node).unwrap();
+    fs.unlink(1, "a", 3).unwrap();
+    assert_eq!(fs.statfs().unwrap().free_bytes, 4096);
+    fs.symlink(1, "e", &long, node).unwrap();
+    // A held link keeps its page until the last user is gone.
+    let ino = fs.lookup(1, "e").unwrap();
+    fs.hold(ino);
+    fs.unlink(1, "e", 4).unwrap();
+    assert_eq!(fs.statfs().unwrap().free_bytes, 0);
+    fs.forget(ino);
+    assert_eq!(fs.statfs().unwrap().free_bytes, 4096);
+}

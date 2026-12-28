@@ -1,0 +1,10 @@
+[package]
+name = "ktest"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Checks of the kernel from the side of a program"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-ulib = { workspace = true }

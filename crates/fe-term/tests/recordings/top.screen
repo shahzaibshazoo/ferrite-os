@@ -1,0 +1,9 @@
+top - 11:11:11 up 1 days, 11:11,  1 user,  load average: 1.11, 1.11, 1.11
+Tasks: 1 total, 1 running, 1 sleep, 1 d-sleep, 1 stopped, 1 zombie
+%Cpu(s): 11.1 us,  1.1 sy,  1.1 ni, 11.1 id,  1.1 wa,  1.1 hi,  1.1 si,  1.1 st
+MiB Mem :  11111.1 total,   1111.1 free,   1111.1 used,   1111.1 buff/cache
+MiB Swap:  11111.1 total,     11.1 free,  11111.1 used.   1111.1 avail Mem
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+      1 root      11   1   11111   1111   1111 R   1.1   1.1   1:11.11 top
+cursor 8 0

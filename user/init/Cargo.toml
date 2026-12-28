@@ -1,0 +1,11 @@
+[package]
+name = "init"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "First process: mounts, first boot setup and services"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-ulib = { workspace = true }
+fe-users = { workspace = true }

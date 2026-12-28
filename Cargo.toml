@@ -1,0 +1,44 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "kernel", "user/*", "xtask"]
+default-members = ["xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+fe-abi = { path = "crates/fe-abi" }
+fe-hal = { path = "crates/fe-hal" }
+fe-image = { path = "crates/fe-image" }
+fe-bcm = { path = "crates/fe-bcm" }
+fe-display = { path = "crates/fe-display" }
+fe-ext2 = { path = "crates/fe-ext2" }
+fe-fat = { path = "crates/fe-fat" }
+fe-font = { path = "crates/fe-font" }
+fe-genet = { path = "crates/fe-genet" }
+fe-gfx = { path = "crates/fe-gfx" }
+fe-net = { path = "crates/fe-net" }
+fe-pcie = { path = "crates/fe-pcie" }
+fe-sd = { path = "crates/fe-sd" }
+fe-ssh = { path = "crates/fe-ssh" }
+fe-term = { path = "crates/fe-term" }
+fe-theme = { path = "crates/fe-theme" }
+fe-tty = { path = "crates/fe-tty" }
+fe-ui = { path = "crates/fe-ui" }
+fe-ulib = { path = "crates/fe-ulib" }
+fe-usb = { path = "crates/fe-usb" }
+fe-users = { path = "crates/fe-users" }
+fe-util = { path = "crates/fe-util" }
+fe-vfs = { path = "crates/fe-vfs" }
+fe-xhci = { path = "crates/fe-xhci" }
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 2
+codegen-units = 1
+lto = "thin"
+debug = "line-tables-only"

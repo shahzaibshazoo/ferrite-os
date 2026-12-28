@@ -1,0 +1,14 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Builds images, runs the emulator and drives end to end tests"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-abi = { workspace = true }
+fe-hal = { workspace = true, features = ["mock"] }
+fe-ext2 = { workspace = true }
+fe-fat = { workspace = true }
+fe-vfs = { workspace = true }

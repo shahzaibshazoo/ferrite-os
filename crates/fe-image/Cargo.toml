@@ -1,0 +1,9 @@
+[package]
+name = "fe-image"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "PNG, JPEG, GIF, BMP and QOI images"
+
+[dependencies]
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }

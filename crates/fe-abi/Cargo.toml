@@ -1,0 +1,6 @@
+[package]
+name = "fe-abi"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Contract between the Ferrite kernel and user programs"

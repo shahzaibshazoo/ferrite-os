@@ -1,0 +1,14 @@
+[package]
+name = "textedit"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Text editor"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-ulib = { workspace = true }
+fe-ui = { workspace = true }
+fe-gfx = { workspace = true }
+fe-font = { workspace = true }
+fe-theme = { workspace = true }

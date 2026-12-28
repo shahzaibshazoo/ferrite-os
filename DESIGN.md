@@ -1,0 +1,202 @@
+# Ferrite OS design
+
+This file is the contract between all modules. Read it before writing code. If something here is wrong or
+missing, say so in your report instead of quietly doing it another way.
+
+## 1. What we build
+
+Ferrite is a complete operating system for the Raspberry Pi 4: its own kernel, drivers, file systems,
+network services, command line, SSH server and a themed graphical desktop with applications.
+
+Rules that always hold:
+
+1. **Rust and AArch64 assembly only.** No C, no C++, no build scripts that call a C compiler, no `cc` crate,
+   no crate that contains C. Third party crates must be pure Rust, `no_std` capable and well known. Already
+   approved: smoltcp, the RustCrypto family, curve25519-dalek, ed25519-dalek, x25519-dalek, ml-kem, argon2,
+   miniz_oxide, libm, bitflags, managed, heapless. Anything else needs a good reason in your report.
+2. **The only closed parts are the boot files of the Raspberry Pi itself** (`start4.elf`, `fixup4.dat`). They run
+   on the video processor before our kernel starts.
+3. **It must work on the real board**, not only in the emulator. QEMU does not model caches, clocks, timing or
+   power. Follow the hardware rules in section 4 even where QEMU does not care.
+4. **No made up results.** A test that was not run is reported as not run. No stubs that pretend to work: a missing
+   feature returns an error or is absent from the interface.
+5. Never copy code from GPL projects. Read documentation and register descriptions, then write your own.
+
+## 2. Layout and ownership
+
+```
+crates/fe-abi      system call numbers and shared structs          (contract, do not change)
+crates/fe-hal      traits for drivers, file systems, test mocks    (contract, do not change)
+crates/fe-*        libraries, each owned by one author
+kernel/            the kernel binary, target aarch64-unknown-none-softfloat
+user/*             programs, target aarch64-unknown-none, linked with user/user.ld
+xtask/             host tool: builds images, runs QEMU, drives end to end tests
+assets/            fonts and other data files that go into the system image
+third_party/       fonts and boot firmware as downloaded, with their licences
+```
+
+You own only the files named in your task. Never edit another module, the root `Cargo.toml`, `.cargo/`, `env.sh`
+or this file. If you need a change there, describe it in your report. Public interfaces that other modules use are
+documented with `///` comments and a short `README.md` in the crate (what it is, a usage example, limits).
+
+**Work that exists already.** If your paths contain code when you start, an earlier session of yours was interrupted.
+Read all of it first, run its tests, keep what is good and continue from there. Do not start over, and do not trust
+that something works only because it is there.
+
+### Build and test
+
+```
+source /home/zuu/ferrite/env.sh <your-task-name>     # sets toolchain paths and your own target directory
+cargo test -p fe-xyz                                  # tests run on the laptop
+cargo build --release -p fe-xyz --target aarch64-unknown-none            # user side libraries and programs
+cargo build --release -p fe-xyz --target aarch64-unknown-none-softfloat  # everything the kernel uses
+```
+
+The laptop has 8 cores and little free memory and disk. Keep `CARGO_BUILD_JOBS` as it is, run one build at a time, and never
+run `cargo clean` or `cargo update`. The tests of one crate finish within about a minute. Temporary files go to
+`$CARGO_TARGET_DIR/tmp`. Do not run git commands, the integrator commits.
+
+### Code style
+
+Edition 2024, `cargo fmt` clean, no compiler warnings, `cargo clippy` without errors. Every `unsafe` block has a
+`// SAFETY:` comment. No `unwrap` or `expect` on anything that depends on input, hardware or other processes. Panics
+are for broken internal invariants only. Comments explain why, in plain short sentences. Text that users see is
+plain English in sentence case, without emoji, without em dashes and without semicolons. Never mention tools or AI
+systems that helped to write the code.
+
+## 3. Boot and storage
+
+The Pi firmware reads the FAT32 boot partition of a USB stick or SD card and loads into memory:
+
+- `kernel8.img`, loaded at physical 0x80000
+- `system.img`, the initial ramdisk: a read-only "romfs" with all programs, fonts and defaults
+- the device tree, address in x0
+
+```
+/          romfs from system.img, read-only
+/bin       programs. coreutils and sysutils are single binaries with symbolic links
+/usr/share fonts, wallpapers, icons, help pages, default configuration (/usr/share/defaults)
+/data      ext2 partition of the boot medium, or tmpfs when there is none
+/etc /home /var   bind mounts of /data/etc, /data/home, /data/var
+/boot      FAT32 boot partition
+/tmp /run  tmpfs      /dev  devfs      /proc  procfs
+```
+
+Pid 1 is `/bin/init`. It mounts everything, fills `/data` on the first boot, then starts the services.
+
+Devices: `/dev/null zero full random urandom tty console ptmx pts/N kmsg input fb0`, disks as `/dev/sd0`, `/dev/usb0`
+with partitions `/dev/usb0p1`.
+
+## 4. Hardware rules (BCM2711)
+
+- Peripherals at 0xFC000000 to 0xFF7FFFFF, GIC-400 at 0xFF841000 and 0xFF842000, PCIe window at 0x6_0000_0000 which
+  maps to PCI address 0xC000_0000. `third_party/firmware/bcm2711-rpi-4-b.dtb` has every address and interrupt number.
+  Readable form: `/run/media/zuu/backup2/ferrite_build/ref/pi4.dts`. SPI n in the device tree is GIC interrupt n + 32.
+- **Bus masters do not see the CPU caches.** All memory a device reads or writes comes from `Env::dma_alloc`, which is
+  uncached and below 1 GiB. Never hand a device the address of a normal buffer. Call `dma_wmb` before the register
+  write that starts a transfer and `dma_rmb` after the register read that shows it finished.
+- Every wait on hardware has a timeout and an error path. A missing or broken device never stops the boot.
+- Respect reset and power-up times from the specifications, even though QEMU answers at once.
+- The emulated board is QEMU 11.2 `raspi4b` with its real GENET, PCIe, EMMC, mailbox and RNG200 models. The model sources are in
+  `/run/media/zuu/backup2/ferrite_build/ref/qemu` as a description of behaviour. Handle both QEMU and hardware with the same code path
+  where possible. In QEMU the SD card sits on the older EMMC controller at 0xFE300000, on the real board on EMMC2 at 0xFE340000.
+
+## 5. Kernel
+
+Virtual addresses are 39 bits. The kernel lives in the upper half and maps all physical memory at
+`0xFFFF_FF80_0000_0000 + physical`. Each process has its own lower half and an address space id.
+Four cores, preemptive priority scheduling, kernel threads and user threads. The kernel is built without
+floating point, user threads get their full register set saved on a switch.
+
+`kernel/KERNEL.md` describes the internal interfaces for kernel authors.
+
+The kernel log is plain text, one message per line: `[    1.234567] usb: new keyboard`. Seconds since the start come first. Problems
+have a word after the bracket: `[    1.234567] error: ...`, `warn: ...` or `debug: ...`. Other messages have none.
+
+## 6. Programs
+
+Programs use `fe-ulib`, a small standard library in the spirit of Rust's `std`:
+
+```rust
+#![cfg_attr(target_os = "none", no_std, no_main)]
+use fe_ulib::prelude::*;
+fe_ulib::entry!(main);
+fn main() -> i32 {
+    println!("hello");
+    0
+}
+```
+
+`fe-ulib` has two back ends with the same interface: system calls on `target_os = "none"`, and Rust's `std` on the laptop.
+So every program also runs on the laptop with `cargo run`, which is how programs are developed and tested before the
+kernel is ready. Code outside `fe-ulib` never calls the kernel directly.
+
+Conventions: exit code 0 for success, 1 for failure, 2 for wrong usage. Errors go to standard error as `name: subject: reason`.
+Every program understands `--help`. Configuration files are plain `key = value` lines with `#` comments, in `/etc` for the machine and in
+`~/.config` for a user. `/etc/ferrite.conf` holds hostname, timezone, keyboard, services. The user's appearance settings are in
+`~/.config/appearance.conf` with the keys `theme`, `accent`, `wallpaper`, `scale`, `reduce_motion`, `font_size`, `clock_24h`.
+
+## 7. Security model
+
+Users and groups as on Unix, file permissions are enforced by the kernel. Accounts live in `/etc/passwd`, `/etc/group` and
+`/etc/shadow` (mode 600) with argon2id hashes. **There is no default password.** The first boot asks for a user name and password on
+the screen, or reads them from the image that `xtask` built. SSH password login works only for accounts that have a password, root login over
+SSH is off. All cryptography comes from the approved crates, never write your own primitives. Compare secrets in constant time. Everything that
+arrives from the network, a USB device, a disk or another process is untrusted: check lengths and offsets, use checked arithmetic, never panic
+on bad input, and bound memory use.
+
+## 8. Graphics
+
+`compositor` owns the frame buffer and the input devices. It draws window frames, shadows and the pointer, and combines
+the windows. Clients connect to the local socket `display`, draw into shared memory with `fe-ui` and send which area changed.
+The compositor copies the area, shows it and answers `FrameDone`. A client waits for that before it draws again.
+`desktop` is an ordinary client with extra rights: wallpaper, bar, launcher, notifications, login and lock screen.
+`remoted` serves the screen over the RFB (VNC) protocol, by default only on 127.0.0.1 so that it is reached through an SSH tunnel.
+
+Pixels are 0xAARRGGBB with premultiplied alpha. Coordinates in `fe-ui` are logical pixels, the scale (1.0 to 2.0) is applied when drawing.
+The default screen is 1280 x 720 in the emulator and the native mode on the board. Everything must also look right at 1920 x 1080 and at 1024 x 600.
+There is no GPU, so drawing is done by the CPU: redraw only what changed, and avoid full screen effects while something moves.
+
+### Visual language
+
+The name comes from ferrite core memory: small dark rings threaded on enamelled copper wire. The look takes from that: cool, precise, technical,
+quiet. Surfaces are flat. Lines are one pixel and crisp. Shadows appear only under things that float. Colour is used for meaning and
+for the one element that matters most, not as decoration. No gradients on controls, no glass blur, no glow, no emoji, no clip art.
+
+Typeface: IBM Plex Sans for the interface (Regular, Medium, SemiBold), IBM Plex Mono for code and terminals (Regular, SemiBold). Sizes in
+logical pixels: 11 caption, 13 body, 15 emphasised body and dialog titles, 20 section title, 28 page title. Sentence case everywhere.
+
+Spacing uses steps of 4. Controls are 30 high, list rows 32, title bars 34, the bar at the bottom 44. Corner radius 6 for controls, 10 for windows and
+cards, full for switches. Focus is always visible as a 2 pixel accent ring with 2 pixels distance.
+
+| role | Core Light | Core Dark |
+|---|---|---|
+| desktop | #D5DBE1 | #0D1014 |
+| surface (window body) | #F7F9FB | #171B21 |
+| surface2 (sidebar, bar) | #ECF0F4 | #1E232B |
+| surface3 (input, hover) | #E0E6EC | #29303A |
+| line | #CCD4DC | #333C48 |
+| line strong | #A9B4BF | #4A5665 |
+| text | #14181D | #EEF2F6 |
+| text2 | #4D5966 | #A9B5C2 |
+| text3 (placeholder, disabled) | #78848F | #6F7C8A |
+| accent (enamel green) | #0B7358 | #3CC79A |
+| on accent | #FFFFFF | #06130E |
+| accent soft | #D6ECE4 | #15362C |
+| copper (second colour, badges and highlights) | #B4532A | #E08A5E |
+| ok, warn, danger, info | #1F7A3D #9A6200 #B4232A #1F5FA8 | #5CC97E #E3B341 #F0716B #6FA8F0 |
+
+More themes: Basalt (dark, blue grey), Paper (light, neutral white), Moss (dark green), High contrast. Accents: Enamel, Copper, Cobalt, Plum, Amber, Steel.
+Text and its background always reach a contrast of 4.5 to 1, large text and icons 3 to 1. `text3` is exempt.
+
+Logo: a thick ring seen at an angle with one wire passing through it diagonally. Wallpapers are computed, not photographs: Core plane (a woven lattice of rings and
+wires, cropped large), Field lines (dipole field), Domains (labyrinth of magnetic domains), Strata (calm bands). Each exists in a light and a dark version.
+
+Icons are drawn from paths on a 24 pixel grid with 1.75 pixel strokes and round ends. Application icons are rounded squares in one flat colour with a simple light glyph.
+
+Motion is short and purposeful, 120 to 160 ms, ease out, and off when `reduce_motion` is set. Nothing moves without a reason.
+
+## 9. Evidence
+
+Your report lists the exact commands you ran and what they printed at the end, the interface other modules need to know, and everything that is
+missing or uncertain. Visual work is checked by looking: render to PNG in a test or example, open the image with the Read tool, and fix what looks wrong before you report.

@@ -1,0 +1,10 @@
+[package]
+name = "coreutils"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "File and text commands"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-ulib = { workspace = true }

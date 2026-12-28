@@ -1,0 +1,16 @@
+[package]
+name = "fe-ui"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Widget toolkit"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-image = { workspace = true }
+fe-gfx = { workspace = true }
+fe-font = { workspace = true }
+fe-theme = { workspace = true }
+fe-display = { workspace = true }
+fe-ulib = { workspace = true }
+fe-abi = { workspace = true }

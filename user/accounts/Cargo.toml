@@ -1,0 +1,11 @@
+[package]
+name = "accounts"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "login, passwd, sudo and account management"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-ulib = { workspace = true }
+fe-users = { workspace = true }

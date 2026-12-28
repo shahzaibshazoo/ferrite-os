@@ -1,0 +1,12 @@
+[package]
+name = "sshd"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "SSH server with file transfer"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-ulib = { workspace = true }
+fe-ssh = { workspace = true }
+fe-users = { workspace = true }

@@ -1,0 +1,23 @@
+ README.md             backup.tar.gz   link-to-readme@   run.sh*
+'a name with spaces'   bin/            notes.txt         song.mp3
+ archive.zip           broken-link@    photo.png         src/
+ assets/               docs/           pipe|             漢字ファイル.txt
+
+total 4
+-rw-rw-r-- 1  0 2026  README.md
+-rw-rw-r-- 1  0 2026 'a name with spaces'
+-rw-rw-r-- 1  0 2026  archive.zip
+drwxrwxr-x 2 40 2026  assets
+-rw-rw-r-- 1  0 2026  backup.tar.gz
+drwxrwxr-x 2 40 2026  bin
+lrwxrwxrwx 1  7 2026  broken-link -> missing
+drwxrwxr-x 2 60 2026  docs
+lrwxrwxrwx 1  9 2026  link-to-readme -> README.md
+-rw-rw-r-- 1  0 2026  notes.txt
+-rw-rw-r-- 1  0 2026  photo.png
+prw-rw-r-- 1  0 2026  pipe
+-rwxrwxr-x 1 10 2026  run.sh
+-rw-rw-r-- 1  0 2026  song.mp3
+drwxrwxr-x 2 40 2026  src
+-rw-rw-r-- 1  0 2026  漢字ファイル.txt
+cursor 22 0

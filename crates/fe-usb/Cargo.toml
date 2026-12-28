@@ -1,0 +1,13 @@
+[package]
+name = "fe-usb"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "USB devices: hubs, keyboards, mice and storage"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-hal = { workspace = true }
+
+[dev-dependencies]
+fe-hal = { workspace = true, features = ["mock"] }

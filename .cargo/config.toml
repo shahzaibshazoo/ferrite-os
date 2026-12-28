@@ -1,0 +1,20 @@
+# User programs. The Cortex-A72 in the BCM2711 has no AES and SHA2 instructions,
+# so they are switched off even though the generic CPU description lists them.
+[target.aarch64-unknown-none]
+rustflags = [
+  "-C", "target-cpu=cortex-a72",
+  "-C", "target-feature=-aes,-sha2",
+  "-C", "link-arg=-Tuser/user.ld",
+  "-C", "relocation-model=static",
+]
+
+# The kernel. It never touches the floating point registers.
+[target.aarch64-unknown-none-softfloat]
+rustflags = [
+  "-C", "link-arg=-Tkernel/kernel.ld",
+  "-C", "relocation-model=static",
+  "-C", "force-frame-pointers=yes",
+]
+
+[alias]
+xtask = "run --quiet --package xtask --"

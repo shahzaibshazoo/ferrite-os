@@ -1,0 +1,10 @@
+[package]
+name = "netd"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Clock synchronisation and local name service"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-ulib = { workspace = true }

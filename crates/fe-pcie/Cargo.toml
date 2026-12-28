@@ -1,0 +1,13 @@
+[package]
+name = "fe-pcie"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "BCM2711 PCI Express root complex"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-hal = { workspace = true }
+
+[dev-dependencies]
+fe-hal = { workspace = true, features = ["mock"] }

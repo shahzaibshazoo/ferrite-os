@@ -1,0 +1,18 @@
+[package]
+name = "fe-ulib"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Standard library for Ferrite programs"
+
+[dependencies]
+fe-abi = { workspace = true }
+
+# Only the laptop back end needs the C library bindings. Nothing in the target build does.
+[target.'cfg(not(target_os = "none"))'.dependencies]
+libc = "0.2"
+
+# A program that tests the runtime from the outside: it starts itself and checks what happens.
+[[test]]
+name = "runtime"
+harness = false

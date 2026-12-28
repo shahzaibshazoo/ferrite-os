@@ -1,0 +1,13 @@
+[package]
+name = "fe-ext2"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "ext2 file system"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-hal = { workspace = true }
+
+[dev-dependencies]
+fe-hal = { workspace = true, features = ["mock"] }

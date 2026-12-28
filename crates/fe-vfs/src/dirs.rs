@@ -1,0 +1,248 @@
+//! Where each directory that is in use hangs in its file system.
+//!
+//! A file system only knows names inside one directory, it cannot answer "..".
+//! So every directory that the walk passes gets a [`Dir`] that remembers its
+//! parent and name. A `Dir` lives as long as somebody needs it: an open
+//! handle, a working directory, a mount, or a `Dir` below it. All users of one
+//! directory share the same `Dir`, so a rename updates them all at once.
+//!
+//! A `Dir` holds its inode in the file system, so the number cannot be given
+//! to something else while the `Dir` exists.
+//!
+//! Lock order: the table of the cache before the link of a `Dir`. A `Dir` is
+//! never dropped while either lock is held, because dropping takes the table.
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::sync::{Arc, Weak};
+use core::sync::atomic::{AtomicU64, Ordering};
+use fe_abi::{Errno, Result};
+use fe_hal::fs::{FileSystem, Ino};
+use fe_hal::{Mutex, RawMutex};
+
+/// Guards against a damaged file system that would make a chain without end.
+const DEPTH_LIMIT: usize = 1 << 20;
+
+pub(crate) struct Dir<L: RawMutex> {
+    pub dev: u32,
+    pub ino: Ino,
+    fs: Arc<dyn FileSystem>,
+    cache: Arc<DirCache<L>>,
+    link: Mutex<L, Link<L>>,
+}
+
+pub(crate) struct Link<L: RawMutex> {
+    /// None for the root of a file system.
+    pub parent: Option<Arc<Dir<L>>>,
+    pub name: String,
+    pub removed: bool,
+}
+
+/// Every `Dir` that is alive, by file system number and inode.
+type Table<L> = BTreeMap<(u32, Ino), Weak<Dir<L>>>;
+
+pub(crate) struct DirCache<L: RawMutex> {
+    map: Mutex<L, Table<L>>,
+    /// Counts changes that move or remove names. Odd while one is running.
+    seq: AtomicU64,
+}
+
+impl<L: RawMutex> Dir<L> {
+    fn new(
+        cache: &Arc<DirCache<L>>,
+        fs: &Arc<dyn FileSystem>,
+        key: (u32, Ino),
+        parent: Option<Arc<Dir<L>>>,
+        name: &str,
+    ) -> Arc<Dir<L>> {
+        fs.hold(key.1);
+        Arc::new(Dir {
+            dev: key.0,
+            ino: key.1,
+            fs: fs.clone(),
+            cache: cache.clone(),
+            link: Mutex::new(Link {
+                parent,
+                name: name.to_string(),
+                removed: false,
+            }),
+        })
+    }
+
+    pub fn parent(&self) -> Option<Arc<Dir<L>>> {
+        self.link.lock().parent.clone()
+    }
+
+    pub fn is_removed(&self) -> bool {
+        self.link.lock().removed
+    }
+
+    /// Parent, name and removed flag, read in one step.
+    pub fn snapshot(&self) -> (Option<Arc<Dir<L>>>, String, bool) {
+        let link = self.link.lock();
+        (link.parent.clone(), link.name.clone(), link.removed)
+    }
+
+    /// True when the directory `ino` is `from` or one of its parents.
+    pub fn contains(ino: Ino, from: &Arc<Dir<L>>) -> bool {
+        let mut at = from.clone();
+        for _ in 0..DEPTH_LIMIT {
+            if at.ino == ino {
+                return true;
+            }
+            match at.parent() {
+                Some(up) => at = up,
+                None => return false,
+            }
+        }
+        true
+    }
+}
+
+impl<L: RawMutex> Drop for Dir<L> {
+    fn drop(&mut self) {
+        let key = (self.dev, self.ino);
+        {
+            let mut map = self.cache.map.lock();
+            if map.get(&key).is_some_and(|w| w.strong_count() == 0) {
+                map.remove(&key);
+            }
+        }
+        self.fs.forget(self.ino);
+        // Free the chain of parents in a loop. Letting each drop call the next
+        // one could overflow a kernel stack on a deep tree.
+        let mut next = self.link.get_mut().parent.take();
+        while let Some(parent) = next {
+            next = Arc::into_inner(parent).and_then(|mut p| p.link.get_mut().parent.take());
+        }
+    }
+}
+
+impl<L: RawMutex> DirCache<L> {
+    pub fn new() -> Arc<DirCache<L>> {
+        Arc::new(DirCache {
+            map: Mutex::new(BTreeMap::new()),
+            seq: AtomicU64::new(0),
+        })
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    /// Runs a change that moves or removes names. The caller holds the
+    /// namespace lock, so only one runs at a time.
+    pub fn change<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        let result = f();
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        result
+    }
+
+    /// The `Dir` of the root of a file system.
+    pub fn root(self: &Arc<Self>, fs: &Arc<dyn FileSystem>, dev: u32) -> Arc<Dir<L>> {
+        let key = (dev, fs.root());
+        let existing = self.map.lock().get(&key).and_then(Weak::upgrade);
+        if let Some(dir) = existing {
+            return dir;
+        }
+        let fresh = Dir::new(self, fs, key, None, "");
+        let mut map = self.map.lock();
+        match map.get(&key).and_then(Weak::upgrade) {
+            Some(dir) => {
+                drop(map);
+                dir
+            }
+            None => {
+                map.insert(key, Arc::downgrade(&fresh));
+                fresh
+            }
+        }
+    }
+
+    /// The `Dir` for the entry `name` of `parent`, which is the directory `ino`.
+    ///
+    /// None when names changed since `seq` was read: what the caller looked
+    /// up may be out of date and it has to look again.
+    pub fn child(
+        self: &Arc<Self>,
+        parent: &Arc<Dir<L>>,
+        name: &str,
+        ino: Ino,
+        seq: u64,
+    ) -> Result<Option<Arc<Dir<L>>>> {
+        let key = (parent.dev, ino);
+        let mut fresh: Option<Arc<Dir<L>>> = None;
+        loop {
+            let mut found = None;
+            let mut old_parent = None;
+            let mut damaged = false;
+            {
+                let mut map = self.map.lock();
+                if self.seq() != seq {
+                    drop(map);
+                    return Ok(None);
+                }
+                if let Some(dir) = map.get(&key).and_then(Weak::upgrade) {
+                    let same = dir
+                        .parent()
+                        .is_some_and(|p| Arc::ptr_eq(&p, parent) && dir.link.lock().name == name);
+                    if !same {
+                        // A directory below itself would be a loop.
+                        if Dir::contains(ino, parent) {
+                            damaged = true;
+                        } else {
+                            let mut link = dir.link.lock();
+                            old_parent = link.parent.replace(parent.clone());
+                            link.name = name.to_string();
+                        }
+                    }
+                    found = Some(dir);
+                } else if let Some(dir) = fresh.take() {
+                    map.insert(key, Arc::downgrade(&dir));
+                    found = Some(dir);
+                }
+            }
+            drop(old_parent);
+            if damaged {
+                return Err(Errno::EIO);
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
+            // Parents of `parent` are all in the table, so a new entry cannot
+            // close a loop and needs no check.
+            fresh = Some(Dir::new(self, &parent.fs, key, Some(parent.clone()), name));
+        }
+    }
+
+    /// Records that the directory `ino` now is `name` inside `parent`.
+    pub fn renamed(&self, ino: Ino, parent: &Arc<Dir<L>>, name: &str) {
+        let found;
+        let mut old_parent = None;
+        {
+            let map = self.map.lock();
+            found = map.get(&(parent.dev, ino)).and_then(Weak::upgrade);
+            if let Some(dir) = &found {
+                let mut link = dir.link.lock();
+                old_parent = link.parent.replace(parent.clone());
+                link.name = name.to_string();
+            }
+        }
+        drop(old_parent);
+        drop(found);
+    }
+
+    /// Records that the directory `ino` no longer has a name.
+    pub fn removed(&self, dev: u32, ino: Ino) {
+        let found;
+        {
+            let mut map = self.map.lock();
+            found = map.remove(&(dev, ino)).and_then(|w| w.upgrade());
+            if let Some(dir) = &found {
+                dir.link.lock().removed = true;
+            }
+        }
+        drop(found);
+    }
+}

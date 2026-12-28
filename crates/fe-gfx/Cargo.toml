@@ -1,0 +1,11 @@
+[package]
+name = "fe-gfx"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "2D drawing on memory surfaces"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-font = { workspace = true }
+libm = "0.2"

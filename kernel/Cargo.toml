@@ -1,0 +1,23 @@
+[package]
+name = "kernel"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "The Ferrite kernel"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-bcm = { workspace = true }
+fe-ext2 = { workspace = true }
+fe-fat = { workspace = true }
+fe-genet = { workspace = true }
+fe-hal = { workspace = true }
+fe-net = { workspace = true }
+fe-pcie = { workspace = true }
+fe-sd = { workspace = true }
+fe-tty = { workspace = true }
+fe-usb = { workspace = true }
+fe-vfs = { workspace = true }
+chacha20 = { version = "0.10", default-features = false, features = ["cipher"] }
+lock_api = "0.4"
+sha2 = { version = "0.11", default-features = false }

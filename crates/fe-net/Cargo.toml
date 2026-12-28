@@ -1,0 +1,34 @@
+[package]
+name = "fe-net"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "TCP/IP stack and automatic configuration"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-hal = { workspace = true }
+# The sizes chosen here are explained in src/lib.rs and src/stack.rs.
+smoltcp = { version = "0.14", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "proto-ipv4-fragmentation",
+    "multicast",
+    "auto-icmp-echo-reply",
+    "socket-tcp",
+    "socket-tcp-reno",
+    "socket-udp",
+    "socket-icmp",
+    "socket-dhcpv4",
+    "assembler-max-segment-count-32",
+    "iface-max-addr-count-2",
+    "iface-max-multicast-group-count-32",
+    "iface-neighbor-cache-count-64",
+    "reassembly-buffer-count-4",
+    "reassembly-buffer-size-65536",
+    "fragmentation-buffer-size-4096",
+] }
+
+[dev-dependencies]
+fe-hal = { workspace = true, features = ["mock"] }

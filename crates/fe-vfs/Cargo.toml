@@ -1,0 +1,13 @@
+[package]
+name = "fe-vfs"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Mount table, path walking, block cache, tmpfs and romfs"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-hal = { workspace = true }
+
+[dev-dependencies]
+fe-hal = { workspace = true, features = ["mock"] }

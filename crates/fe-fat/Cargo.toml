@@ -1,0 +1,13 @@
+[package]
+name = "fe-fat"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "FAT file systems and partition tables"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-hal = { workspace = true }
+
+[dev-dependencies]
+fe-hal = { workspace = true, features = ["mock"] }

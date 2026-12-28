@@ -1,0 +1,7 @@
+#!/bin/bash
+# run.sh "<kernel arguments>" <seconds> [more options for the emulator]
+args="$1"; secs="$2"; shift 2
+timeout --foreground "$secs" "$FERRITE_BUILD/bin/qemu-pi4" -M raspi4b -kernel "$CARGO_TARGET_DIR/kernel8.img" \
+  -dtb "$(dirname "$0")/../../third_party/firmware/bcm2711-rpi-4-b.dtb" -append "$args" \
+  -display none -serial stdio -no-reboot "$@" < /dev/null 2>&1
+echo "[emulator ended with code $?]"

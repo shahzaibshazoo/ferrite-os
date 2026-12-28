@@ -1,0 +1,10 @@
+[package]
+name = "fe-users"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Accounts and passwords"
+
+[dependencies]
+fe-util = { workspace = true }
+fe-ulib = { workspace = true }

@@ -1,0 +1,99 @@
+# Inside the kernel
+
+For people who work on the kernel. `DESIGN.md` in the project root describes the system around it, `crates/fe-abi` the
+system calls. Where this file and the code disagree, the code is right and this file needs a fix.
+
+## Map
+
+| Path | What it does |
+|---|---|
+| `arch/` | Start code, exception vectors, thread switch, floating point registers, GIC, timer, other cores, cache and barrier helpers. The only place with assembly |
+| `mm/` | `frame` physical pages (buddy), `heap` kernel heap, `dma` uncached memory for devices, `paging` translation tables, `space` address spaces of processes |
+| `sync/` | `SpinLock`, `SleepLock`, `WaitQueue`, `PollSet`, `Once` |
+| `sched/` | Threads and the scheduler |
+| `user/` | Processes: `table` relations and wait, `exec` program loader, `signal`, `futex`, `memory`, `shm`, `info`, `calls` the system call dispatcher |
+| `file/` | Descriptors, `calls` on files, `tree` mounts, `pipe`, `proc` |
+| `dev/` | `/dev`: registry in `mod`, `memory` (null, random, kmsg), `tty`, `screen`, `board` (firmware, temperature, clock), `power`, `block`, `input` |
+| `net/` | Sockets: `calls`, `local`, `inet` |
+| `boot`, `main` | Device tree, order of the start |
+| `log`, `panic`, `uart`, `irq`, `time`, `random`, `env` | What the names say. `env` implements `fe_hal::Env` for the driver crates |
+| `selftest` | Tests that run inside the kernel |
+
+## Where code runs
+
+| | thread | interrupt handler | panic |
+|---|---|---|---|
+| may sleep, take a `SleepLock`, touch user memory | yes, unless it holds a spin lock | no | no |
+| may take a `SpinLock` | yes | yes | no |
+| may allocate | yes | yes, but better not | no |
+
+- Interrupts are off while a spin lock is held and in every handler. Keep both short, below 100 microseconds.
+- Kernel code is preempted at any point where interrupts are on.
+- The kernel is compiled without floating point. User registers are saved when threads switch.
+- Kernel stacks have 32 KiB. No large arrays on the stack, 1 KiB is plenty.
+
+## Rules
+
+1. **Order of locks.** A sleeping lock may be held while taking a spin lock, never the reverse. Among spin locks: thread list, then process
+   table. Futex bucket, then address space. List of a wait queue, then scheduler. A new lock that is held while calling another part of the kernel needs a
+   comment that says so.
+2. **Dropping can sleep.** The last `Arc` of a file, a process, an address space or shared memory closes things. Never drop one under a spin lock. Take it out of
+   the structure, release the lock, then drop.
+3. **User memory** is reached only through `AddressSpace::{read, write, get, put, read_vec, read_string}`. They check every page and return EFAULT. Read a value
+   once and work with the copy, because another thread can change it at any time.
+4. **Programs are not trusted.** Check every length, offset and number that comes from them, use checked arithmetic, and limit what they can make the kernel allocate.
+   Use `try_reserve` for sizes a program chooses. No program may cause a panic.
+5. **Neither are devices, disks and the network.** Every wait on hardware ends after a time.
+6. Hand devices only memory from `Env::dma_alloc`. The caches are not coherent with devices.
+7. `unsafe` needs a `// SAFETY:` comment that says why it holds, not what it does.
+8. A panic is for a broken promise inside the kernel. Everything else returns an `Errno` or logs an error and goes on.
+9. No stubs that pretend. What is missing returns ENOSYS, ENODEV or EAFNOSUPPORT.
+
+## Waiting and waking
+
+```rust
+static ARRIVED: WaitQueue = WaitQueue::new();
+
+// The closure runs before every sleep and must not sleep itself.
+let packet = ARRIVED.wait_io(how, || LIST.lock().pop_front())?;
+
+// First change the state, then wake.
+LIST.lock().push_back(packet);
+ARRIVED.wake_one();
+```
+
+`Sleep` says how long: `FOREVER`, `INTERRUPTIBLE` (a signal gives EINTR), `NOT` (do not wait), `until(deadline)`. Everything that waits for another program or for the
+network is interruptible. The system call layer restarts calls that ended with EINTR when no signal has to be reported.
+
+## Recipes
+
+**A thread:** `sched::spawn("[name]", Class::Fair, || loop { .. })`. `Class::Realtime` only for short reactions to hardware.
+
+**An interrupt:** `irq::register(line, cpu, || ..)`. The line is the GIC number (SPI + 32). Quiet the device in the handler, wake a thread, return.
+
+**A device in /dev:** `dev::add("name", Perm::new(0o600), |flags| Ok(Arc::new(MyFile)))` with a type that implements `file::File`. `dev::remove` takes it out again.
+
+**A file object:** implement `file::File`. Streams ignore the position. After every change of what `poll` returns, wake a queue from `queues`. Closing is `Drop`.
+
+**A socket:** implement `File` and `net::Socket` on the same type and return `Some(self)` from `File::socket`.
+
+**A file in /proc:** `proc.add("name", Perm::new(0o444), Entry::file(|| Ok(text.into_bytes())))` in `file/proc.rs`.
+
+**A system call:** the number and the comment in `fe-abi` are the contract. The dispatcher is `user/calls.rs`, every implementation has the form `fn(&Call) -> Result<usize>`.
+
+## Log
+
+`info!`, `warn!`, `error!`, `debug!`, lower case, starting with the part it is about: `info!("usb: new keyboard")`. Not from code that programs can run in a loop.
+
+## Build and test
+
+```
+source /home/zuu/ferrite/env.sh kernel
+kernel/tools/mk.sh                               # build kernel8.img
+kernel/tools/run.sh selftest 60                  # tests inside the kernel, ends by itself
+kernel/tools/img.sh                              # test.img with the example programs of fe-ulib
+kernel/tools/run.sh "init=/bin/selftest" 60 -initrd $CARGO_TARGET_DIR/test.img
+```
+
+Kernel arguments: `init=/path` first program, `selftest`, `panic=halt`, `video=1280x720`.
+The emulator has no caches and no real timing. What works there can still be wrong on the board, so barriers, cache maintenance and reset times need reading, not only testing.

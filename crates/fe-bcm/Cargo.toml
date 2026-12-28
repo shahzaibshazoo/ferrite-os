@@ -1,0 +1,13 @@
+[package]
+name = "fe-bcm"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "BCM2711 mailbox, GPIO, random numbers, temperature and watchdog"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-hal = { workspace = true }
+
+[dev-dependencies]
+fe-hal = { workspace = true, features = ["mock"] }

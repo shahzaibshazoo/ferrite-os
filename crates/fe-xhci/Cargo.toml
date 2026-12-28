@@ -1,0 +1,14 @@
+[package]
+name = "fe-xhci"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "USB 3 host controller driver"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-hal = { workspace = true }
+fe-usb = { workspace = true }
+
+[dev-dependencies]
+fe-hal = { workspace = true, features = ["mock"] }

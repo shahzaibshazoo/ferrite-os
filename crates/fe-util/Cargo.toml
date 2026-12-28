@@ -1,0 +1,8 @@
+[package]
+name = "fe-util"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Calendar, time zones, configuration, arguments, patterns and text helpers"
+
+[dependencies]
