@@ -148,6 +148,7 @@ impl DevNum {
 #[derive(Clone, Debug)]
 enum TextSource {
     File(PathBuf),
+    #[cfg(test)]
     Inline(String),
 }
 
@@ -157,6 +158,7 @@ impl TextSource {
             Self::File(path) => fs::read_to_string(path).map_err(|err| {
                 XtaskError::io(format!("reading {label} ({})", path.display()), err)
             }),
+            #[cfg(test)]
             Self::Inline(text) => Ok(text.clone()),
         }
     }
@@ -2227,6 +2229,19 @@ mod tests {
         let _ = fs::remove_file(stick_node.join("bDeviceClass"));
         let _ = fs::remove_file(stick_node.join("uevent"));
         assert_eq!(read_device_serial(&sys_usb.join("sdb")), None);
+
+        // External USB hub (`bDeviceClass == 09`) with its own serial must not leak to a serial-less child stick.
+        let tmp_ext_hub = TempDir::new("usb-ext-hub");
+        let ext_hub = tmp_ext_hub.path.join("sys/devices/pci0/usb2/2-1");
+        let child_stick = ext_hub.join("2-1.3");
+        let scsi_child = child_stick.join("2-1.3:1.0/host1/target1:0:0/1:0:0:0");
+        fs::create_dir_all(&scsi_child).unwrap();
+        fs::write(ext_hub.join("bDeviceClass"), "09\n").unwrap();
+        fs::write(ext_hub.join("serial"), "EXT-HUB-999\n").unwrap();
+        let blk_ext = tmp_ext_hub.path.join("sys/block/sdd");
+        fs::create_dir_all(&blk_ext).unwrap();
+        symlink(&scsi_child, blk_ext.join("device")).unwrap();
+        assert_eq!(read_device_serial(&blk_ext), None);
 
         // 2. eMMC hardware boot and RPMB partitions are refused even on the mmc bus.
         for special in ["mmcblk0boot0", "mmcblk0boot1", "mmcblk0rpmb", "mmcblk1rpmb"] {
