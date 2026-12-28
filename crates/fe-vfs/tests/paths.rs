@@ -361,3 +361,44 @@ fn nothing_stays_held_after_use() {
     s.vfs.rmdir(su, cwd, "/a").unwrap();
     assert_eq!(alive(&s.rootfs, 10), [1]);
 }
+
+#[test]
+fn dir_cache_bounds_deep_tree_allocations() {
+    use fe_hal::fs::NewNode;
+    use fe_vfs::{Cred, MountOptions, TmpFs, Vfs};
+    use std::sync::Arc;
+
+    let fs = Arc::new(TmpFs::<fe_hal::mock::TestLock>::new(
+        64 << 20,
+        NewNode {
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+            now: 1,
+        },
+    ));
+    let vfs = Vfs::<fe_hal::mock::TestLock>::new(fs, MountOptions::new("tmpfs"), || 1).unwrap();
+    let su = Cred::root();
+    let root = vfs.root_dir().unwrap();
+    let mut at = root.clone();
+    let mut depth = 0usize;
+    let err = loop {
+        if let Err(e) = vfs.mkdir(&su, &at, "d", 0o755) {
+            break e;
+        }
+        match vfs.chdir(&su, &at, "d") {
+            Ok(next) => {
+                at = next;
+                depth += 1;
+            }
+            Err(e) => break e,
+        }
+        assert!(depth < 20_000, "dir cache grew without bound to {depth}");
+    };
+    assert_eq!(err, Errno::ENOMEM);
+    assert!(depth >= 2600, "deep tree cap too small: {depth}");
+    drop(at);
+    // After dropping the deep handle, walking again works.
+    let again = vfs.chdir(&su, &root, "d").unwrap();
+    drop(again);
+}

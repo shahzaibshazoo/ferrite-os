@@ -75,8 +75,8 @@ A disk gets one `BlockCache` for the whole device and `Partition`s on top of it.
 * Calls that add, move or remove names or change attributes run one at a time for the whole
   tree. Lookups do not wait for them, unless changes keep getting in their way.
 * Callbacks of `NodeFs` that run during a path walk must not change names, mounts or attributes.
-* The size limit of a tmpfs covers file contents and a page for each link target over 128 bytes.
-  Names and other bookkeeping are bounded by the number of files.
+* The size limit of a tmpfs covers file contents, inodes, directory entry names and all link
+  targets. File pages can come from a caller-supplied `PageSource`.
 * Writing to a file keeps its set-id bits. Only the read-only system image is mounted so that
   they count.
 * The block cache has one lock that is held during device requests.

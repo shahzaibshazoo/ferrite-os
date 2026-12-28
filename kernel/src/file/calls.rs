@@ -2,7 +2,7 @@
 
 use super::tree::{Node, TreeFile, vfs};
 pub use super::tree::{mount, unmount};
-use super::{OpenFile, pipe as pipes};
+use super::{File, OpenFile, pipe as pipes};
 use crate::dev;
 use crate::sync::{PollSet, Sleep};
 use crate::user::calls::Call;
@@ -37,24 +37,35 @@ pub fn open(c: &Call) -> Result<usize> {
     let path = c.path(0)?;
     let flags = c.args[2] as u32;
     let mode = c.args[3] as u32;
+    let slot = c.process.files.reserve()?;
     let node = with_place(c, |cred, cwd| vfs().open(cred, cwd, &path, flags, mode))?;
     let keep = flags & (open::READ | open::WRITE | open::APPEND | open::NONBLOCK);
     let file = match node.device() {
         Some(number) => dev::open(number, node, keep)?,
         None => OpenFile::new(Arc::new(TreeFile(node)), keep),
     };
-    c.process
-        .files
-        .add(file, flags & open::CLOEXEC != 0)
-        .map(|fd| fd as usize)
+    Ok(slot.fill(file, flags & open::CLOEXEC != 0) as usize)
 }
 
-/// Reads into program memory. `at` is None for the position of the file itself.
-fn read_into(c: &Call, file: &OpenFile, at: Option<u64>) -> Result<usize> {
+/// True for objects with positions, false for streams (ESPIPE). Other errors pass through.
+fn is_positioned(object: &dyn File) -> Result<bool> {
+    match object.size() {
+        Ok(_) => Ok(true),
+        Err(Errno::ESPIPE) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Core of [`read_into`], with `deliver` copying each chunk into its destination.
+pub(crate) fn read_with(
+    file: &OpenFile,
+    at: Option<u64>,
+    len: usize,
+    mut deliver: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<usize> {
     file.need(open::READ)?;
-    let (address, len) = (c.args[1], c.args[2].min(isize::MAX as usize));
     let object = file.object();
-    let positioned = object.size().is_ok();
+    let positioned = is_positioned(object.as_ref())?;
     if at.is_some() && !positioned {
         return Err(Errno::ESPIPE);
     }
@@ -64,7 +75,7 @@ fn read_into(c: &Call, file: &OpenFile, at: Option<u64>) -> Result<usize> {
     let mut buf = buffer(len.min(CHUNK))?;
     if !positioned {
         let n = object.read(&mut 0, &mut buf, file.how())?;
-        c.space().write(address, &buf[..n])?;
+        deliver(0, &buf[..n])?;
         return Ok(n);
     }
     let mut shared = at.is_none().then(|| file.position.lock());
@@ -76,12 +87,16 @@ fn read_into(c: &Call, file: &OpenFile, at: Option<u64>) -> Result<usize> {
     let mut done = 0;
     while done < len {
         let want = (len - done).min(CHUNK);
+        let before = *at;
         let n = match object.read(at, &mut buf[..want], file.how()) {
             Ok(n) => n,
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,
         };
-        c.space().write(address + done, &buf[..n])?;
+        if let Err(e) = deliver(done, &buf[..n]) {
+            *at = before;
+            return if done > 0 { Ok(done) } else { Err(e) };
+        }
         done += n;
         if n < want {
             break;
@@ -90,11 +105,16 @@ fn read_into(c: &Call, file: &OpenFile, at: Option<u64>) -> Result<usize> {
     Ok(done)
 }
 
-fn write_from(c: &Call, file: &OpenFile, at: Option<u64>) -> Result<usize> {
+/// Core of [`write_from`], with `fetch` reading each chunk from its source.
+pub(crate) fn write_with(
+    file: &OpenFile,
+    at: Option<u64>,
+    len: usize,
+    mut fetch: impl FnMut(usize, &mut [u8]) -> Result<()>,
+) -> Result<usize> {
     file.need(open::WRITE)?;
-    let (address, len) = (c.args[1], c.args[2].min(isize::MAX as usize));
     let object = file.object();
-    let positioned = object.size().is_ok();
+    let positioned = is_positioned(object.as_ref())?;
     if at.is_some() && !positioned {
         return Err(Errno::ESPIPE);
     }
@@ -108,7 +128,7 @@ fn write_from(c: &Call, file: &OpenFile, at: Option<u64>) -> Result<usize> {
     let mut done = 0;
     while done < len {
         let n = (len - done).min(CHUNK);
-        let mut result = c.space().read(address + done, &mut buf[..n]);
+        let mut result = fetch(done, &mut buf[..n]);
         let mut sent = 0;
         while sent < n && result.is_ok() {
             match object.write(at, &buf[sent..n], file.how()) {
@@ -122,13 +142,31 @@ fn write_from(c: &Call, file: &OpenFile, at: Option<u64>) -> Result<usize> {
             if done > 0 {
                 break;
             }
-            if e == Errno::EPIPE {
-                signal::send(c.process, SIGPIPE);
-            }
             return Err(e);
         }
     }
     Ok(done)
+}
+
+/// Reads into program memory. `at` is None for the position of the file itself.
+fn read_into(c: &Call, file: &OpenFile, at: Option<u64>) -> Result<usize> {
+    let (address, len) = (c.args[1], c.args[2].min(isize::MAX as usize));
+    read_with(file, at, len, |done, data| {
+        c.space().write(address + done, data)
+    })
+}
+
+fn write_from(c: &Call, file: &OpenFile, at: Option<u64>) -> Result<usize> {
+    let (address, len) = (c.args[1], c.args[2].min(isize::MAX as usize));
+    match write_with(file, at, len, |done, data| {
+        c.space().read(address + done, data)
+    }) {
+        Err(Errno::EPIPE) => {
+            signal::send(c.process, SIGPIPE);
+            Err(Errno::EPIPE)
+        }
+        other => other,
+    }
 }
 
 /// READ
@@ -375,7 +413,9 @@ pub fn current_dir(c: &Call) -> Result<usize> {
 
 pub fn ioctl(c: &Call) -> Result<usize> {
     let file = c.file(0)?;
-    file.object().ioctl(c.args[1], c.args[2], c.space())
+    file.need(open::READ | open::WRITE)?;
+    file.object()
+        .ioctl(c.args[1], c.args[2], c.space(), file.flags())
 }
 
 /// POLL

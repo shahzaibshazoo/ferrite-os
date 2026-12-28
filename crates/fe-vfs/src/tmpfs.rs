@@ -3,9 +3,11 @@
 use crate::path::check_name;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Bound;
+use core::ptr::NonNull;
 use fe_abi::{Errno, PAGE_SIZE, Result};
 use fe_hal::fs::{DirEntry, FileSystem, FileType, Ino, NewNode, SetAttr, Stat, StatFs};
 use fe_hal::{Mutex, RawMutex};
@@ -16,14 +18,100 @@ const MAX_FILE: u64 = i64::MAX as u64;
 const MAX_LINKS: u32 = 65000;
 /// Size a directory reports for each entry.
 const ENTRY_SIZE: u64 = 32;
-/// Link targets above this length count as a page of the size limit. Without
-/// that, links would be a way around the limit, a path long each.
-const SHORT_TARGET: usize = 128;
+/// Fixed budget charge per non-root inode.
+const INODE_BYTES: u64 = 128;
+/// Fixed budget charge per directory entry in addition to the stored name copies.
+const ENTRY_BYTES: u64 = 64;
+
+/// Source of zero-filled 4 KiB pages for [`TmpFs`].
+///
+/// The kernel provides an implementation backed by user-allocatable frames so
+/// that files in `/tmp` cannot exhaust the pages reserved for the kernel.
+pub trait PageSource: Send + Sync {
+    /// Allocates one zero-filled page of [`PAGE_SIZE`] bytes.
+    fn alloc(&self) -> Result<*mut u8>;
+
+    /// Frees a page previously returned by [`PageSource::alloc`].
+    ///
+    /// # Safety
+    /// `ptr` must have come from [`PageSource::alloc`] on this source and must
+    /// not be accessed afterwards.
+    unsafe fn free(&self, ptr: *mut u8);
+
+    /// Whether enough user memory remains for metadata allocations.
+    fn has_room(&self) -> bool {
+        true
+    }
+}
+
+/// Default page source backed by the global allocator.
+struct HeapPages;
+
+impl PageSource for HeapPages {
+    fn alloc(&self) -> Result<*mut u8> {
+        let mut page = Vec::new();
+        page.try_reserve_exact(PAGE_SIZE)
+            .map_err(|_| Errno::ENOMEM)?;
+        page.resize(PAGE_SIZE, 0);
+        let boxed = page.into_boxed_slice();
+        Ok(Box::into_raw(boxed) as *mut u8)
+    }
+
+    unsafe fn free(&self, ptr: *mut u8) {
+        // SAFETY: `ptr` came from `Box::into_raw` on a boxed slice of length `PAGE_SIZE`.
+        unsafe {
+            drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+                ptr, PAGE_SIZE,
+            )))
+        };
+    }
+}
+
+/// One owned 4 KiB page drawn from a [`PageSource`].
+struct Page {
+    ptr: NonNull<u8>,
+    source: Arc<dyn PageSource>,
+}
+
+// SAFETY: each `Page` exclusively owns its `PAGE_SIZE` buffer until `Drop`.
+unsafe impl Send for Page {}
+// SAFETY: shared references only allow reading the exclusively owned buffer.
+unsafe impl Sync for Page {}
+
+impl Page {
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr` points to `PAGE_SIZE` initialized bytes owned by `self`.
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), PAGE_SIZE) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr` points to `PAGE_SIZE` initialized bytes exclusively owned by `self`.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr(), PAGE_SIZE) }
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` was allocated by `self.source` and is never used again.
+        unsafe { self.source.free(self.ptr.as_ptr()) };
+    }
+}
+
+fn try_string(s: &str) -> Result<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(s.len()).map_err(|_| Errno::ENOMEM)?;
+    out.push_str(s);
+    Ok(out)
+}
+
+fn name_bytes(name: &str) -> u64 {
+    ENTRY_BYTES + name.len() as u64 * 2
+}
 
 struct File {
     size: u64,
     /// Only pages that have been written. Bytes behind `size` are zero.
-    pages: BTreeMap<u64, Box<[u8]>>,
+    pages: BTreeMap<u64, Page>,
 }
 
 #[derive(Clone, Copy)]
@@ -44,13 +132,13 @@ struct Directory {
 }
 
 impl Directory {
-    fn insert(&mut self, name: &str, ino: Ino, seq: Option<u64>) {
+    fn insert_owned(&mut self, key: String, ordered: String, ino: Ino, seq: Option<u64>) {
         let seq = seq.unwrap_or_else(|| {
             self.last_seq += 1;
             self.last_seq
         });
-        self.names.insert(name.to_string(), Slot { ino, seq });
-        self.order.insert(seq, name.to_string());
+        self.names.insert(key, Slot { ino, seq });
+        self.order.insert(seq, ordered);
     }
 
     fn remove(&mut self, name: &str) -> Option<Slot> {
@@ -79,13 +167,14 @@ struct Inode {
 }
 
 impl Inode {
-    /// Pages of the size limit that the object takes.
-    fn pages(&self) -> u64 {
-        match &self.data {
-            Data::File(file) => file.pages.len() as u64,
+    /// Budget bytes accounted to this inode (excluding directory entry names).
+    fn bytes(&self) -> u64 {
+        let content = match &self.data {
+            Data::File(file) => file.pages.len() as u64 * PAGE,
             Data::Dir(_) => 0,
-            Data::Symlink(target) => u64::from(target.len() > SHORT_TARGET),
-        }
+            Data::Symlink(target) => target.len() as u64,
+        };
+        INODE_BYTES + content
     }
 
     fn kind(&self) -> FileType {
@@ -106,11 +195,12 @@ struct Inner {
     inodes: BTreeMap<Ino, Inode>,
     /// Numbers are never used twice.
     last_ino: Ino,
-    max_pages: u64,
-    used_pages: u64,
+    max_bytes: u64,
+    used_bytes: u64,
     max_inodes: u64,
     /// Hard links beyond the first name. They count against `max_inodes`.
     extra_names: u64,
+    pages: Arc<dyn PageSource>,
 }
 
 impl Inner {
@@ -175,15 +265,20 @@ impl Inner {
             holds: 0,
             data,
         };
-        let pages = inode.pages();
-        if pages > self.max_pages - self.used_pages {
+        let need = inode.bytes() + name_bytes(name);
+        if need > self.max_bytes - self.used_bytes {
             return Err(Errno::ENOSPC);
         }
-        self.used_pages += pages;
+        if !self.pages.has_room() {
+            return Err(Errno::ENOMEM);
+        }
+        let key = try_string(name)?;
+        let ordered = try_string(name)?;
+        self.used_bytes += need;
         self.last_ino += 1;
         let ino = self.last_ino;
         self.inodes.insert(ino, inode);
-        self.dir_mut(dir)?.insert(name, ino, None);
+        self.dir_mut(dir)?.insert_owned(key, ordered, ino, None);
         let parent = self.get_mut(dir)?;
         parent.touch(node.now);
         if is_dir {
@@ -199,7 +294,7 @@ impl Inner {
             .get(&ino)
             .is_some_and(|i| i.nlink == 0 && i.holds == 0);
         if dead && let Some(inode) = self.inodes.remove(&ino) {
-            self.used_pages -= inode.pages();
+            self.used_bytes -= inode.bytes();
         }
     }
 
@@ -237,8 +332,8 @@ impl Inner {
 /// A file system that lives in memory and is gone after a restart.
 ///
 /// Files are kept as separate 4 KiB pages, so holes take no space. The limit
-/// given to [`TmpFs::new`] covers file contents, and link targets longer than
-/// 128 bytes take a page of it each. The number of files is
+/// given to [`TmpFs::new`] or [`TmpFs::with_pages`] covers file contents,
+/// inodes, directory entry names and all link targets. The number of files is
 /// limited to one for every page of that size, with at least 1024, and each
 /// further hard link counts as a file.
 pub struct TmpFs<L: RawMutex> {
@@ -246,10 +341,16 @@ pub struct TmpFs<L: RawMutex> {
 }
 
 impl<L: RawMutex> TmpFs<L> {
-    /// An empty file system of at most `max_bytes` of content, with the owner,
-    /// mode and time of its root directory from `root`.
+    /// An empty file system of at most `max_bytes`, backed by the global heap,
+    /// with the owner, mode and time of its root directory from `root`.
     pub fn new(max_bytes: u64, root: NewNode) -> TmpFs<L> {
+        Self::with_pages(max_bytes, root, Arc::new(HeapPages))
+    }
+
+    /// An empty file system of at most `max_bytes` whose file pages come from `pages`.
+    pub fn with_pages(max_bytes: u64, root: NewNode, pages: Arc<dyn PageSource>) -> TmpFs<L> {
         let max_pages = max_bytes / PAGE;
+        let max_bytes = max_pages * PAGE;
         let mut inodes = BTreeMap::new();
         inodes.insert(
             ROOT,
@@ -272,22 +373,14 @@ impl<L: RawMutex> TmpFs<L> {
             inner: Mutex::new(Inner {
                 inodes,
                 last_ino: ROOT,
-                max_pages,
-                used_pages: 0,
+                max_bytes,
+                used_bytes: 0,
                 max_inodes: max_pages.clamp(1024, 1 << 20),
                 extra_names: 0,
+                pages,
             }),
         }
     }
-}
-
-/// A page of zeros, or ENOMEM instead of stopping the machine.
-fn new_page() -> Result<Box<[u8]>> {
-    let mut page = Vec::new();
-    page.try_reserve_exact(PAGE_SIZE)
-        .map_err(|_| Errno::ENOMEM)?;
-    page.resize(PAGE_SIZE, 0);
-    Ok(page.into_boxed_slice())
 }
 
 impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
@@ -338,7 +431,7 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
             let take = (PAGE_SIZE - within).min(count - done);
             let out = &mut buf[done..done + take];
             match file.pages.get(&(at / PAGE)) {
-                Some(page) => out.copy_from_slice(&page[within..within + take]),
+                Some(page) => out.copy_from_slice(&page.as_slice()[within..within + take]),
                 None => out.fill(0),
             }
             done += take;
@@ -349,6 +442,9 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
     fn write(&self, ino: Ino, offset: u64, buf: &[u8], now: i64) -> Result<usize> {
         let mut guard = self.inner.lock();
         let inner = &mut *guard;
+        let pages = inner.pages.clone();
+        let max_bytes = inner.max_bytes;
+        let used_bytes = &mut inner.used_bytes;
         let inode = inner.inodes.get_mut(&ino).ok_or(Errno::ENOENT)?;
         let file = match &mut inode.data {
             Data::File(file) => file,
@@ -373,12 +469,19 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
             let page = match file.pages.entry(at / PAGE) {
                 alloc::collections::btree_map::Entry::Occupied(page) => page.into_mut(),
                 alloc::collections::btree_map::Entry::Vacant(slot) => {
-                    if inner.used_pages >= inner.max_pages {
+                    if PAGE > max_bytes - *used_bytes {
                         break;
                     }
-                    match new_page() {
+                    let allocated = pages
+                        .alloc()
+                        .and_then(|ptr| NonNull::new(ptr).ok_or(Errno::ENOMEM))
+                        .map(|ptr| Page {
+                            ptr,
+                            source: pages.clone(),
+                        });
+                    match allocated {
                         Ok(page) => {
-                            inner.used_pages += 1;
+                            *used_bytes += PAGE;
                             slot.insert(page)
                         }
                         Err(e) => {
@@ -388,7 +491,7 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
                     }
                 }
             };
-            page[within..within + take].copy_from_slice(&buf[done..done + take]);
+            page.as_mut_slice()[within..within + take].copy_from_slice(&buf[done..done + take]);
             done += take;
         }
         if done == 0 {
@@ -413,12 +516,12 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
         }
         if size < file.size {
             let gone = file.pages.split_off(&size.div_ceil(PAGE));
-            inner.used_pages -= gone.len() as u64;
+            inner.used_bytes -= gone.len() as u64 * PAGE;
             let within = (size % PAGE) as usize;
             if within != 0
                 && let Some(page) = file.pages.get_mut(&(size / PAGE))
             {
-                page[within..].fill(0);
+                page.as_mut_slice()[within..].fill(0);
             }
         }
         file.size = size;
@@ -449,13 +552,28 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
         if target.len() > fe_abi::fs::PATH_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
-        let data = Data::Symlink(target.to_string());
-        self.inner.lock().add(dir, name, node, data)
+        let mut inner = self.inner.lock();
+        // Validate name and directory before budget or page-room checks so EEXIST,
+        // ENAMETOOLONG, EINVAL and ENOTDIR take precedence over ENOSPC and ENOMEM.
+        inner.check_free(dir, name)?;
+        if inner.inode_count() >= inner.max_inodes {
+            return Err(Errno::ENOSPC);
+        }
+        // Check budget before allocating the target copy.
+        let need = INODE_BYTES + target.len() as u64 + name_bytes(name);
+        if need > inner.max_bytes - inner.used_bytes {
+            return Err(Errno::ENOSPC);
+        }
+        if !inner.pages.has_room() {
+            return Err(Errno::ENOMEM);
+        }
+        let owned = try_string(target)?;
+        inner.add(dir, name, node, Data::Symlink(owned))
     }
 
     fn readlink(&self, ino: Ino) -> Result<String> {
         match &self.inner.lock().get(ino)?.data {
-            Data::Symlink(target) => Ok(target.clone()),
+            Data::Symlink(target) => try_string(target),
             _ => Err(Errno::EINVAL),
         }
     }
@@ -477,7 +595,17 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
         if inner.inode_count() >= inner.max_inodes {
             return Err(Errno::ENOSPC);
         }
-        inner.dir_mut(dir)?.insert(name, ino, None);
+        let need = name_bytes(name);
+        if need > inner.max_bytes - inner.used_bytes {
+            return Err(Errno::ENOSPC);
+        }
+        if !inner.pages.has_room() {
+            return Err(Errno::ENOMEM);
+        }
+        let key = try_string(name)?;
+        let ordered = try_string(name)?;
+        inner.used_bytes += need;
+        inner.dir_mut(dir)?.insert_owned(key, ordered, ino, None);
         inner.get_mut(dir)?.touch(now);
         let inode = inner.get_mut(ino)?;
         inode.nlink += 1;
@@ -493,6 +621,7 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
             return Err(Errno::EISDIR);
         }
         inner.dir_mut(dir)?.remove(name);
+        inner.used_bytes -= name_bytes(name);
         inner.get_mut(dir)?.touch(now);
         inner.drop_name(ino, dir, now)
     }
@@ -504,6 +633,7 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
             return Err(Errno::ENOTEMPTY);
         }
         inner.dir_mut(dir)?.remove(name);
+        inner.used_bytes -= name_bytes(name);
         inner.get_mut(dir)?.touch(now);
         inner.drop_name(ino, dir, now)
     }
@@ -539,16 +669,36 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
                 }
                 _ => {}
             }
+        }
+        let added = name_bytes(new_name);
+        let freed = name_bytes(name) + if target.is_some() { added } else { 0 };
+        let extra = added.saturating_sub(freed);
+        if extra > inner.max_bytes - inner.used_bytes {
+            return Err(Errno::ENOSPC);
+        }
+        // Even when extra == 0, inserting into a destination directory can allocate
+        // fresh BTreeMap nodes and name strings on the kernel heap.
+        if !inner.pages.has_room() {
+            return Err(Errno::ENOMEM);
+        }
+        let key = try_string(new_name)?;
+        let ordered = try_string(new_name)?;
+        if let Some(target) = target {
             inner.dir_mut(new_dir)?.remove(new_name);
+            inner.used_bytes -= added;
             inner.drop_name(target.ino, new_dir, now)?;
         }
         inner.dir_mut(dir)?.remove(name);
+        inner.used_bytes -= name_bytes(name);
         // Keep the listing position where possible, so that a listing that is
         // under way does not show the entry a second time.
         let seq = target
             .map(|t| t.seq)
             .or((dir == new_dir).then_some(source.seq));
-        inner.dir_mut(new_dir)?.insert(new_name, source.ino, seq);
+        inner
+            .dir_mut(new_dir)?
+            .insert_owned(key, ordered, source.ino, seq);
+        inner.used_bytes += added;
         inner.get_mut(dir)?.touch(now);
         inner.get_mut(new_dir)?.touch(now);
         if is_dir {
@@ -580,7 +730,7 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
                 let entry = DirEntry {
                     ino,
                     kind: inner.get(ino)?.kind(),
-                    name: name.clone(),
+                    name: try_string(name)?,
                 };
                 (entry, seq)
             };
@@ -608,8 +758,8 @@ impl<L: RawMutex + Send + Sync> FileSystem for TmpFs<L> {
     fn statfs(&self) -> Result<StatFs> {
         let inner = self.inner.lock();
         let mut info = StatFs {
-            total_bytes: inner.max_pages * PAGE,
-            free_bytes: (inner.max_pages - inner.used_pages) * PAGE,
+            total_bytes: inner.max_bytes,
+            free_bytes: inner.max_bytes - inner.used_bytes,
             total_inodes: inner.max_inodes,
             free_inodes: inner.max_inodes.saturating_sub(inner.inode_count()),
             block_size: PAGE_SIZE as u32,

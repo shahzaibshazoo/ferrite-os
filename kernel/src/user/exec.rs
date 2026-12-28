@@ -16,7 +16,7 @@ use crate::sched;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use fe_abi::fs::PATH_MAX;
+use fe_abi::fs::{PATH_MAX, open};
 use fe_abi::process::*;
 use fe_abi::{Errno, Result, USER_END, USER_MMAP_BASE, USER_STACK_SIZE, USER_STACK_TOP};
 
@@ -230,7 +230,7 @@ fn open_program(plan: &mut Plan) -> Result<Node> {
 }
 
 /// Creates the process with its first thread, which does not run yet.
-fn create(pid: i32, mut plan: Plan) -> Result<(Arc<Process>, Arc<sched::Thread>)> {
+fn create(pid: sched::ReservedId, mut plan: Plan) -> Result<(Arc<Process>, Arc<sched::Thread>)> {
     let node = open_program(&mut plan)?;
     let (space, entry) = load(&node)?;
     let stack = push_arguments(&space, &plan.args, &plan.env)?;
@@ -245,7 +245,7 @@ fn create(pid: i32, mut plan: Plan) -> Result<(Arc<Process>, Arc<sched::Thread>)
     }
     let name = plan.path.rsplit('/').next().unwrap_or("");
     let process = Arc::new(Process::new(
-        pid,
+        pid.id(),
         String::from(name),
         space,
         plan.files,
@@ -287,8 +287,10 @@ pub fn start_first(args: &[&str], files: &[Arc<OpenFile>]) -> Result<()> {
         ignored_signals: 0,
         nice: 0,
     };
-    let (process, thread) = create(1, plan)?;
-    table::insert(process, 0, 1, Session::new(1));
+    let slot = table::reserve(0)?;
+    let pid = sched::reserve_specific_id(1)?;
+    let (process, thread) = create(pid, plan)?;
+    slot.insert(process, 0, 1, Session::new(1));
     sched::start(&thread);
     Ok(())
 }
@@ -352,9 +354,7 @@ pub fn spawn(c: &Call) -> Result<usize> {
             real_gid: gid,
         };
     }
-    if !table::has_room(identity.real_uid) {
-        return Err(Errno::EAGAIN);
-    }
+    let slot = table::reserve(identity.real_uid)?;
 
     let files = Descriptors::new();
     if a.fd_count > Descriptors::MAX {
@@ -376,24 +376,30 @@ pub fn spawn(c: &Call) -> Result<usize> {
         Arc::new(tree::vfs().chdir(&identity.cred, &origin, &cwd)?)
     };
     let terminal = if a.ctty >= 0 {
-        let object = files.get(a.ctty)?.object().clone();
+        let file = files.get(a.ctty)?;
+        let object = file.object().clone();
         if object.terminal().is_none() {
             return Err(Errno::ENOTTY);
         }
+        // Acquiring a controlling terminal grants /dev/tty access to the session, so both
+        // read and write access on the passed descriptor are required.
+        file.need(open::READ).map_err(|_| Errno::EACCES)?;
+        file.need(open::WRITE).map_err(|_| Errno::EACCES)?;
         Some(object)
     } else {
         None
     };
 
-    let pid = sched::new_id();
+    let pid = sched::reserve_id()?;
+    let pid_num = pid.id();
     let own_session = table::session_of(me.pid).ok_or(Errno::ESRCH)?;
     let session = if new_session {
-        Session::new(pid)
+        Session::new(pid_num)
     } else {
         own_session
     };
     let group = if new_session || a.flags & SPAWN_NEW_PGROUP != 0 {
-        pid
+        pid_num
     } else if a.pgid != 0 {
         if !table::group_in_session(a.pgid, session.id) {
             return Err(Errno::EPERM);
@@ -424,7 +430,7 @@ pub fn spawn(c: &Call) -> Result<usize> {
         }
         session.set_terminal(Some(object));
     }
-    table::insert(process, me.pid, group, session.clone());
+    slot.insert(process, me.pid, group, session.clone());
     if a.flags & SPAWN_FOREGROUND != 0
         && let Some(object) = session.terminal()
         && let Some(tty) = object.terminal()
@@ -432,7 +438,7 @@ pub fn spawn(c: &Call) -> Result<usize> {
         tty.set_foreground(group);
     }
     sched::start(&thread);
-    Ok(pid as usize)
+    Ok(pid_num as usize)
 }
 
 /// THREAD_CREATE
@@ -441,7 +447,8 @@ pub fn thread_create(c: &Call) -> Result<usize> {
     if entry >= USER_END || stack > USER_END || !stack.is_multiple_of(16) {
         return Err(Errno::EINVAL);
     }
-    let id = sched::new_id();
+    let id = sched::reserve_id()?;
+    let tid = id.id();
     let mut frame = TrapFrame {
         sp: stack as u64,
         pc: entry as u64,
@@ -455,5 +462,5 @@ pub fn thread_create(c: &Call) -> Result<usize> {
         return Err(e);
     }
     sched::start(&thread);
-    Ok(id as usize)
+    Ok(tid as usize)
 }
