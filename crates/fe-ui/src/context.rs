@@ -378,6 +378,7 @@ pub struct Ui<'a> {
     pointer_shape: PointerShape,
     commands: Vec<WindowCommand>,
     registered_shortcuts: Vec<String>,
+    tab_captured: bool,
 }
 
 impl<'a> Ui<'a> {
@@ -418,12 +419,18 @@ impl<'a> Ui<'a> {
             pointer_shape: PointerShape::Arrow,
             commands: Vec::new(),
             registered_shortcuts: Vec::new(),
+            tab_captured: false,
         }
     }
 
     /// Finalizes frame-level keyboard navigation (Tab / Shift+Tab) and returns pending commands.
     pub fn finish(mut self) -> (Option<Duration>, PointerShape, Vec<WindowCommand>) {
-        if self.input.key_pressed(KEY_TAB) {
+        if !self.tab_captured
+            && self.input.key_pressed(KEY_TAB)
+            && !self.input.modifiers.ctrl
+            && !self.input.modifiers.alt
+            && !self.input.modifiers.meta
+        {
             self.state.cycle_focus(self.input.modifiers.shift);
             self.request_repaint();
         }
@@ -912,6 +919,43 @@ impl<'a> Ui<'a> {
     /// Moves focus directly to `id` (non-keyboard focus).
     pub fn request_focus(&mut self, id: Id) {
         self.state.request_focus(id, false);
+    }
+
+    /// Marks Tab / Shift+Tab as captured for this frame so focus does not cycle away.
+    pub fn capture_tab(&mut self) {
+        self.tab_captured = true;
+    }
+
+    /// Captures Tab / Shift+Tab for this frame if `id` currently holds focus, returning true if focused.
+    pub fn wants_tab(&mut self, id: Id) -> bool {
+        if self.state.is_focused(id) {
+            self.tab_captured = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Captures Tab / Shift+Tab while `id` is focused and returns true if a Tab press occurred this frame.
+    pub fn consume_tab(&mut self, id: Id) -> bool {
+        if !self.wants_tab(id) {
+            return false;
+        }
+        if self.input.key_pressed_or_repeat(KEY_TAB)
+            && !self.input.modifiers.ctrl
+            && !self.input.modifiers.alt
+            && !self.input.modifiers.meta
+        {
+            self.request_repaint();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns true when a widget has captured Tab for this frame.
+    pub fn tab_captured(&self) -> bool {
+        self.tab_captured
     }
 
     /// Registers a keyboard shortcut such as `"Ctrl+S"` and returns true when pressed this frame.

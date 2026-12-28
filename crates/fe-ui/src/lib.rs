@@ -662,4 +662,74 @@ mod tests {
         app.step();
         assert_eq!(app.app().item_clicks[2], 1);
     }
+
+    #[test]
+    fn focused_widget_can_capture_tab_without_losing_focus() {
+        #[derive(Default)]
+        struct TerminalTabApp {
+            tabs: u32,
+            shift_tabs: u32,
+            term_id: Id,
+        }
+
+        impl App for TerminalTabApp {
+            fn update(&mut self, ui: &mut Ui<'_>) {
+                ui.button("Before");
+                let rect = ui.allocate(Size::new(200.0, 60.0));
+                let term_id = ui.make_id("terminal");
+                self.term_id = term_id;
+                let _resp = ui.interact(term_id, rect, true);
+                ui.record_widget(term_id, "terminal", "Terminal", rect);
+                if ui.consume_tab(term_id) {
+                    self.tabs += 1;
+                    if ui.input().modifiers.shift {
+                        self.shift_tabs += 1;
+                    }
+                }
+                ui.button("After");
+            }
+        }
+
+        let cfg = TestConfig::new(320.0, 220.0).fonts(test_fonts());
+        let mut app = TestApp::new(TerminalTabApp::default(), cfg).expect("test app builds");
+
+        // Normal Tab cycles from none -> Before -> Terminal.
+        app.press_key(key::KEY_TAB, Modifiers::NONE);
+        let before_id = app.find_by_label("Before").expect("before").id;
+        assert_eq!(app.focused_id(), Some(before_id));
+
+        app.press_key(key::KEY_TAB, Modifiers::NONE);
+        let term_id = app.app().term_id;
+        assert_eq!(app.focused_id(), Some(term_id));
+        assert_eq!(app.app().tabs, 0);
+
+        // Once Terminal is focused, Tab and Shift+Tab stay inside Terminal.
+        app.press_key(key::KEY_TAB, Modifiers::NONE);
+        assert_eq!(
+            app.focused_id(),
+            Some(term_id),
+            "Tab must not move focus away from a tab-capturing widget"
+        );
+        assert_eq!(app.app().tabs, 1);
+        assert_eq!(app.app().shift_tabs, 0);
+
+        app.press_key(
+            key::KEY_TAB,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+        );
+        assert_eq!(app.focused_id(), Some(term_id));
+        assert_eq!(app.app().tabs, 2);
+        assert_eq!(app.app().shift_tabs, 1);
+
+        // Clicking a normal button restores normal Tab focus cycling.
+        app.click_label("After").expect("after button");
+        let after_id = app.find_by_label("After").expect("after").id;
+        assert_eq!(app.focused_id(), Some(after_id));
+
+        app.press_key(key::KEY_TAB, Modifiers::NONE);
+        assert_eq!(app.focused_id(), Some(before_id));
+    }
 }
