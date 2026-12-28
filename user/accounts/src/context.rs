@@ -44,8 +44,9 @@ impl Context {
     #[cfg(not(target_os = "none"))]
     fn with_environment(mut self) -> Context {
         use fe_ulib::env::var;
-        let plain =
-            process::getuid() == process::getruid() && process::getgid() == process::getrgid();
+        let plain = process::getuid() == process::getruid()
+            && process::getgid() == process::getrgid()
+            && !is_secure_execution();
         if let Ok(root) = var("FERRITE_ACCOUNTS_ROOT")
             && plain
         {
@@ -117,4 +118,30 @@ pub fn arguments(spec: &Command, args: &[String]) -> Result<Matches, i32> {
         }
         e.exit_code()
     })
+}
+
+#[cfg(target_os = "linux")]
+fn is_secure_execution() -> bool {
+    const AT_SECURE: usize = 23;
+    unsafe extern "C" {
+        fn getauxval(kind: usize) -> usize;
+    }
+    // SAFETY: `getauxval` queries an integer entry in the process auxiliary
+    // vector and dereferences no caller pointers.
+    unsafe { getauxval(AT_SECURE) != 0 }
+}
+
+#[cfg(all(not(target_os = "none"), not(target_os = "linux")))]
+fn is_secure_execution() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normal_test_process_is_not_at_secure() {
+        assert!(!is_secure_execution());
+    }
 }

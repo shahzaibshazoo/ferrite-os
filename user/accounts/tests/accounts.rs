@@ -1149,3 +1149,32 @@ fn userdel_rf_refuses_live_process_and_defeats_symlink_trap() {
     assert!(!root.dir.join("home/ada").exists());
     assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do not delete");
 }
+
+#[test]
+fn useradd_existing_home_reports_repaired_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TestRoot::new("existing-home-msg");
+    let home = root.dir.join("home/ada");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("note.txt"), "keep me\n").unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = root.run("useradd", 0, &["ada"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("repaired"), "unexpected stderr: {stderr}");
+    assert!(
+        !stderr.contains("left as it was"),
+        "stale message: {stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("note.txt")).unwrap(),
+        "keep me\n"
+    );
+    assert_eq!(fs::metadata(&home).unwrap().mode() & 0o777, 0o700);
+}

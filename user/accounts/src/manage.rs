@@ -101,7 +101,7 @@ pub fn useradd(context: &Context, args: &[String]) -> i32 {
             );
             if added.home == Some(HomeStatus::Existed) {
                 eprintln!(
-                    "useradd: {}: already there, left as it was",
+                    "useradd: {}: already existed, ownership and 0700 mode repaired while keeping existing files",
                     context.db.path(&user.home)
                 );
             }
