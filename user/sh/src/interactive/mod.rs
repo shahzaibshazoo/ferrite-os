@@ -7,6 +7,8 @@ use fe_ulib::prelude::*;
 
 use crate::shell::{Exec, Shell};
 
+pub mod complete;
+pub mod highlight;
 pub mod history;
 pub mod prompt;
 pub mod startup;
