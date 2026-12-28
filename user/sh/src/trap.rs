@@ -25,6 +25,8 @@ pub enum TrapAction {
 #[derive(Debug, Default, Clone)]
 pub struct Traps {
     actions: BTreeMap<i32, TrapAction>,
+    /// Saved pre-trap exit status while a trap action is actively running.
+    exit_status: Option<i32>,
 }
 
 fn is_valid_signal(sig: i32) -> bool {
@@ -127,6 +129,16 @@ impl Traps {
             }
         }
     }
+
+    /// Saved pre-trap exit status while a trap action is actively executing.
+    pub fn active_exit_status(&self) -> Option<i32> {
+        self.exit_status
+    }
+
+    /// Replace the active pre-trap exit status and return the prior value.
+    pub(crate) fn set_active_exit_status(&mut self, status: Option<i32>) -> Option<i32> {
+        core::mem::replace(&mut self.exit_status, status)
+    }
 }
 
 impl Shell {
@@ -179,9 +191,11 @@ impl Shell {
             match self.traps.get(sig).cloned() {
                 Some(TrapAction::Run(cmd)) => {
                     let saved_status = self.status;
+                    let prev_trap_status = self.traps.set_active_exit_status(Some(saved_status));
                     self.running_traps.insert(sig);
                     let res = self.run_source(&cmd, None);
                     self.running_traps.remove(&sig);
+                    self.traps.set_active_exit_status(prev_trap_status);
                     match res {
                         Ok(_) => {
                             self.status = saved_status;
@@ -221,9 +235,11 @@ impl Shell {
         let Some(TrapAction::Run(cmd)) = self.traps.get(TRAP_EXIT).cloned() else {
             return saved;
         };
+        let prev_trap_status = self.traps.set_active_exit_status(Some(saved));
         self.running_traps.insert(TRAP_EXIT);
         let result = self.run_source(&cmd, None);
         self.running_traps.remove(&TRAP_EXIT);
+        self.traps.set_active_exit_status(prev_trap_status);
         let final_code = match result {
             Err(Flow::Exit(code)) | Err(Flow::Abort(code)) => code,
             Ok(_)

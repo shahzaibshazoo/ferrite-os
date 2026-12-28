@@ -1,6 +1,6 @@
 //! Job table, process groups, and terminal foreground management.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use fe_ulib::prelude::*;
 use fe_ulib::process::{self, ExitStatus, WNOHANG, WUNTRACED};
 use fe_ulib::signal::{self, SIGCONT, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU};
@@ -37,6 +37,9 @@ pub struct Job {
     pub notified: bool,
 }
 
+/// Maximum number of unowned reaped PID exit statuses retained in memory.
+const MAX_ORPHAN_PID_STATUSES: usize = 256;
+
 /// Table of active background and stopped jobs.
 #[derive(Debug, Default)]
 pub struct Jobs {
@@ -45,6 +48,8 @@ pub struct Jobs {
     previous: Option<usize>,
     /// Recorded final statuses for exited pipeline processes, keyed by pid.
     pid_statuses: BTreeMap<i32, i32>,
+    /// Insertion order of keys in `pid_statuses` for bounded stale-entry pruning.
+    pid_status_order: VecDeque<i32>,
 }
 
 impl Jobs {
@@ -83,6 +88,9 @@ impl Jobs {
         command: String,
         state: JobState,
     ) -> usize {
+        for &pid in &pids {
+            self.evict_pid_status(pid);
+        }
         let mut id = 1usize;
         while self.jobs.iter().any(|j| j.id == id) {
             id += 1;
@@ -126,7 +134,47 @@ impl Jobs {
     /// Record a known exit code for a pid (used when saving a stopped pipeline
     /// that already had some stages exit).
     pub(crate) fn record_pid_status(&mut self, pid: i32, code: i32) {
-        self.pid_statuses.insert(pid, code);
+        if self.pid_statuses.insert(pid, code).is_some()
+            && let Some(pos) = self.pid_status_order.iter().position(|&p| p == pid)
+        {
+            self.pid_status_order.remove(pos);
+        }
+        self.pid_status_order.push_back(pid);
+        self.prune_stale_pid_statuses();
+    }
+
+    /// Evict any recorded exit status for `pid`.
+    pub(crate) fn evict_pid_status(&mut self, pid: i32) {
+        if self.pid_statuses.remove(&pid).is_some()
+            && let Some(pos) = self.pid_status_order.iter().position(|&p| p == pid)
+        {
+            self.pid_status_order.remove(pos);
+        }
+    }
+
+    /// Bound unowned reaped PID statuses while keeping all statuses belonging
+    /// to active jobs in the job table.
+    fn prune_stale_pid_statuses(&mut self) {
+        let mut orphan_count = self
+            .pid_statuses
+            .keys()
+            .filter(|&&pid| self.find_by_pid(pid).is_none())
+            .count();
+        if orphan_count <= MAX_ORPHAN_PID_STATUSES {
+            return;
+        }
+        let mut idx = 0;
+        while orphan_count > MAX_ORPHAN_PID_STATUSES && idx < self.pid_status_order.len() {
+            let pid = self.pid_status_order[idx];
+            if self.find_by_pid(pid).is_none() {
+                self.pid_status_order.remove(idx);
+                if self.pid_statuses.remove(&pid).is_some() {
+                    orphan_count -= 1;
+                }
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     /// Promote `id` to current (`%+`), shifting the prior current to previous (`%-`).
@@ -141,6 +189,9 @@ impl Jobs {
     pub(crate) fn remove(&mut self, id: usize) -> Option<Job> {
         let idx = self.jobs.iter().position(|j| j.id == id)?;
         let job = self.jobs.remove(idx);
+        for &pid in &job.pids {
+            self.evict_pid_status(pid);
+        }
         if self.current == Some(id) {
             self.current = self.previous.filter(|&p| self.get(p).is_some());
             self.previous = None;
@@ -184,7 +235,7 @@ impl Jobs {
     pub(crate) fn update_pid(&mut self, pid: i32, status: ExitStatus) -> Option<usize> {
         let code = status.shell_code();
         if status.stopped_signal().is_none() && !status.continued() {
-            self.pid_statuses.insert(pid, code);
+            self.record_pid_status(pid, code);
         }
         let job_id = self.find_by_pid(pid)?;
         let old_state = self.get(job_id)?.state;
@@ -684,25 +735,30 @@ impl Shell {
                 };
                 if let Some(code) = self.jobs.recorded_pid_status(pid) {
                     last_code = code;
-                    if let Some(id) = self.jobs.find_by_pid(pid)
-                        && matches!(self.jobs.get(id).map(|j| j.state), Some(JobState::Done(_)))
-                    {
-                        self.jobs.remove(id);
+                    if let Some(id) = self.jobs.find_by_pid(pid) {
+                        if matches!(self.jobs.get(id).map(|j| j.state), Some(JobState::Done(_))) {
+                            self.jobs.remove(id);
+                        }
+                    } else {
+                        self.jobs.evict_pid_status(pid);
                     }
                     continue;
                 }
                 loop {
                     match process::waitpid(pid, 0) {
                         Ok(Some((done_pid, status))) => {
+                            let done_pid = done_pid as i32;
                             let code = status.shell_code();
-                            let _ = self.jobs.update_pid(done_pid as i32, status);
-                            if let Some(id) = self.jobs.find_by_pid(done_pid as i32)
-                                && matches!(
+                            let _ = self.jobs.update_pid(done_pid, status);
+                            if let Some(id) = self.jobs.find_by_pid(done_pid) {
+                                if matches!(
                                     self.jobs.get(id).map(|j| j.state),
                                     Some(JobState::Done(_))
-                                )
-                            {
-                                self.jobs.remove(id);
+                                ) {
+                                    self.jobs.remove(id);
+                                }
+                            } else {
+                                self.jobs.evict_pid_status(done_pid);
                             }
                             last_code = code;
                             break;
@@ -712,7 +768,21 @@ impl Shell {
                             self.run_pending_traps()?;
                         }
                         Err(Errno::ECHILD) => {
-                            last_code = self.jobs.recorded_pid_status(pid).unwrap_or(127);
+                            last_code = if let Some(code) = self.jobs.recorded_pid_status(pid) {
+                                if let Some(id) = self.jobs.find_by_pid(pid) {
+                                    if matches!(
+                                        self.jobs.get(id).map(|j| j.state),
+                                        Some(JobState::Done(_))
+                                    ) {
+                                        self.jobs.remove(id);
+                                    }
+                                } else {
+                                    self.jobs.evict_pid_status(pid);
+                                }
+                                code
+                            } else {
+                                127
+                            };
                             break;
                         }
                         Err(e) => return Err(self.fatal(&format!("wait: {e}"), 1)),
@@ -839,5 +909,38 @@ mod tests {
         assert_eq!(jobs.current(), Some(1));
         assert_eq!(jobs.previous(), None);
         assert!(!jobs.has_stopped());
+    }
+
+    #[test]
+    fn pid_statuses_evicted_on_reuse_remove_and_bounded_for_orphans() {
+        let mut jobs = Jobs::default();
+
+        // Adding a job with a recycled pid clears any stale status for that pid.
+        jobs.record_pid_status(100, 42);
+        assert_eq!(jobs.recorded_pid_status(100), Some(42));
+        let j1 = jobs.add(100, vec![100, 101], "cmd".into(), JobState::Running);
+        assert_eq!(jobs.recorded_pid_status(100), None);
+
+        // Removing a finished job evicts all of its stage pids from pid_statuses.
+        jobs.record_pid_status(100, 0);
+        jobs.record_pid_status(101, 7);
+        assert_eq!(jobs.recorded_pid_status(100), Some(0));
+        assert_eq!(jobs.recorded_pid_status(101), Some(7));
+        jobs.remove(j1);
+        assert_eq!(jobs.recorded_pid_status(100), None);
+        assert_eq!(jobs.recorded_pid_status(101), None);
+
+        // Active job pids are preserved while stale unowned orphan entries are bounded.
+        let active = jobs.add(5000, vec![5000], "active".into(), JobState::Running);
+        jobs.record_pid_status(5000, 3);
+        for pid in 1..=400 {
+            jobs.record_pid_status(pid, pid % 128);
+        }
+        assert_eq!(jobs.recorded_pid_status(5000), Some(3));
+        assert_eq!(jobs.recorded_pid_status(400), Some(400 % 128));
+        assert_eq!(jobs.recorded_pid_status(1), None);
+        assert!(jobs.pid_statuses.len() <= 257);
+        jobs.remove(active);
+        assert_eq!(jobs.recorded_pid_status(5000), None);
     }
 }

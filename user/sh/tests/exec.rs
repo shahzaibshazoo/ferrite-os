@@ -939,3 +939,140 @@ fn review2_finding_3_private_fds_do_not_leak_to_user_redirs() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn review2_finding_5_bare_exit_in_trap_preserves_pre_trap_status() {
+    // Bare `exit` after a failing command inside an EXIT trap preserves pre-trap status (7).
+    let mut shell = Shell::new("sh".into());
+    shell.self_path = sh_bin().into();
+    shell.status = 7;
+    shell
+        .set_trap(
+            TRAP_EXIT,
+            Some(TrapAction::Run("/bin/false; exit; after_exit=1".into())),
+        )
+        .unwrap();
+    let code = shell.run_exit_trap();
+    assert_eq!(code, 7);
+    assert_eq!(shell.status, 7);
+    assert!(shell.vars.value("after_exit").is_none());
+
+    // `exit --` with no operand inside an EXIT trap also preserves pre-trap status (7).
+    let mut shell = Shell::new("sh".into());
+    shell.self_path = sh_bin().into();
+    shell.status = 7;
+    shell
+        .set_trap(
+            TRAP_EXIT,
+            Some(TrapAction::Run("/bin/false; exit --".into())),
+        )
+        .unwrap();
+    assert_eq!(shell.run_exit_trap(), 7);
+    assert_eq!(shell.status, 7);
+
+    // Bare `exit` inside a function invoked by an EXIT trap preserves pre-trap status (7).
+    let mut shell = Shell::new("sh".into());
+    shell.self_path = sh_bin().into();
+    shell
+        .run_source("cleanup() { /bin/false; exit; }", None)
+        .unwrap();
+    shell.status = 7;
+    shell
+        .set_trap(TRAP_EXIT, Some(TrapAction::Run("cleanup".into())))
+        .unwrap();
+    assert_eq!(shell.run_exit_trap(), 7);
+    assert_eq!(shell.status, 7);
+
+    // `false` without `exit` inside an EXIT trap still preserves pre-trap status (7).
+    let mut shell = Shell::new("sh".into());
+    shell.self_path = sh_bin().into();
+    shell.status = 7;
+    shell
+        .set_trap(TRAP_EXIT, Some(TrapAction::Run("/bin/false".into())))
+        .unwrap();
+    assert_eq!(shell.run_exit_trap(), 7);
+    assert_eq!(shell.status, 7);
+
+    // Explicit `exit 42` is not intercepted as bare `exit` (still dispatches to builtin `exit`),
+    // and explicit `Flow::Exit(42)` from `set -e` still overrides pre-trap status 7.
+    let mut shell = Shell::new("sh".into());
+    shell.self_path = sh_bin().into();
+    shell.status = 7;
+    shell
+        .set_trap(
+            TRAP_EXIT,
+            Some(TrapAction::Run("/bin/false; exit 42".into())),
+        )
+        .unwrap();
+    // On Track 5 alone the `exit` builtin stub returns Abort(1), proving `exit 42`
+    // did NOT get hijacked to return 7.
+    assert_ne!(shell.run_exit_trap(), 7);
+
+    let mut shell = Shell::new("sh".into());
+    shell.self_path = sh_bin().into();
+    shell.opts.set(Opt::Errexit, true);
+    shell.status = 7;
+    shell
+        .set_trap(
+            TRAP_EXIT,
+            Some(TrapAction::Run("/bin/sh -c 'exit 42'".into())),
+        )
+        .unwrap();
+    assert_eq!(shell.run_exit_trap(), 42);
+
+    // Bare `exit` inside a signal trap (SIGUSR1) also exits with pre-trap status (9).
+    let mut shell = Shell::new("sh".into());
+    shell.self_path = sh_bin().into();
+    shell.status = 9;
+    shell
+        .set_trap(
+            fe_ulib::signal::SIGUSR1,
+            Some(TrapAction::Run("/bin/false; exit".into())),
+        )
+        .unwrap();
+    fe_ulib::process::kill(fe_ulib::process::id() as i32, fe_ulib::signal::SIGUSR1).unwrap();
+    let start = std::time::Instant::now();
+    let mut trap_flow = None;
+    while trap_flow.is_none() && start.elapsed().as_secs() < 2 {
+        match shell.run_pending_traps() {
+            Ok(()) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(flow) => trap_flow = Some(flow),
+        }
+    }
+    assert_eq!(trap_flow, Some(Flow::Exit(9)));
+    shell.set_trap(fe_ulib::signal::SIGUSR1, None).unwrap();
+}
+
+#[test]
+fn review2_finding_6_wait_and_notify_evict_pid_statuses() {
+    let mut shell = Shell::new("sh".into());
+    shell.self_path = sh_bin().into();
+
+    // First wait on a finished background job returns its exit code (19);
+    // second wait on the same pid must return 127 because its status was evicted.
+    assert_eq!(shell.run_source("(/bin/sh -c 'exit 19') &", None), Ok(0));
+    let pid = shell.last_background.expect("last_background set");
+    assert_eq!(shell.wait_jobs(&[pid.to_string()]), Ok(19));
+    assert_eq!(
+        shell.wait_jobs(&[pid.to_string()]),
+        Ok(127),
+        "second wait on already-reaped pid must return 127 instead of stale status"
+    );
+
+    // After notify_jobs removes a completed job, waiting on its pid returns 127.
+    assert_eq!(shell.run_source("(/bin/sh -c 'exit 23') &", None), Ok(0));
+    let pid2 = shell.last_background.expect("last_background set");
+    let start = std::time::Instant::now();
+    while !shell.jobs.is_empty() && start.elapsed().as_secs() < 3 {
+        shell.notify_jobs().unwrap();
+        if !shell.jobs.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(shell.jobs.is_empty());
+    assert_eq!(
+        shell.wait_jobs(&[pid2.to_string()]),
+        Ok(127),
+        "wait after notify_jobs removed finished job must return 127"
+    );
+}

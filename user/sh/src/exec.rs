@@ -1008,7 +1008,12 @@ impl Shell {
                     return Err(flow);
                 }
             }
-            let res = if let Some(d_args) = &decl_args {
+            let res = if name == "exit"
+                && (cmd_args.is_empty() || cmd_args == ["--"])
+                && let Some(code) = self.traps.active_exit_status()
+            {
+                Err(Flow::Exit(code))
+            } else if let Some(d_args) = &decl_args {
                 builtins::dispatch_declaration(self, &name, d_args).unwrap_or(Ok(0))
             } else {
                 builtins::dispatch(self, &name, cmd_args).unwrap_or(Ok(0))
