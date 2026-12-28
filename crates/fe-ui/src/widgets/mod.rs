@@ -858,12 +858,14 @@ impl Ui<'_> {
             wrap: Wrap::Word,
             ..LayoutOptions::default()
         };
-        p.text_layout(
-            Point::new(rect.x + metrics.space_2, rect.y + metrics.space_2),
-            buffer.as_str(),
-            style,
-            &opts,
-        );
+        p.with_clip(rect.inset(metrics.line), |cp| {
+            cp.text_layout(
+                Point::new(rect.x + metrics.space_2, rect.y + metrics.space_2),
+                buffer.as_str(),
+                style,
+                &opts,
+            );
+        });
         resp
     }
 

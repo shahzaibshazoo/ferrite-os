@@ -8,7 +8,7 @@ use fe_font::{Align, Ellipsis, FontSet, GlyphCache, LayoutOptions, TextStyle, Wr
 use fe_gfx::{Color, Image, Point, Rect, RectF, Region, Shadow, ShadowCache, Surface};
 use fe_theme::{draw_app_icon, draw_icon, scaled};
 
-use crate::geom::scale_rect;
+use crate::geom::{ceil_f32, scale_rect};
 
 /// A single drawing operation recorded during [`crate::App::update`].
 #[derive(Clone, Debug, PartialEq)]
@@ -247,20 +247,97 @@ impl PaintCmd {
                 text,
                 style,
                 max_width,
+                ellipsis,
+                wrap,
                 ..
-            } => {
-                let est_w = max_width.unwrap_or_else(|| text.chars().count() as f32 * style.size);
-                let lines = text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
-                let est_h = (lines as f32 * style.size * 1.6).max(style.size * 2.0);
-                Some(RectF::new(
-                    pos.x - 2.0,
-                    pos.y - 2.0,
-                    est_w + 4.0,
-                    est_h + 4.0,
-                ))
-            }
+            } => Some(estimate_text_bounds(
+                *pos, text, *style, *max_width, *wrap, *ellipsis,
+            )),
         }
     }
+}
+
+fn estimate_text_bounds(
+    pos: Point,
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    wrap: Wrap,
+    ellipsis: Ellipsis,
+) -> RectF {
+    let size = if style.size.is_finite() && style.size > 0.0 {
+        style.size
+    } else {
+        13.0
+    };
+    let char_w = size * 1.15;
+    let tab_w = size * 4.0;
+    let space_w = size * 0.5;
+    let wrap_width = if wrap == Wrap::Word { max_width } else { None };
+
+    let mut total_lines = 0usize;
+    let mut max_line_w = 0.0_f32;
+
+    for hard_line in text.split('\n') {
+        let mut hard_w = 0.0_f32;
+        for ch in hard_line.chars() {
+            hard_w += if ch == '\t' {
+                tab_w
+            } else if ch.is_whitespace() {
+                space_w
+            } else {
+                char_w
+            };
+        }
+        max_line_w = max_line_w.max(hard_w);
+
+        let vis_lines = match wrap_width {
+            Some(mw) if mw > 0.0 && mw.is_finite() => {
+                let mut lines = 1usize;
+                let mut cur_w = 0.0_f32;
+                let mut word_w = 0.0_f32;
+                let flush_word = |ww: f32, cur: &mut f32, cnt: &mut usize| {
+                    if ww <= 0.0 {
+                        return;
+                    }
+                    if *cur > 0.0 && *cur + ww > mw {
+                        *cnt += 1;
+                        *cur = 0.0;
+                    }
+                    if ww > mw {
+                        let spans = (ceil_f32(ww / mw) as usize).max(1);
+                        *cnt += spans - 1;
+                        *cur = (ww - (spans - 1) as f32 * mw).max(0.0);
+                    } else {
+                        *cur += ww;
+                    }
+                };
+                for ch in hard_line.chars() {
+                    if ch.is_whitespace() {
+                        flush_word(word_w, &mut cur_w, &mut lines);
+                        word_w = 0.0;
+                        cur_w += if ch == '\t' { tab_w } else { space_w };
+                    } else {
+                        word_w += char_w;
+                    }
+                }
+                flush_word(word_w, &mut cur_w, &mut lines);
+                if lines > 1 { lines + 1 } else { 1 }
+            }
+            Some(_) => hard_line.chars().count().max(1),
+            None => 1,
+        };
+        total_lines += vis_lines;
+    }
+
+    let total_lines = total_lines.max(1);
+    let est_w = match max_width {
+        Some(mw) if wrap == Wrap::Word || ellipsis != Ellipsis::None => mw.max(size * 1.5),
+        Some(mw) => mw.max(max_line_w),
+        None => max_line_w,
+    };
+    let est_h = (total_lines as f32 * size * 1.65).max(size * 2.0);
+    RectF::new(pos.x - 2.0, pos.y - 2.0, est_w + 4.0, est_h + 4.0)
 }
 
 /// Ordered list of recorded drawing commands for a single frame.
@@ -567,6 +644,7 @@ impl DamageTracker {
             curr_tail -= 1;
         }
 
+        let active_clip = active_clip_at(&curr_cmds[..prefix]);
         let mut add_slice = |cmds: &[PaintCmd]| -> bool {
             for cmd in cmds {
                 match cmd {
@@ -575,7 +653,13 @@ impl DamageTracker {
                     }
                     other => {
                         if let Some(bounds) = other.bounds() {
-                            region.add(scale_rect(bounds, scale));
+                            let clipped = match active_clip {
+                                Some(clip) => bounds.intersect(clip),
+                                None => bounds,
+                            };
+                            if !clipped.is_empty() {
+                                region.add(scale_rect(clipped, scale));
+                            }
                         }
                     }
                 }
@@ -595,6 +679,26 @@ impl DamageTracker {
         self.previous = current.clone();
         region
     }
+}
+
+fn active_clip_at(prefix: &[PaintCmd]) -> Option<RectF> {
+    let mut stack: Vec<RectF> = Vec::new();
+    for cmd in prefix {
+        match cmd {
+            PaintCmd::PushClip { rect } => {
+                let next = match stack.last() {
+                    Some(prev) => prev.intersect(*rect),
+                    None => *rect,
+                };
+                stack.push(next);
+            }
+            PaintCmd::PopClip => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    stack.last().copied()
 }
 
 /// Rasterizes `list` onto `surface` at display `scale`, optionally restricted to `damage`.

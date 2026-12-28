@@ -538,4 +538,63 @@ mod tests {
         assert!(app.labels().contains(&"Mirror: Hi"));
         assert!(app.assert_damage_matches_full().is_ok());
     }
+
+    #[test]
+    fn text_area_wrapped_line_damage_matches_full() {
+        struct EditorApp {
+            buf: EditBuffer,
+        }
+
+        impl App for EditorApp {
+            fn update(&mut self, ui: &mut Ui<'_>) {
+                let id = ui.make_id("editor");
+                ui.text_area(id, &mut self.buf, 200.0);
+            }
+        }
+
+        let initial = "Ferrite wraps long paragraphs across several visual lines without any embedded newline characters so incremental damage must cover every wrapped row cleanly.";
+        let cfg = TestConfig::new(260.0, 260.0).fonts(test_fonts());
+        let mut app = TestApp::new(
+            EditorApp {
+                buf: EditBuffer::from_text(initial),
+            },
+            cfg,
+        )
+        .expect("test app builds");
+
+        let area_rect = app
+            .widgets()
+            .iter()
+            .find(|w| w.kind == "text_area")
+            .expect("text_area recorded")
+            .rect;
+        app.click_at(area_rect.center().x, area_rect.center().y);
+        app.step();
+
+        app.type_text(
+            " Adding more wrapped words at the tail of the paragraph to grow extra lines.",
+        );
+        assert!(
+            app.assert_damage_matches_full().is_ok(),
+            "wrapped text_area append failed damage check: {:?}",
+            app.assert_damage_matches_full()
+        );
+
+        for _ in 0..30 {
+            app.press_key(key::KEY_BACKSPACE, Modifiers::NONE);
+        }
+        assert!(
+            app.assert_damage_matches_full().is_ok(),
+            "wrapped text_area delete failed damage check: {:?}",
+            app.assert_damage_matches_full()
+        );
+
+        app.set_scale(1.5).expect("scale change succeeds");
+        app.type_text(" Scaled wrapped edit.");
+        assert!(
+            app.assert_damage_matches_full().is_ok(),
+            "scaled wrapped text_area failed damage check: {:?}",
+            app.assert_damage_matches_full()
+        );
+    }
 }
