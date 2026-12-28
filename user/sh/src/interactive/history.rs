@@ -3,6 +3,7 @@
 //! Owned by Track 7. Embedded in [`crate::shell::Shell`] and queried by the
 //! `history` builtin in Track 6.
 
+use fe_ulib::fs;
 use fe_ulib::prelude::*;
 
 /// Default maximum number of stored history lines.
@@ -21,6 +22,76 @@ impl Default for History {
     }
 }
 
+/// Parsed `HISTCONTROL` options.
+#[derive(Debug, Clone, Copy, Default)]
+struct HistControl {
+    ignore_space: bool,
+    ignore_dups: bool,
+    erase_dups: bool,
+}
+
+impl HistControl {
+    fn parse(spec: Option<&str>) -> Self {
+        let Some(spec) = spec else {
+            return Self {
+                ignore_space: false,
+                ignore_dups: true,
+                erase_dups: false,
+            };
+        };
+        let mut ctrl = Self::default();
+        for part in spec.split(':') {
+            match part.trim() {
+                "ignorespace" => ctrl.ignore_space = true,
+                "ignoredups" => ctrl.ignore_dups = true,
+                "ignoreboth" => {
+                    ctrl.ignore_space = true;
+                    ctrl.ignore_dups = true;
+                }
+                "erasedups" => ctrl.erase_dups = true,
+                _ => {}
+            }
+        }
+        ctrl
+    }
+}
+
+fn encode_entry(entry: &str) -> String {
+    let mut out = String::with_capacity(entry.len());
+    for ch in entry.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn decode_entry(line: &str) -> String {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 impl History {
     /// Create an empty history buffer with capacity limit `max_entries`.
     pub fn new(max_entries: usize) -> Self {
@@ -33,6 +104,13 @@ impl History {
     /// Maximum number of entries retained.
     pub fn max_entries(&self) -> usize {
         self.max_entries
+    }
+
+    /// Update the maximum number of retained entries, trimming the oldest if
+    /// needed.
+    pub fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries;
+        self.trim_to_limit();
     }
 
     /// All recorded lines from oldest to newest.
@@ -55,10 +133,35 @@ impl History {
         self.entries.get(index).map(String::as_str)
     }
 
-    /// Record a new command line in memory.
+    /// Record a new command line in memory, skipping empty lines and
+    /// consecutive duplicates.
     pub fn push(&mut self, line: String) -> Result<(), String> {
-        let _ = line;
-        Err("history is not implemented yet".into())
+        self.push_with_control(line, None)
+    }
+
+    /// Record a new command line applying colon-separated `HISTCONTROL` rules
+    /// (`ignorespace`, `ignoredups`, `ignoreboth`, `erasedups`).
+    pub fn push_with_control(
+        &mut self,
+        line: String,
+        histcontrol: Option<&str>,
+    ) -> Result<(), String> {
+        if self.max_entries == 0 || line.trim().is_empty() {
+            return Ok(());
+        }
+        let ctrl = HistControl::parse(histcontrol);
+        if ctrl.ignore_space && line.starts_with(' ') {
+            return Ok(());
+        }
+        if ctrl.ignore_dups && self.entries.last().is_some_and(|last| last == &line) {
+            return Ok(());
+        }
+        if ctrl.erase_dups {
+            self.entries.retain(|existing| existing != &line);
+        }
+        self.entries.push(line);
+        self.trim_to_limit();
+        Ok(())
     }
 
     /// Remove all recorded lines from memory.
@@ -68,25 +171,75 @@ impl History {
 
     /// Load history lines from `path` (typically `~/.sh_history`).
     pub fn load(&mut self, path: &str) -> Result<(), String> {
-        let _ = path;
-        Err("history is not implemented yet".into())
+        let content = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        if self.max_entries == 0 {
+            self.entries.clear();
+            return Ok(());
+        }
+        for raw_line in content.split('\n') {
+            if raw_line.is_empty() || raw_line == "\r" {
+                continue;
+            }
+            let decoded = decode_entry(raw_line);
+            if !decoded.trim().is_empty() {
+                self.entries.push(decoded);
+            }
+        }
+        self.trim_to_limit();
+        Ok(())
     }
 
-    /// Persist history lines to `path`.
+    /// Persist history lines to `path` atomically with mode `0600`.
     pub fn save(&self, path: &str) -> Result<(), String> {
-        let _ = path;
-        Err("history is not implemented yet".into())
+        let mut out = String::new();
+        for entry in &self.entries {
+            out.push_str(&encode_entry(entry));
+            out.push('\n');
+        }
+        fs::write_atomic_mode(path, out.as_bytes(), 0o600).map_err(|e| format!("{path}: {e}"))
     }
 
     /// Return indices of entries matching `prefix` from newest to oldest.
     pub fn search_prefix(&self, prefix: &str) -> Vec<usize> {
-        let _ = prefix;
-        Vec::new()
+        self.entries
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(idx, entry)| entry.starts_with(prefix).then_some(idx))
+            .collect()
     }
 
     /// Return indices of entries containing `query` from newest to oldest.
     pub fn search_substr(&self, query: &str) -> Vec<usize> {
-        let _ = query;
-        Vec::new()
+        self.entries
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(idx, entry)| entry.contains(query).then_some(idx))
+            .collect()
+    }
+
+    /// Return the single-line suffix of the most recent history entry starting
+    /// with `prefix`, for inline dim autosuggestions.
+    pub fn suggest(&self, prefix: &str) -> Option<&str> {
+        if prefix.is_empty() || prefix.contains('\n') {
+            return None;
+        }
+        for entry in self.entries.iter().rev() {
+            if let Some(rest) = entry.strip_prefix(prefix) {
+                let single_line = rest.split('\n').next().unwrap_or("");
+                if !single_line.is_empty() {
+                    return Some(single_line);
+                }
+            }
+        }
+        None
+    }
+
+    fn trim_to_limit(&mut self) {
+        if self.entries.len() > self.max_entries {
+            let excess = self.entries.len() - self.max_entries;
+            self.entries.drain(..excess);
+        }
     }
 }
