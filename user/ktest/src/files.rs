@@ -574,3 +574,20 @@ pub fn shm_seeded_ids() -> Check {
     drop(regions);
     Ok(())
 }
+
+/// Issue 10: writing 64 KiB of entropy to /dev/urandom succeeds and mixes cleanly.
+pub fn entropy_write() -> Check {
+    let mut f = ok!(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/urandom"));
+    let payload = vec![0xA5u8; 64 * 1024];
+    ok!(f.write_all(&payload));
+    let mut a = [0u8; 64];
+    let mut b = [0u8; 64];
+    ok!(f.read_exact(&mut a));
+    ok!(f.read_exact(&mut b));
+    check!(a != [0u8; 64], "zero output after entropy write");
+    check!(a != b, "repeated output after entropy write");
+    Ok(())
+}

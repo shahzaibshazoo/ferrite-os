@@ -66,6 +66,7 @@ const CHECKS: &[(&str, fn() -> Check)] = &[
     ("read-fault", files::read_fault_position),
     ("open-emfile", files::open_emfile_no_side_effects),
     ("shm-seeded", files::shm_seeded_ids),
+    ("entropy-write", files::entropy_write),
     ("local-stream", sockets::stream),
     ("local-poll", sockets::poll),
     ("local-close", sockets::close),

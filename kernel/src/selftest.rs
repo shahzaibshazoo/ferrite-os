@@ -17,7 +17,7 @@ const MS: u64 = 1_000_000;
 
 pub fn run() {
     crate::panic::set_wait(0);
-    let tests: [(&str, fn()); 23] = [
+    let tests: [(&str, fn()); 24] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),
         ("device memory is aligned and uncached", device_memory),
@@ -55,6 +55,10 @@ pub fn run() {
         (
             "shared memory reserves limits atomically and waits for entropy",
             shm_limits_and_unseeded,
+        ),
+        (
+            "add_entropy hashes outside the key lock",
+            entropy_hashes_outside_lock,
         ),
     ];
     let mut n = 0;
@@ -1271,4 +1275,68 @@ fn shm_limits_and_unseeded() {
         "shm::create_for did not wake"
     );
     assert_eq!(*done.1.lock(), Some(Err(Errno::EINTR)));
+}
+
+fn entropy_hashes_outside_lock() {
+    let buf = alloc::vec![0x5Au8; 512 * 1024];
+    let t0 = now_ns();
+    crate::random::add_entropy(&buf, false);
+    let single_ns = (now_ns() - t0).max(1);
+
+    let active = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let fills = Arc::new(AtomicUsize::new(0));
+    let max_wait = Arc::new(AtomicU64::new(0));
+
+    let (a, d, f, m) = (
+        active.clone(),
+        done.clone(),
+        fills.clone(),
+        max_wait.clone(),
+    );
+    let reader = sched::spawn("[rng-fill]", Class::Fair, move || {
+        let mut out = [0u8; 32];
+        while !a.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        while !d.load(Ordering::Acquire) {
+            let start = now_ns();
+            crate::random::fill(&mut out);
+            let dt = now_ns().saturating_sub(start);
+            m.fetch_max(dt, Ordering::Relaxed);
+            f.fetch_add(1, Ordering::Relaxed);
+        }
+    })
+    .expect("spawn rng-fill");
+
+    active.store(true, Ordering::Release);
+    for _ in 0..4 {
+        crate::random::add_entropy(&buf, false);
+    }
+    done.store(true, Ordering::Release);
+
+    let deadline = now_ns() + 5_000 * MS;
+    while !reader.is_dead() && now_ns() < deadline {
+        sched::sleep_ns(5 * MS);
+    }
+
+    let got_fills = fills.load(Ordering::Relaxed);
+    let worst = max_wait.load(Ordering::Relaxed);
+    let mut a = [0u8; 32];
+    let mut b = [0u8; 32];
+    crate::random::fill(&mut a);
+    crate::random::fill(&mut b);
+    assert_ne!(a, [0u8; 32]);
+    assert_ne!(a, b);
+    info!(
+        "selftest: entropy single {} us, worst fill {} us, {got_fills} fills during 4x512 KiB",
+        single_ns / 1000,
+        worst / 1000
+    );
+    // When hashing happened inside KEY.lock(), only ~1 fill could sneak in between calls (<= 8).
+    // With hashing outside KEY.lock(), thousands of fills run concurrently across cores.
+    assert!(
+        got_fills >= 100,
+        "only {got_fills} fills ran during 4x512 KiB add_entropy (key lock held while hashing)"
+    );
 }
