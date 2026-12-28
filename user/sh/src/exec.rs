@@ -538,14 +538,9 @@ impl Shell {
         } else {
             Some(Stdio::null())
         };
-        let pgid_opt = if self.option(Opt::Monitor) {
-            Some(0)
-        } else {
-            None
-        };
-        let child = self.spawn_subshell_program(&prog, stdin, None, None, pgid_opt, false)?;
+        let child = self.spawn_subshell_program(&prog, stdin, None, None, Some(0), false)?;
         let pid = child.id() as i32;
-        let pgid = if self.option(Opt::Monitor) { pid } else { 0 };
+        let pgid = pid;
         self.last_background = Some(pid);
         let job_id = self.jobs.add(
             pgid,
@@ -842,7 +837,7 @@ impl Shell {
                 let mut saved = SavedFds::default();
                 let res = self.apply_redirects(&simple.redirects, Some(&mut saved));
                 saved.restore(self);
-                if let Err(code) = res {
+                if let Err(code) = res? {
                     self.status = code;
                     return check_errexit(self, code);
                 }
@@ -872,12 +867,21 @@ impl Shell {
             } else {
                 self.apply_redirects(&simple.redirects, Some(&mut saved))
             };
-            if let Err(code) = redir_res {
-                if !is_exec {
-                    saved.restore(self);
+            match redir_res {
+                Ok(Ok(())) => {}
+                Ok(Err(code)) => {
+                    if !is_exec {
+                        saved.restore(self);
+                    }
+                    self.status = code;
+                    return Err(Flow::Abort(code));
                 }
-                self.status = code;
-                return Err(Flow::Abort(code));
+                Err(flow) => {
+                    if !is_exec {
+                        saved.restore(self);
+                    }
+                    return Err(flow);
+                }
             }
             let res = if let Some(d_args) = &decl_args {
                 builtins::dispatch_declaration(self, &name, d_args).unwrap_or(Ok(0))
@@ -896,10 +900,17 @@ impl Shell {
         if let Some(func) = self.functions.get(&name).cloned() {
             let temp_assigns = self.eval_temp_assigns(&simple.assigns)?;
             let mut saved = SavedFds::default();
-            if let Err(code) = self.apply_redirects(&simple.redirects, Some(&mut saved)) {
-                saved.restore(self);
-                self.status = code;
-                return check_errexit(self, code);
+            match self.apply_redirects(&simple.redirects, Some(&mut saved)) {
+                Ok(Ok(())) => {}
+                Ok(Err(code)) => {
+                    saved.restore(self);
+                    self.status = code;
+                    return check_errexit(self, code);
+                }
+                Err(flow) => {
+                    saved.restore(self);
+                    return Err(flow);
+                }
             }
             let res = self.call_function(&func, cmd_args, &temp_assigns);
             saved.restore(self);
@@ -912,10 +923,17 @@ impl Shell {
         if builtins::is_builtin(&name) {
             let temp_assigns = self.eval_temp_assigns(&simple.assigns)?;
             let mut saved = SavedFds::default();
-            if let Err(code) = self.apply_redirects(&simple.redirects, Some(&mut saved)) {
-                saved.restore(self);
-                self.status = code;
-                return check_errexit(self, code);
+            match self.apply_redirects(&simple.redirects, Some(&mut saved)) {
+                Ok(Ok(())) => {}
+                Ok(Err(code)) => {
+                    saved.restore(self);
+                    self.status = code;
+                    return check_errexit(self, code);
+                }
+                Err(flow) => {
+                    saved.restore(self);
+                    return Err(flow);
+                }
             }
             let has_temp = !temp_assigns.is_empty();
             if has_temp {
@@ -943,10 +961,17 @@ impl Shell {
         // 4. External program
         let temp_env = self.eval_temp_assigns(&simple.assigns)?;
         let mut saved = SavedFds::default();
-        if let Err(code) = self.apply_redirects(&simple.redirects, Some(&mut saved)) {
-            saved.restore(self);
-            self.status = code;
-            return check_errexit(self, code);
+        match self.apply_redirects(&simple.redirects, Some(&mut saved)) {
+            Ok(Ok(())) => {}
+            Ok(Err(code)) => {
+                saved.restore(self);
+                self.status = code;
+                return check_errexit(self, code);
+            }
+            Err(flow) => {
+                saved.restore(self);
+                return Err(flow);
+            }
         }
         let res = self.run_external_with_env(&name, cmd_args, &temp_env, true);
         saved.restore(self);
@@ -1179,7 +1204,7 @@ impl Shell {
         &mut self,
         redirects: &[Redirect],
         mut saved: Option<&mut SavedFds>,
-    ) -> Result<(), i32> {
+    ) -> Exec<Result<(), i32>> {
         let _ = io::stdout().flush();
         for redir in redirects {
             let default_fd = match redir.kind {
@@ -1198,42 +1223,44 @@ impl Shell {
             let target_fd = redir.fd.unwrap_or(default_fd);
             if target_fd < 0 {
                 self.error("bad file descriptor");
-                return Err(1);
+                return Ok(Err(1));
             }
 
             if let Some(s) = saved.as_deref_mut() {
                 if let Err(e) = s.save_once(self, target_fd) {
                     self.error(&format!("redirect: {e}"));
-                    return Err(1);
+                    return Ok(Err(1));
                 }
                 if matches!(redir.kind, RedirKind::Both | RedirKind::BothAppend)
                     && let Err(e) = s.save_once(self, 2)
                 {
                     self.error(&format!("redirect: {e}"));
-                    return Err(1);
+                    return Ok(Err(1));
                 }
             }
 
             match redir.kind {
                 RedirKind::Read => {
-                    let path_str = self.expand_redir_target(&redir.target)?;
+                    let path_str = self.expand_string(&redir.target)?;
                     let file = match File::open(&path_str) {
                         Ok(f) => f,
                         Err(e) => {
                             self.error(&format!("{path_str}: {e}"));
-                            return Err(1);
+                            return Ok(Err(1));
                         }
                     };
-                    self.install_fd(file.as_raw_fd(), target_fd)?;
+                    if let Err(c) = self.install_owned_fd(file, target_fd) {
+                        return Ok(Err(c));
+                    }
                 }
                 RedirKind::Write => {
-                    let path_str = self.expand_redir_target(&redir.target)?;
+                    let path_str = self.expand_string(&redir.target)?;
                     let file = if self.option(Opt::Noclobber) {
                         match open_noclobber(&path_str) {
                             Ok(f) => f,
                             Err(msg) => {
                                 self.error(&msg);
-                                return Err(1);
+                                return Ok(Err(1));
                             }
                         }
                     } else {
@@ -1247,14 +1274,16 @@ impl Shell {
                             Ok(f) => f,
                             Err(e) => {
                                 self.error(&format!("{path_str}: {e}"));
-                                return Err(1);
+                                return Ok(Err(1));
                             }
                         }
                     };
-                    self.install_fd(file.as_raw_fd(), target_fd)?;
+                    if let Err(c) = self.install_owned_fd(file, target_fd) {
+                        return Ok(Err(c));
+                    }
                 }
                 RedirKind::Clobber => {
-                    let path_str = self.expand_redir_target(&redir.target)?;
+                    let path_str = self.expand_string(&redir.target)?;
                     let file = match OpenOptions::new()
                         .write(true)
                         .create(true)
@@ -1265,13 +1294,15 @@ impl Shell {
                         Ok(f) => f,
                         Err(e) => {
                             self.error(&format!("{path_str}: {e}"));
-                            return Err(1);
+                            return Ok(Err(1));
                         }
                     };
-                    self.install_fd(file.as_raw_fd(), target_fd)?;
+                    if let Err(c) = self.install_owned_fd(file, target_fd) {
+                        return Ok(Err(c));
+                    }
                 }
                 RedirKind::Append => {
-                    let path_str = self.expand_redir_target(&redir.target)?;
+                    let path_str = self.expand_string(&redir.target)?;
                     let file = match OpenOptions::new()
                         .write(true)
                         .create(true)
@@ -1282,13 +1313,15 @@ impl Shell {
                         Ok(f) => f,
                         Err(e) => {
                             self.error(&format!("{path_str}: {e}"));
-                            return Err(1);
+                            return Ok(Err(1));
                         }
                     };
-                    self.install_fd(file.as_raw_fd(), target_fd)?;
+                    if let Err(c) = self.install_owned_fd(file, target_fd) {
+                        return Ok(Err(c));
+                    }
                 }
                 RedirKind::ReadWrite => {
-                    let path_str = self.expand_redir_target(&redir.target)?;
+                    let path_str = self.expand_string(&redir.target)?;
                     let file = match OpenOptions::new()
                         .read(true)
                         .write(true)
@@ -1299,19 +1332,21 @@ impl Shell {
                         Ok(f) => f,
                         Err(e) => {
                             self.error(&format!("{path_str}: {e}"));
-                            return Err(1);
+                            return Ok(Err(1));
                         }
                     };
-                    self.install_fd(file.as_raw_fd(), target_fd)?;
+                    if let Err(c) = self.install_owned_fd(file, target_fd) {
+                        return Ok(Err(c));
+                    }
                 }
                 RedirKind::Both => {
-                    let path_str = self.expand_redir_target(&redir.target)?;
+                    let path_str = self.expand_string(&redir.target)?;
                     let file = if self.option(Opt::Noclobber) {
                         match open_noclobber(&path_str) {
                             Ok(f) => f,
                             Err(msg) => {
                                 self.error(&msg);
-                                return Err(1);
+                                return Ok(Err(1));
                             }
                         }
                     } else {
@@ -1325,15 +1360,19 @@ impl Shell {
                             Ok(f) => f,
                             Err(e) => {
                                 self.error(&format!("{path_str}: {e}"));
-                                return Err(1);
+                                return Ok(Err(1));
                             }
                         }
                     };
-                    self.install_fd(file.as_raw_fd(), target_fd)?;
-                    self.install_fd(target_fd, 2)?;
+                    if let Err(c) = self.install_owned_fd(file, target_fd) {
+                        return Ok(Err(c));
+                    }
+                    if let Err(c) = self.install_fd(target_fd, 2) {
+                        return Ok(Err(c));
+                    }
                 }
                 RedirKind::BothAppend => {
-                    let path_str = self.expand_redir_target(&redir.target)?;
+                    let path_str = self.expand_string(&redir.target)?;
                     let file = match OpenOptions::new()
                         .write(true)
                         .create(true)
@@ -1344,14 +1383,18 @@ impl Shell {
                         Ok(f) => f,
                         Err(e) => {
                             self.error(&format!("{path_str}: {e}"));
-                            return Err(1);
+                            return Ok(Err(1));
                         }
                     };
-                    self.install_fd(file.as_raw_fd(), target_fd)?;
-                    self.install_fd(target_fd, 2)?;
+                    if let Err(c) = self.install_owned_fd(file, target_fd) {
+                        return Ok(Err(c));
+                    }
+                    if let Err(c) = self.install_fd(target_fd, 2) {
+                        return Ok(Err(c));
+                    }
                 }
                 RedirKind::DupIn | RedirKind::DupOut => {
-                    let spec = self.expand_redir_target(&redir.target)?;
+                    let spec = self.expand_string(&redir.target)?;
                     if spec == "-" {
                         os::close(target_fd);
                         self.fds.user.remove(&target_fd);
@@ -1362,17 +1405,19 @@ impl Shell {
                         };
                         let Ok(src_fd) = num_str.parse::<i32>() else {
                             self.error(&format!("{spec}: ambiguous redirect"));
-                            return Err(1);
+                            return Ok(Err(1));
                         };
                         if src_fd < 0 || !os::is_open(src_fd) {
                             self.error(&format!("{src_fd}: bad file descriptor"));
-                            return Err(1);
+                            return Ok(Err(1));
                         }
                         if move_fd && let Some(s) = saved.as_deref_mut() {
                             let _ = s.save_once(self, src_fd);
                         }
                         if src_fd != target_fd {
-                            self.install_fd(src_fd, target_fd)?;
+                            if let Err(c) = self.install_fd(src_fd, target_fd) {
+                                return Ok(Err(c));
+                            }
                             if move_fd {
                                 os::close(src_fd);
                                 self.fds.user.remove(&src_fd);
@@ -1384,46 +1429,48 @@ impl Shell {
                 }
                 RedirKind::HereDoc => {
                     let content = match redir.body.get() {
-                        Some(word) => match self.expand_string(word) {
-                            Ok(text) => text,
-                            Err(_) => return Err(1),
-                        },
+                        Some(word) => self.expand_string(word)?,
                         None => String::new(),
                     };
                     let file = match os::data_file(content.as_bytes()) {
                         Ok(f) => f,
                         Err(e) => {
                             self.error(&format!("here document: {e}"));
-                            return Err(1);
+                            return Ok(Err(1));
                         }
                     };
-                    self.install_fd(file.as_raw_fd(), target_fd)?;
+                    if let Err(c) = self.install_owned_fd(file, target_fd) {
+                        return Ok(Err(c));
+                    }
                 }
                 RedirKind::HereString => {
-                    let mut content = match self.expand_string(&redir.target) {
-                        Ok(text) => text,
-                        Err(_) => return Err(1),
-                    };
+                    let mut content = self.expand_string(&redir.target)?;
                     content.push('\n');
                     let file = match os::data_file(content.as_bytes()) {
                         Ok(f) => f,
                         Err(e) => {
                             self.error(&format!("here string: {e}"));
-                            return Err(1);
+                            return Ok(Err(1));
                         }
                     };
-                    self.install_fd(file.as_raw_fd(), target_fd)?;
+                    if let Err(c) = self.install_owned_fd(file, target_fd) {
+                        return Ok(Err(c));
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
-    fn expand_redir_target(&mut self, word: &Word) -> Result<String, i32> {
-        match self.expand_string(word) {
-            Ok(s) => Ok(s),
-            Err(_) => Err(1),
+    fn install_owned_fd(&mut self, file: File, dst: i32) -> Result<(), i32> {
+        let src = file.as_raw_fd();
+        if src == dst {
+            // Keep the descriptor open by transferring ownership out of `File`.
+            let _ = fe_ulib::poll::OwnedFd::from(file).into_raw_fd();
+            self.fds.user.insert(dst);
+            return Ok(());
         }
+        self.install_fd(src, dst)
     }
 
     fn install_fd(&mut self, src: i32, dst: i32) -> Result<(), i32> {
@@ -1439,12 +1486,19 @@ impl Shell {
 
     fn exec_compound(&mut self, body: &Compound, redirects: &[Redirect]) -> Exec<i32> {
         let mut saved = SavedFds::default();
-        if !redirects.is_empty()
-            && let Err(code) = self.apply_redirects(redirects, Some(&mut saved))
-        {
-            saved.restore(self);
-            self.status = code;
-            return check_errexit(self, code);
+        if !redirects.is_empty() {
+            match self.apply_redirects(redirects, Some(&mut saved)) {
+                Ok(Ok(())) => {}
+                Ok(Err(code)) => {
+                    saved.restore(self);
+                    self.status = code;
+                    return check_errexit(self, code);
+                }
+                Err(flow) => {
+                    saved.restore(self);
+                    return Err(flow);
+                }
+            }
         }
 
         let res = match body {

@@ -511,7 +511,8 @@ impl Shell {
         let mut stopped = None;
         let mut left = remaining_pids.len();
         while left > 0 {
-            match process::waitpid(-job.pgid, WUNTRACED) {
+            let wait_target = if job.pgid > 0 { -job.pgid } else { -1 };
+            match process::waitpid(wait_target, WUNTRACED) {
                 Ok(Some((pid, status))) => {
                     let pid_i32 = pid as i32;
                     if let Some(sig) = status.stopped_signal() {
@@ -730,7 +731,20 @@ impl Shell {
                 match self.jobs.resolve(target) {
                     Ok(id) => {
                         if let Some(job) = self.jobs.get(id).cloned() {
-                            if let Err(e) = process::kill(-job.pgid, sig) {
+                            let res = if job.pgid > 0 {
+                                process::kill(-job.pgid, sig)
+                            } else {
+                                let mut first_err = Ok(());
+                                for &pid in &job.pids {
+                                    if let Err(e) = process::kill(pid, sig)
+                                        && first_err.is_ok()
+                                    {
+                                        first_err = Err(e);
+                                    }
+                                }
+                                first_err
+                            };
+                            if let Err(e) = res {
                                 self.error(&format!("kill: {target}: {e}"));
                                 status = 1;
                             } else if sig == SIGCONT
