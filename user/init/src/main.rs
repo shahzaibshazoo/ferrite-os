@@ -7,8 +7,10 @@
 
 extern crate alloc;
 
+mod control;
 mod log;
 mod mount;
+mod service;
 mod setup;
 mod sys;
 
@@ -21,6 +23,10 @@ fn main() -> i32 {
     setup::restore_clock(&mut sys, &mut init_log);
     setup::ensure_user_database(&sys, &mut init_log);
     let _ = setup::apply_setup_conf(&mut sys, &mut init_log);
-    let _ = setup::apply_system_settings(&mut sys, &mut init_log);
+    let settings = setup::apply_system_settings(&mut sys, &mut init_log);
+    let mut sup = service::Supervisor::new(&settings);
+    sup.load_services(&sys, &mut init_log);
+    sup.start_enabled(&mut sys, &mut init_log);
+    let _ = control::ControlServer::bind(control::CONTROL_SOCKET);
     0
 }
