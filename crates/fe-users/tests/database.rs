@@ -1042,3 +1042,47 @@ fn removing_home_with_symlink_traps_never_deletes_outside_targets() {
     );
     assert!(decoy.join("bob").exists());
 }
+
+#[test]
+fn existing_root_owned_home_is_repaired_and_symlink_is_refused() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = Root::initialised("repair-home");
+    let home = root.dir.join("home/ada");
+    fs::create_dir_all(home.join(".config")).unwrap();
+    fs::write(home.join(".config/pref"), "kept").unwrap();
+    // Simulate a power cut after `mkdir` left `home/ada` with default 0755 mode
+    // (and root ownership when running as root).
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let added = root.db.add_user(&NewUser::new("ada")).unwrap();
+    assert_eq!(added.home, Some(HomeStatus::Existed));
+    assert_eq!(root.text("home/ada/.config/pref"), "kept");
+
+    let home_meta = fs::symlink_metadata(&home).unwrap();
+    assert_eq!(home_meta.mode() & 0o7777, 0o700);
+    if fe_ulib::process::getuid() == 0 {
+        assert_eq!(home_meta.uid(), added.user.uid);
+        assert_eq!(home_meta.gid(), added.user.gid);
+        let nested_meta = fs::symlink_metadata(home.join(".config/pref")).unwrap();
+        assert_eq!(nested_meta.uid(), added.user.uid);
+        assert_eq!(nested_meta.gid(), added.user.gid);
+    }
+
+    // An existing symlink at `/home/<user>` must be refused, leaving its target untouched.
+    let outside = root.dir.join("outside_target");
+    fs::create_dir_all(&outside).unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&outside, root.dir.join("home/evil")).unwrap();
+
+    assert_eq!(
+        root.db.add_user(&NewUser::new("evil")).err(),
+        Some(Error::Insecure)
+    );
+    assert!(root.db.user("evil").unwrap().is_none());
+    let outside_meta = fs::symlink_metadata(&outside).unwrap();
+    assert_eq!(outside_meta.mode() & 0o7777, 0o755);
+    if fe_ulib::process::getuid() == 0 {
+        assert_eq!(outside_meta.uid(), 0);
+    }
+}

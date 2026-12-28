@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use fe_ulib::abi::fs::open as oflags;
 use fe_ulib::fs::{self, OpenOptions, Permissions};
+use fe_ulib::io::{Read, Write};
 use fe_ulib::prelude::*;
 use fe_ulib::{Errno, path, process, rand};
 
@@ -32,7 +33,7 @@ const MAX_DEPTH: usize = 16;
 pub enum HomeStatus {
     /// It was made and filled.
     Created,
-    /// Something of that name was already there and was not touched.
+    /// A directory was already there; its ownership and `0700` mode were repaired without overwriting existing files.
     Existed,
 }
 
@@ -57,6 +58,63 @@ fn give(database: &Database, at: &str, user: &User) -> Result<()> {
     }
 }
 
+fn sync_dir(dir: &str) {
+    if let Ok(file) = open_dir_no_follow(dir) {
+        let _ = file.sync_all();
+    }
+}
+
+/// Copy one regular default file safely via a private temporary file, `sync_all`,
+/// and atomic rename into place so a power cut cannot leave a partial file.
+fn copy_file_atomic(source: &str, target: &str, mode: u32) -> Result<()> {
+    let mut src = OpenOptions::new()
+        .read(true)
+        .custom_flags(oflags::NOFOLLOW)
+        .open(source)?;
+    let src_meta = src.metadata()?;
+    if !src_meta.is_file() {
+        return Err(Error::Insecure);
+    }
+    let directory = match path::parent(target) {
+        Some("") | None => ".",
+        Some(d) => d,
+    };
+    let (temporary, mut dst) = loop {
+        let candidate = path::join(directory, &format!(".default-{:016x}.tmp", rand::u64()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(Errno::EEXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let written = (|| -> Result<()> {
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+        }
+        fs::set_permissions(&temporary, Permissions::from_mode(mode))?;
+        dst.sync_all()?;
+        drop(dst);
+        fs::rename(&temporary, target)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return written;
+    }
+    sync_dir(directory);
+    Ok(())
+}
+
 /// Copy the tree below `from` into `to` and note what was made.
 fn copy_tree(from: &str, to: &str, depth: usize, made: &mut Vec<String>) -> Result<()> {
     if depth >= MAX_DEPTH {
@@ -73,10 +131,9 @@ fn copy_tree(from: &str, to: &str, depth: usize, made: &mut Vec<String>) -> Resu
             copy_tree(&source, &target, depth + 1, made)?;
             made.push(target);
         } else if meta.is_file() {
-            fs::copy(&source, &target)?;
             // The owner keeps reading and writing, nobody else gets anything.
             let mode = 0o600 | (meta.mode() & 0o100);
-            fs::set_permissions(&target, Permissions::from_mode(mode))?;
+            copy_file_atomic(&source, &target, mode)?;
             made.push(target);
         } else if meta.is_symlink() {
             // The owner of a link does not matter, and changing it could change
@@ -84,6 +141,81 @@ fn copy_tree(from: &str, to: &str, depth: usize, made: &mut Vec<String>) -> Resu
             fs::symlink(&fs::read_link(&source)?, &target)?;
         }
     }
+    Ok(())
+}
+
+/// Repair ownership on any root-owned non-symlink files and subdirectories left
+/// behind inside an interrupted first-boot home directory.
+fn repair_root_owned_children(
+    database: &Database,
+    home: &str,
+    root_dev: u32,
+    user: &User,
+) -> Result<()> {
+    let mut stack: Vec<(String, usize)> = Vec::new();
+    stack.push((home.into(), 0));
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        let dir_fd = open_dir_no_follow(&dir)?;
+        let dir_meta = dir_fd.metadata()?;
+        if !dir_meta.is_dir() || dir_meta.dev() != root_dev {
+            return Err(Error::Insecure);
+        }
+        let entries: Vec<fs::DirEntry> = fs::read_dir(&dir)?.collect::<fe_ulib::Result<_>>()?;
+        drop(dir_fd);
+        for entry in entries {
+            let name = entry.file_name();
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                continue;
+            }
+            let child = path::join(&dir, &name);
+            let cmeta = match fs::symlink_metadata(&child) {
+                Ok(m) => m,
+                Err(Errno::ENOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if cmeta.is_symlink() || cmeta.dev() != root_dev {
+                continue;
+            }
+            if cmeta.is_dir() {
+                stack.push((child.clone(), depth + 1));
+            }
+            if cmeta.uid() == 0 {
+                give(database, &child, user)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify an already-present home directory is a real directory (never a
+/// symlink) and repair its `uid:gid` ownership and `0700` permissions.
+fn repair_existing(database: &Database, home: &str, parent_dev: u32, user: &User) -> Result<()> {
+    let meta = fs::symlink_metadata(home)?;
+    if meta.is_symlink() || !meta.is_dir() || meta.dev() != parent_dev {
+        return Err(Error::Insecure);
+    }
+    let home_fd = open_dir_no_follow(home)?;
+    let fd_meta = home_fd.metadata()?;
+    if !fd_meta.is_dir() || fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+        return Err(Error::Insecure);
+    }
+    drop(home_fd);
+
+    let repairable = meta.uid() == 0
+        || meta.uid() == user.uid
+        || (!database.is_system() && meta.uid() == process::getuid());
+    if !repairable {
+        return Err(Error::Insecure);
+    }
+    if meta.uid() == 0 {
+        repair_root_owned_children(database, home, meta.dev(), user)?;
+    }
+    fs::set_permissions(home, Permissions::from_mode(0o700))?;
+    give(database, home, user)?;
+    sync_dir(home);
     Ok(())
 }
 
@@ -110,21 +242,32 @@ fn fill(database: &Database, home: &str, user: &User) -> Result<()> {
         give(database, at, user)?;
     }
     // Last, so that the user cannot get in while the tree is being made.
-    give(database, home, user)
+    give(database, home, user)?;
+    sync_dir(home);
+    Ok(())
 }
 
 pub(crate) fn create(database: &Database, user: &User) -> Result<HomeStatus> {
     let home = location(database, user)?;
-    fs::create_dir_all(&database.path("/home"))?;
+    let home_parent = database.path("/home");
+    fs::create_dir_all(&home_parent)?;
+    let parent_meta = fs::symlink_metadata(&home_parent)?;
+    if parent_meta.is_symlink() || !parent_meta.is_dir() {
+        return Err(Error::Insecure);
+    }
     match fs::create_dir(&home) {
         Ok(()) => {}
-        Err(Errno::EEXIST) => return Ok(HomeStatus::Existed),
+        Err(Errno::EEXIST) => {
+            repair_existing(database, &home, parent_meta.dev(), user)?;
+            return Ok(HomeStatus::Existed);
+        }
         Err(e) => return Err(e.into()),
     }
     if let Err(e) = fill(database, &home, user) {
         discard(database, user);
         return Err(e);
     }
+    sync_dir(&home_parent);
     Ok(HomeStatus::Created)
 }
 
