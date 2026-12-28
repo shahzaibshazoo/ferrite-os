@@ -4,7 +4,6 @@ use alloc::collections::BTreeMap;
 use fe_ulib::io::Write;
 use fe_ulib::poll::AsFd;
 use fe_ulib::prelude::*;
-use fe_ulib::sync::Mutex;
 use fe_ulib::{env, fs, io, path, rand, signal};
 
 use super::*;
@@ -15,7 +14,7 @@ use crate::shell::{Flow, Opt, Shell};
 use crate::vars::Value;
 
 /// Serializes tests that redirect fd 0/1 or mutate the process working directory.
-static PROCESS_LOCK: Mutex<()> = Mutex::new(());
+use crate::TEST_PROCESS_LOCK as PROCESS_LOCK;
 
 fn s(items: &[&str]) -> Vec<String> {
     items.iter().map(|&x| String::from(x)).collect()

@@ -339,6 +339,7 @@ fn prompt_escapes_width_and_default_status() {
 
 #[test]
 fn startup_files_ignore_missing_and_tolerate_exec_errors() {
+    let _guard = crate::TEST_PROCESS_LOCK.lock().unwrap();
     let tmp = TempDir::new("startup");
     let mut shell = make_test_shell();
     let _ = shell.vars.set("HOME", tmp.path.clone());

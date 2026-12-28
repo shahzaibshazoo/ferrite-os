@@ -389,6 +389,10 @@ pub fn run(args: Vec<String>) -> i32 {
     shell.run_exit_trap()
 }
 
+/// Serializes unit tests that mutate process-global descriptors, cwd, or spawn children.
+#[cfg(test)]
+pub(crate) static TEST_PROCESS_LOCK: fe_ulib::sync::Mutex<()> = fe_ulib::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +474,7 @@ mod tests {
 
     #[test]
     fn exit_trap_flow_overrides_or_preserves_exit_code() {
+        let _guard = crate::TEST_PROCESS_LOCK.lock().unwrap();
         // Normal completion inside EXIT trap preserves pre-trap exit status.
         let mut shell = Shell::new("sh".into());
         shell.status = 7;

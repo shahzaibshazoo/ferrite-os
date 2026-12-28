@@ -2315,6 +2315,7 @@ mod tests {
 
     #[test]
     fn maybe_run_subshell_executes_serialized_program() {
+        let _guard = crate::TEST_PROCESS_LOCK.lock().unwrap();
         let mut shell = Shell::new("sh".into());
         shell.vars.set("X", "9".into()).unwrap();
         let prog = parse("(( X == 9 ))").unwrap();
