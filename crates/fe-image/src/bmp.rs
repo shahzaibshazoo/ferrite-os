@@ -231,6 +231,22 @@ fn convert_row(
     Ok(have)
 }
 
+/// Many writers declare an alpha channel and leave it zero everywhere. Taken
+/// at its word such a picture would be invisible, so like web browsers we call
+/// it opaque.
+fn uses_alpha(header: &Header, pixels: &[u8], stride: usize) -> bool {
+    let size = usize::from(header.bpp / 8);
+    let line = header.width as usize * size;
+    pixels
+        .chunks(stride)
+        .take(header.height as usize)
+        .any(|row| {
+            row[..row.len().min(line)].chunks_exact(size).any(|s| {
+                s.iter().rev().fold(0, |v, &b| v << 8 | u32::from(b)) & header.masks[3] != 0
+            })
+        })
+}
+
 /// Decodes run length encoded rows. True when the whole picture was described.
 fn decode_rle(header: &Header, palette: &[u32], data: &[u8], image: &mut Image) -> Result<bool> {
     let (width, height) = (header.width as usize, header.height as usize);
@@ -364,6 +380,9 @@ pub(crate) fn decode(data: &[u8], limits: &Limits) -> Result<(Image, bool)> {
     // Rows are padded to four bytes.
     let stride = (width as u64 * u64::from(header.bpp)).div_ceil(32) * 4;
     let stride = usize::try_from(stride).map_err(|_| Error::TooLarge)?;
+    if header.masks[3] != 0 && !uses_alpha(&header, pixels, stride) {
+        fields[3] = Field { shift: 0, max: 0 };
+    }
     let mut rows = pixels.chunks(stride);
     let mut lines = image.pixels.chunks_exact_mut(width);
     let mut truncated = false;

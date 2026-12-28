@@ -15,10 +15,12 @@
 //!
 //! # A client
 //!
-//! ```ignore
+//! ```no_run
+//! use fe_display::{Connection, Event, WindowBuffer, WindowKind, WindowSpec};
+//!
+//! # fn main() -> fe_ulib::Result<()> {
 //! let mut conn = Connection::connect("org.ferrite.hello")?;
-//! let spec = WindowSpec::new(WindowKind::Normal, 320, 200, "Hello");
-//! let window = conn.create_window(spec)?;
+//! let window = conn.create_window(WindowSpec::new(WindowKind::Normal, 320, 200, "Hello"))?;
 //! let mut buffer = WindowBuffer::new(window);
 //! while let Some(event) = conn.next_event(None)? {
 //!     buffer.handle_event(&event);
@@ -27,13 +29,15 @@
 //!         Event::CloseRequested { .. } => break,
 //!         _ => {}
 //!     }
-//!     if let Some(mut frame) = buffer.frame()? {
-//!         if frame.fresh {
-//!             frame.pixels.fill(0xFF17_1B21);
-//!             buffer.commit(&mut conn, &[])?;
-//!         }
+//!     if let Some(frame) = buffer.frame()?
+//!         && frame.fresh
+//!     {
+//!         frame.pixels.fill(0xFF17_1B21);
+//!         buffer.commit(&mut conn, &[])?;
 //!     }
 //! }
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! # Framing
@@ -46,6 +50,11 @@
 //! are all `EPROTO`.
 #![no_std]
 
+/// Compiles the examples of the README with the tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 mod buffer;
 mod client;
 mod event;
@@ -56,7 +65,7 @@ mod types;
 mod wire;
 
 pub use buffer::{Frame, WindowBuffer};
-pub use client::{CONNECT_TIMEOUT, Connection, SEND_TIMEOUT};
+pub use client::{CONNECT_TIMEOUT, Connection, SEND_TIMEOUT, socket_name};
 pub use event::{Event, Welcome};
 pub use request::{Input, Request};
 pub use server::{

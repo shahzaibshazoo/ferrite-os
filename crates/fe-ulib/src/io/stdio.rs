@@ -77,7 +77,6 @@ impl Output {
 
     /// Write what can be written after a panic. A closed pipe must not turn
     /// the exit code into that of a broken pipe.
-    #[cfg(target_os = "none")]
     fn flush_quietly(&mut self) {
         let mut data = &self.buf[..];
         while !data.is_empty() {
@@ -185,7 +184,6 @@ pub(crate) fn flush_at_exit(code: i32) -> i32 {
 }
 
 /// Save what can be saved of the output after a panic.
-#[cfg(target_os = "none")]
 pub(crate) fn flush_after_panic() {
     if let Some(guard) = OUTPUT.lock_within(EXIT_PATIENCE)
         && let Ok(mut out) = guard.try_borrow_mut()

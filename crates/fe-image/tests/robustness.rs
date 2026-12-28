@@ -461,3 +461,55 @@ fn small_files_stay_cheap() {
     assert!(decode(&gif, &Limits::default()).is_err());
     assert!(started.elapsed() < Duration::from_secs(5));
 }
+
+/// A progressive JPEG of a few kilobytes in which every scan says "nothing
+/// changes" for the whole picture. Walking each block coefficient by
+/// coefficient for that takes many seconds.
+#[test]
+fn empty_refinement_scans_stay_cheap() {
+    let side = 4096u16;
+    let mut file = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+    file.extend([1u8; 64]);
+    file.extend([0xFF, 0xC2, 0, 11, 8]);
+    file.extend(side.to_be_bytes());
+    file.extend(side.to_be_bytes());
+    file.extend([1, 1, 0x11, 0]);
+    // One code of one bit: the block ends here, and 16383 to 32766 after it.
+    file.extend([0xFF, 0xC4, 0, 20, 0x10, 1]);
+    file.extend([0u8; 15]);
+    file.push(0xE0);
+    let runs = (usize::from(side / 8).pow(2)).div_ceil(32767);
+    for scan in 0..127 {
+        let approximation = if scan == 0 { 0x00 } else { 0x10 };
+        file.extend([0xFF, 0xDA, 0, 8, 1, 1, 0x00, 1, 63, approximation]);
+        let (mut acc, mut bits) = (0u64, 0);
+        for _ in 0..runs {
+            acc = acc << 15 | 0x3FFF;
+            bits += 15;
+            while bits >= 8 {
+                bits -= 8;
+                let byte = (acc >> bits) as u8;
+                file.push(byte);
+                if byte == 0xFF {
+                    file.push(0);
+                }
+            }
+        }
+        if bits > 0 {
+            let byte = (acc << (8 - bits)) as u8 | ((1 << (8 - bits)) - 1);
+            file.push(byte);
+            if byte == 0xFF {
+                file.push(0);
+            }
+        }
+    }
+    file.extend([0xFF, 0xD9]);
+    assert!(file.len() < 8192);
+
+    let started = Instant::now();
+    let got = decode(&file, &Limits::default()).unwrap();
+    let took = started.elapsed();
+    assert!(!got.truncated);
+    assert!(got.image.pixels.iter().all(|&p| p == 0xFF80_8080));
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+}

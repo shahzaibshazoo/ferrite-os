@@ -3,10 +3,10 @@
 //! The kernel never uses program addresses directly. It looks up the page and works on it through
 //! the linear map, so a bad pointer is an error and not a fault.
 
-use super::paging::{Kind, Mapping, Prot, UserTable};
+use super::paging::{Kind, Prot, UserTable};
 use super::{PAGE_SIZE, frame, page_up, phys_to_virt};
 use crate::arch::sync_icache;
-use crate::sync::SpinLock;
+use crate::sync::{SleepLock, SpinLock};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -79,9 +79,8 @@ pub enum Backing {
 #[derive(Clone)]
 struct Area {
     end: usize,
-    /// False for a guard range without any access.
-    read: bool,
-    prot: Prot,
+    /// None for a range without any access.
+    prot: Option<Prot>,
     backing: Backing,
 }
 
@@ -91,9 +90,14 @@ struct Inner {
     areas: BTreeMap<usize, Area>,
     /// Pages that belong to this space alone.
     owned: usize,
+    /// Pages of shared memory in areas.
+    shared: usize,
 }
 
 pub struct AddressSpace {
+    /// Held by everything that adds, changes or removes areas, from the first step to the last. The
+    /// lock below is released in between. Taken after the lock of the screen, never while holding `inner`.
+    layout: SleepLock<()>,
     inner: SpinLock<Inner>,
     ttbr: u64,
 }
@@ -105,10 +109,24 @@ pub enum Access {
     Execute,
 }
 
-/// Unmapping gives the lock back after this many pages, so that interrupts are not held up.
+/// Interrupts are masked while the inner lock is held, so work on a range stops after this many pages.
 const BATCH: usize = 64;
+/// The same for pages that only have to be looked at.
+const VISITS: usize = 512;
 /// Large areas get this many pages at once when one of them is touched.
 const FAULT_AROUND: usize = 16;
+/// Every area costs memory of the kernel.
+const MAX_AREAS: usize = 16 << 10;
+
+/// A page for an area with these rights.
+fn new_page(prot: Prot) -> Option<u64> {
+    let phys = frame::alloc_user()?;
+    if prot.exec {
+        // The instruction caches may still know what the page contained before.
+        sync_icache(phys_to_virt(phys), PAGE_SIZE);
+    }
+    Some(phys)
+}
 
 impl Inner {
     fn area(&self, va: usize) -> Option<(usize, &Area)> {
@@ -123,71 +141,68 @@ impl Inner {
             .is_none_or(|(_, a)| a.end <= start)
     }
 
-    /// Lowest free range at or above the start of the mapping area. One page stays free
-    /// between two areas, so that running over the end of one is noticed.
-    fn find_room(&self, len: usize) -> Option<usize> {
-        let mut at = USER_MMAP_BASE;
-        for (&start, a) in self.areas.range(USER_MMAP_BASE..) {
-            if start >= at + len + PAGE_SIZE {
-                break;
-            }
-            at = a.end + PAGE_SIZE;
-        }
-        (at + len <= USER_STACK_TOP - 2 * USER_STACK_SIZE).then_some(at)
-    }
-
-    /// Makes sure that the page is there and allows the access.
-    fn page(&mut self, va: usize, access: Access) -> Result<Mapping> {
+    /// Makes sure that the page is there and allows the access. Returns its physical address.
+    fn page(&mut self, va: usize, access: Access) -> Result<u64> {
         let va = va & !(PAGE_SIZE - 1);
         let (start, area) = self.area(va).ok_or(Errno::EFAULT)?;
-        let allowed = area.read
-            && match access {
-                Access::Read => true,
-                Access::Write => area.prot.write,
-                Access::Execute => area.prot.exec,
-            };
+        let prot = area.prot.ok_or(Errno::EFAULT)?;
+        let allowed = match access {
+            Access::Read => true,
+            Access::Write => prot.write,
+            Access::Execute => prot.exec,
+        };
         if !allowed {
             return Err(Errno::EFAULT);
         }
         if let Some(m) = self.table.lookup(va) {
-            return Ok(m);
+            return Ok(m.phys);
         }
-        let (end, prot) = (area.end, area.prot);
+        let end = area.end;
         if !matches!(area.backing, Backing::Anonymous) {
             return Err(Errno::EFAULT);
         }
-        let phys = frame::alloc_user().ok_or(Errno::ENOMEM)?;
-        if !self.table.map(va, phys, prot, Kind::Owned) {
-            // SAFETY: allocated above and not mapped.
-            unsafe { frame::free(phys, 0) };
-            return Err(Errno::ENOMEM);
-        }
-        self.owned += 1;
+        let phys = self.add_page(va, prot).ok_or(Errno::ENOMEM)?;
         if end - start >= 4 * FAULT_AROUND * PAGE_SIZE {
             let chunk = va & !(FAULT_AROUND * PAGE_SIZE - 1);
             let first = chunk.max(start);
             let last = (chunk + FAULT_AROUND * PAGE_SIZE).min(end);
             for other in (first..last).step_by(PAGE_SIZE) {
-                if self.table.lookup(other).is_none() {
-                    let Some(p) = frame::alloc_user() else { break };
-                    if !self.table.map(other, p, prot, Kind::Owned) {
-                        // SAFETY: allocated above and not mapped.
-                        unsafe { frame::free(p, 0) };
-                        break;
-                    }
-                    self.owned += 1;
+                if self.table.lookup(other).is_none() && self.add_page(other, prot).is_none() {
+                    break;
                 }
             }
         }
         self.table.publish();
-        Ok(Mapping {
-            phys,
-            prot,
-            owned: true,
-        })
+        Ok(phys)
     }
 
-    /// Splits the area that contains `at`, so that an area boundary lies there.
+    fn add_page(&mut self, va: usize, prot: Prot) -> Option<u64> {
+        let phys = new_page(prot)?;
+        if !self.table.map(va, phys, Some(prot), Kind::Owned) {
+            // SAFETY: allocated above and not mapped.
+            unsafe { frame::free(phys, 0) };
+            return None;
+        }
+        self.owned += 1;
+        Some(phys)
+    }
+
+    /// Whether an area boundary would have to be added at the address.
+    fn cuts(&self, at: usize) -> bool {
+        self.area(at).is_some_and(|(start, _)| start != at)
+    }
+
+    /// Splits areas so that the range starts and ends at area boundaries.
+    fn split_range(&mut self, start: usize, end: usize) -> Result<()> {
+        let more = self.cuts(start) as usize + self.cuts(end) as usize;
+        if more > 0 && self.areas.len() + more > MAX_AREAS {
+            return Err(Errno::ENOMEM);
+        }
+        self.split(start);
+        self.split(end);
+        Ok(())
+    }
+
     fn split(&mut self, at: usize) {
         let Some((start, area)) = self.area(at) else {
             return;
@@ -205,12 +220,15 @@ impl Inner {
         self.areas.insert(at, upper);
     }
 
-    /// Unmaps the pages of a range and returns where it stopped after `BATCH` pages.
+    /// Unmaps the pages of a range and returns where it stopped.
     fn release(&mut self, start: usize, end: usize) -> usize {
         let mut freed = [0u64; BATCH];
         let mut count = 0;
         let mut va = start;
-        while va < end && count < BATCH {
+        for _ in 0..VISITS {
+            if va >= end || count == BATCH {
+                break;
+            }
             if !self.table.has_table(va) {
                 va = (va + (2 << 20)) & !((2 << 20) - 1);
                 continue;
@@ -223,14 +241,13 @@ impl Inner {
             }
             va += PAGE_SIZE;
         }
-        let va = va.min(end);
         self.table.flush();
         self.owned -= count;
         for &p in &freed[..count] {
             // SAFETY: the page was owned by this space, and no core can reach it after the flush.
             unsafe { frame::free(p, 0) };
         }
-        va
+        va.min(end)
     }
 }
 
@@ -247,10 +264,12 @@ impl AddressSpace {
         let table = UserTable::new().ok_or(Errno::ENOMEM)?;
         Ok(Arc::new(AddressSpace {
             ttbr: table.ttbr(),
+            layout: SleepLock::new(()),
             inner: SpinLock::new(Inner {
                 table,
                 areas: BTreeMap::new(),
                 owned: 0,
+                shared: 0,
             }),
         }))
     }
@@ -260,9 +279,38 @@ impl AddressSpace {
         self.ttbr
     }
 
-    /// Bytes of private memory in use.
+    /// Bytes of private memory in use, with the page tables.
     pub fn owned_bytes(&self) -> usize {
-        self.inner.lock().owned * PAGE_SIZE
+        let s = self.inner.lock();
+        (s.owned + s.table.pages()) * PAGE_SIZE
+    }
+
+    /// Bytes of shared memory that are mapped here.
+    pub fn shared_bytes(&self) -> usize {
+        self.inner.lock().shared * PAGE_SIZE
+    }
+
+    /// Lowest free range at or above the start of the mapping area. One page stays free between two
+    /// areas, so that running over the end of one is noticed. Needs the layout lock.
+    fn find_room(&self, len: usize) -> Option<usize> {
+        let mut at = USER_MMAP_BASE;
+        let mut from = USER_MMAP_BASE;
+        'search: loop {
+            let s = self.inner.lock();
+            let mut seen = 0;
+            for (&start, a) in s.areas.range(from..).take(VISITS) {
+                if start >= at + len + PAGE_SIZE {
+                    break 'search;
+                }
+                at = a.end + PAGE_SIZE;
+                from = start + 1;
+                seen += 1;
+            }
+            if seen < VISITS {
+                break;
+            }
+        }
+        (at + len <= USER_STACK_TOP - 2 * USER_STACK_SIZE).then_some(at)
     }
 
     /// Creates an area at a fixed address or anywhere. `prot` of `None` makes a guard area without access.
@@ -277,66 +325,64 @@ impl AddressSpace {
             return Err(Errno::EINVAL);
         }
         let len = page_up(len);
-        let mut s = self.inner.lock();
-        let start = match at {
-            Some(a) => {
-                let end = check_range(a, len)?;
-                if !s.is_free(a, end) {
-                    return Err(Errno::EEXIST);
-                }
-                a
-            }
-            None => s.find_room(len).ok_or(Errno::ENOMEM)?,
-        };
-        let access = prot.unwrap_or_default();
-        let shared = match &backing {
-            Backing::Shared(m) => Some(m.clone()),
-            _ => None,
-        };
-        let physical = match backing {
-            Backing::Physical { phys, uncached } => Some((phys, uncached)),
-            _ => None,
-        };
-        if let Some(m) = &shared
+        if let Backing::Shared(m) = &backing
             && len > page_up(m.len)
         {
             return Err(Errno::EINVAL);
         }
-        s.areas.insert(
-            start,
-            Area {
-                end: start + len,
-                read: prot.is_some(),
-                prot: access,
-                backing,
-            },
-        );
-        // Everything that exists already is mapped at once.
-        let mut ok = true;
-        for i in 0..len / PAGE_SIZE {
-            let va = start + i * PAGE_SIZE;
-            ok = match (&shared, physical) {
-                (Some(m), _) => s.table.map(va, m.pages[i], access, Kind::Borrowed),
-                (_, Some((phys, uncached))) => {
-                    let kind = if uncached {
-                        Kind::BorrowedUncached
-                    } else {
-                        Kind::Borrowed
-                    };
-                    s.table
-                        .map(va, phys + (i * PAGE_SIZE) as u64, access, kind)
+        let _layout = self.layout.lock();
+        let start = match at {
+            Some(a) => {
+                let end = check_range(a, len)?;
+                if !self.inner.lock().is_free(a, end) {
+                    return Err(Errno::EEXIST);
                 }
-                _ => break,
+                a
+            }
+            None => self.find_room(len).ok_or(Errno::ENOMEM)?,
+        };
+        {
+            let mut s = self.inner.lock();
+            if s.areas.len() >= MAX_AREAS {
+                return Err(Errno::ENOMEM);
+            }
+            let area = Area {
+                end: start + len,
+                prot,
+                backing: backing.clone(),
             };
-            if !ok {
-                break;
+            s.areas.insert(start, area);
+            if matches!(backing, Backing::Shared(_)) {
+                s.shared += len / PAGE_SIZE;
             }
         }
-        s.table.publish();
-        drop(s);
-        if !ok {
-            let _ = self.unmap(start, len);
-            return Err(Errno::ENOMEM);
+        // Everything that exists already is mapped at once.
+        let count = match backing {
+            Backing::Anonymous => 0,
+            _ => len / PAGE_SIZE,
+        };
+        for first in (0..count).step_by(BATCH) {
+            let mut s = self.inner.lock();
+            for i in first..(first + BATCH).min(count) {
+                let (phys, kind) = match &backing {
+                    Backing::Shared(m) => (m.pages[i], Kind::Borrowed),
+                    Backing::Physical { phys, uncached } => (
+                        phys + (i * PAGE_SIZE) as u64,
+                        if *uncached {
+                            Kind::BorrowedUncached
+                        } else {
+                            Kind::Borrowed
+                        },
+                    ),
+                    Backing::Anonymous => break,
+                };
+                if !s.table.map(start + i * PAGE_SIZE, phys, prot, kind) {
+                    drop(s);
+                    let _ = self.remove(start, start + len);
+                    return Err(Errno::ENOMEM);
+                }
+            }
+            s.table.publish();
         }
         Ok(start)
     }
@@ -344,77 +390,117 @@ impl AddressSpace {
     /// Removes everything in the range. Parts that are not mapped are ignored.
     pub fn unmap(&self, start: usize, len: usize) -> Result<()> {
         let end = check_range(start, len)?;
-        let mut list = Vec::new();
-        {
-            let mut s = self.inner.lock();
-            s.split(start);
-            s.split(end);
-            for (&at, a) in s.areas.range_mut(start..end) {
+        let _layout = self.layout.lock();
+        self.remove(start, end)
+    }
+
+    /// The work of `unmap`. Needs the layout lock.
+    fn remove(&self, start: usize, end: usize) -> Result<()> {
+        self.inner.lock().split_range(start, end)?;
+        loop {
+            let (at, stop) = {
+                let mut s = self.inner.lock();
+                let Some((&at, a)) = s.areas.range_mut(start..end).next() else {
+                    return Ok(());
+                };
                 // No new page can appear, but the range stays taken until the old ones are gone.
-                a.read = false;
-                list.push((at, a.end));
+                a.prot = None;
+                (at, a.end)
+            };
+            let mut next = at;
+            while next < stop {
+                next = self.inner.lock().release(next, stop);
             }
-        }
-        for &(at, end) in &list {
-            let mut at = at;
-            while at < end {
-                at = self.inner.lock().release(at, end);
-            }
-        }
-        for (at, _) in list {
-            // Shared memory is released here, after its pages are unmapped and without the lock.
-            let gone = self.inner.lock().areas.remove(&at);
+            let gone = {
+                let mut s = self.inner.lock();
+                let gone = s.areas.remove(&at);
+                if matches!(&gone, Some(a) if matches!(a.backing, Backing::Shared(_))) {
+                    s.shared -= (stop - at) / PAGE_SIZE;
+                }
+                gone
+            };
+            // Shared memory may be freed here, after its pages are unmapped and without the inner lock.
             drop(gone);
+        }
+    }
+
+    /// Changes the rights of a range, which must be mapped completely. Without any access the content stays.
+    pub fn protect(&self, start: usize, len: usize, prot: Option<Prot>) -> Result<()> {
+        let end = check_range(start, len)?;
+        let _layout = self.layout.lock();
+        let mut at = start;
+        while at < end {
+            let s = self.inner.lock();
+            for _ in 0..VISITS {
+                if at >= end {
+                    break;
+                }
+                let area = s.area(at).ok_or(Errno::ENOMEM)?.1;
+                // File data in the ramdisk is shared by all programs.
+                if prot.is_some_and(|p| p.write)
+                    && matches!(area.backing, Backing::Physical { uncached: false, .. })
+                {
+                    return Err(Errno::EACCES);
+                }
+                at = area.end;
+            }
+        }
+        self.inner.lock().split_range(start, end)?;
+        let mut at = start;
+        while at < end {
+            // Pages that appear from now on have the new rights.
+            let stop = {
+                let mut s = self.inner.lock();
+                let Some(a) = s.areas.get_mut(&at) else {
+                    break;
+                };
+                a.prot = prot;
+                a.end
+            };
+            while at < stop {
+                at = self.protect_some(at, stop, prot);
+            }
         }
         Ok(())
     }
 
-    pub fn protect(&self, start: usize, len: usize, prot: Option<Prot>) -> Result<()> {
-        let end = check_range(start, len)?;
-        let mut s = self.inner.lock();
-        // The whole range must be mapped.
-        let mut at = start;
-        while at < end {
-            let area = s.area(at).ok_or(Errno::ENOMEM)?.1;
-            // File data in the ramdisk is shared by all programs.
-            if prot.is_some_and(|p| p.write)
-                && matches!(area.backing, Backing::Physical { uncached: false, .. })
-            {
-                return Err(Errno::EACCES);
-            }
-            at = area.end;
-        }
-        s.split(start);
-        s.split(end);
-        let access = prot.unwrap_or_default();
-        for (_, a) in s.areas.range_mut(start..end) {
-            a.prot = access;
-            a.read = prot.is_some();
-        }
-        let mut drop_pages = Vec::new();
-        for va in (start..end).step_by(PAGE_SIZE) {
-            if prot.is_some() {
-                s.table.protect(va, access);
-                if access.exec
-                    && let Some(m) = s.table.lookup(va)
-                {
-                    sync_icache(phys_to_virt(m.phys), PAGE_SIZE);
+    /// Changes pages that exist and returns where it stopped. Needs the layout lock, which keeps the
+    /// pages where they are.
+    fn protect_some(&self, start: usize, end: usize, prot: Option<Prot>) -> usize {
+        let mut found = [0usize; BATCH];
+        let mut count = 0;
+        let mut va = start;
+        {
+            let s = self.inner.lock();
+            for _ in 0..VISITS {
+                if va >= end || count == BATCH {
+                    break;
                 }
-            } else if let Some(m) = s.table.unmap(va)
-                && m.owned
-            {
-                // The table format has no page without read access, so the page goes away.
-                drop_pages.push(m.phys);
+                if !s.table.has_table(va) {
+                    va = (va + (2 << 20)) & !((2 << 20) - 1);
+                    continue;
+                }
+                if s.table.lookup(va).is_some() {
+                    found[count] = va;
+                    count += 1;
+                }
+                va += PAGE_SIZE;
             }
+            if prot.is_some_and(|p| p.exec) {
+                // Before anybody may run what is in the pages. This takes long, so not under the lock.
+                let pages = found.map(|va| s.table.lookup(va).map(|m| m.phys));
+                drop(s);
+                for phys in pages[..count].iter().flatten() {
+                    sync_icache(phys_to_virt(*phys), PAGE_SIZE);
+                }
+            }
+        }
+        let mut s = self.inner.lock();
+        for &va in &found[..count] {
+            s.table.protect(va, prot);
         }
         s.table.flush();
-        s.owned -= drop_pages.len();
-        drop(s);
-        for p in drop_pages {
-            // SAFETY: unmapped and flushed above.
-            unsafe { frame::free(p, 0) };
-        }
-        Ok(())
+        va.min(end)
     }
 
     /// Handles a page fault of the program. An error means the program did something that is not allowed.
@@ -447,10 +533,10 @@ impl AddressSpace {
             let at = va + done;
             let n = (PAGE_SIZE - at % PAGE_SIZE).min(len - done);
             let mut s = self.inner.lock();
-            let m = s.page(at, access)?;
+            let phys = s.page(at, access)?;
             // The lock keeps the page mapped while it is used.
             each(
-                (phys_to_virt(m.phys) + at % PAGE_SIZE) as *mut u8,
+                (phys_to_virt(phys) + at % PAGE_SIZE) as *mut u8,
                 done,
                 n,
             );
@@ -527,18 +613,18 @@ impl AddressSpace {
             return Err(Errno::EFAULT);
         }
         let mut s = self.inner.lock();
-        let m = s.page(va, Access::Write)?;
+        let phys = s.page(va, Access::Write)?;
         // SAFETY: aligned, mapped and kept by the lock. Programs only change it with plain or atomic stores.
         let v = unsafe {
-            &*((phys_to_virt(m.phys) + va % PAGE_SIZE) as *const core::sync::atomic::AtomicU32)
+            &*((phys_to_virt(phys) + va % PAGE_SIZE) as *const core::sync::atomic::AtomicU32)
         };
         Ok(f(v))
     }
 
     /// Physical address behind a program address, the same for all programs that share the page.
     pub fn physical(&self, va: usize) -> Result<u64> {
-        let m = self.inner.lock().page(va, Access::Read)?;
-        Ok(m.phys + (va % PAGE_SIZE) as u64)
+        let phys = self.inner.lock().page(va, Access::Read)?;
+        Ok(phys + (va % PAGE_SIZE) as u64)
     }
 
     /// Fills memory of a new program, also where the program itself may only read.

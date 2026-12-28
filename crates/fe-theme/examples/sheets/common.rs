@@ -46,7 +46,11 @@ impl Kit {
         );
     }
 
-    pub fn save(&self, name: &str, surface: &Surface<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn save(
+        &self,
+        name: &str,
+        surface: &Surface<'_>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let (w, h) = (surface.width(), surface.height());
         let mut pixels = Vec::with_capacity(w as usize * h as usize);
         for y in 0..h {

@@ -623,3 +623,22 @@ fn budget(out: &Polylines, pieces: u32) -> u32 {
 fn pieces(square: f32) -> u32 {
     libm::ceilf(libm::sqrtf(square)).max(1.0).min(MAX_SEGMENTS) as u32
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_of_huge_curves_flattens_into_bounded_memory() {
+        let mut path = Path::new();
+        path.move_to(0.0, 0.0);
+        for _ in 0..4000 {
+            path.cubic_to(1.0e7, 0.0, -1.0e7, 0.0, 0.0, 1.0);
+        }
+        let mut lines = Polylines::default();
+        path.flatten(|p| p, 0.05, &mut lines);
+        // One last curve may cross the limit, the rest are single lines.
+        let most = MAX_CURVE_POINTS + MAX_SEGMENTS as usize + path.verbs().len();
+        assert!(lines.points.len() <= most, "{}", lines.points.len());
+    }
+}

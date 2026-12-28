@@ -1,0 +1,742 @@
+//! The database against real files below a temporary root directory.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use fe_users::{
+    Database, Error, GID_ADMIN, GID_VIDEO, HomeStatus, NewUser, PasswordState, Removal,
+    STANDARD_FOLDERS, UserChange,
+};
+
+struct Root {
+    dir: PathBuf,
+    db: Database,
+}
+
+impl Root {
+    fn new(name: &str) -> Root {
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")));
+        let dir = base.join(format!("fe-users-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db = Database::at(dir.to_str().unwrap());
+        Root { dir, db }
+    }
+
+    fn initialised(name: &str) -> Root {
+        let root = Root::new(name);
+        root.db.init().unwrap();
+        root
+    }
+
+    fn file(&self, path: &str) -> PathBuf {
+        self.dir.join(path)
+    }
+
+    fn text(&self, path: &str) -> String {
+        String::from_utf8_lossy(&fs::read(self.file(path)).unwrap()).into_owned()
+    }
+
+    fn append(&self, path: &str, bytes: &[u8]) {
+        let mut all = fs::read(self.file(path)).unwrap();
+        all.extend_from_slice(bytes);
+        fs::write(self.file(path), all).unwrap();
+    }
+
+    fn mode(&self, path: &str) -> u32 {
+        mode(&self.file(path))
+    }
+
+    fn add(&self, name: &str) -> fe_users::User {
+        self.db.add_user(&NewUser::new(name)).unwrap().user
+    }
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::symlink_metadata(path).unwrap().mode() & 0o7777
+}
+
+#[test]
+fn init_makes_a_locked_root_and_can_run_twice() {
+    let root = Root::initialised("init");
+    let before = (
+        root.text("etc/passwd"),
+        root.text("etc/group"),
+        root.text("etc/shadow"),
+    );
+    root.db.init().unwrap();
+    assert_eq!(
+        before,
+        (
+            root.text("etc/passwd"),
+            root.text("etc/group"),
+            root.text("etc/shadow")
+        )
+    );
+    assert_eq!(before.0, "root:x:0:0:root:/root:/bin/sh\n");
+    assert_eq!(root.db.group("admin").unwrap().unwrap().gid, GID_ADMIN);
+    assert_eq!(root.db.group("video").unwrap().unwrap().gid, GID_VIDEO);
+    assert_eq!(root.mode("etc/passwd"), 0o644);
+    assert_eq!(root.mode("etc/group"), 0o644);
+    assert_eq!(root.mode("etc/shadow"), 0o600);
+    assert_eq!(
+        root.db.password_state("root").unwrap(),
+        PasswordState::Locked
+    );
+    assert_eq!(root.db.authenticate("root", b"").unwrap(), None);
+    assert!(!root.file("etc/.accounts.lock").exists());
+}
+
+#[test]
+fn a_new_user_gets_an_entry_a_group_and_a_private_home() {
+    let root = Root::initialised("add");
+    let skeleton = root.file("usr/share/defaults/home");
+    fs::create_dir_all(skeleton.join(".config")).unwrap();
+    fs::write(skeleton.join(".config/appearance.conf"), "theme = x\n").unwrap();
+    fs::write(skeleton.join("run.sh"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(skeleton.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    symlink("/etc/passwd", skeleton.join("link")).unwrap();
+
+    let new = NewUser {
+        full_name: "Ada Lovelace",
+        password: Some(b"difference engine"),
+        admin: true,
+        groups: &["video"],
+        ..NewUser::new("ada")
+    };
+    let added = root.db.add_user(&new).unwrap();
+    assert_eq!(added.home, Some(HomeStatus::Created));
+    let user = added.user;
+    assert_eq!((user.uid, user.gid), (1000, 1000));
+    assert_eq!(user.home, "/home/ada");
+    assert_eq!(root.db.user("ada").unwrap(), Some(user.clone()));
+    assert_eq!(root.db.user_by_id(1000).unwrap(), Some(user.clone()));
+    assert_eq!(root.db.group("ada").unwrap().unwrap().gid, 1000);
+    assert_eq!(
+        root.db.group_ids(&user).unwrap(),
+        [1000, GID_ADMIN, GID_VIDEO]
+    );
+    assert!(root.db.is_admin(&user).unwrap());
+    assert_eq!(
+        root.db.authenticate("ada", b"difference engine").unwrap(),
+        Some(user)
+    );
+    assert!(!root.text("etc/passwd").contains("argon"));
+    assert!(root.text("etc/shadow").contains("ada:$argon2id$v=19$m=19456,t=2,p=1$"));
+    assert_eq!(root.mode("etc/shadow"), 0o600);
+
+    assert_eq!(root.mode("home/ada"), 0o700);
+    for folder in STANDARD_FOLDERS {
+        assert_eq!(root.mode(&format!("home/ada/{folder}")), 0o700, "{folder}");
+    }
+    assert_eq!(
+        root.text("home/ada/.config/appearance.conf"),
+        "theme = x\n"
+    );
+    assert_eq!(root.mode("home/ada/.config/appearance.conf"), 0o600);
+    assert_eq!(root.mode("home/ada/run.sh"), 0o700);
+    assert_eq!(
+        fs::read_link(root.file("home/ada/link")).unwrap(),
+        Path::new("/etc/passwd")
+    );
+}
+
+#[test]
+fn bad_requests_change_nothing() {
+    let root = Root::initialised("refuse");
+    root.add("ada");
+    let snapshot = || {
+        (
+            root.text("etc/passwd"),
+            root.text("etc/group"),
+            root.text("etc/shadow"),
+        )
+    };
+    let before = snapshot();
+    let try_add = |new: NewUser| root.db.add_user(&new).map(|a| a.user.name);
+    assert_eq!(try_add(NewUser::new("Bob")), Err(Error::InvalidName));
+    assert_eq!(try_add(NewUser::new("../bob")), Err(Error::InvalidName));
+    assert_eq!(try_add(NewUser::new("ada")), Err(Error::Exists));
+    assert_eq!(try_add(NewUser::new("root")), Err(Error::Exists));
+    assert_eq!(try_add(NewUser::new("video")), Err(Error::Exists));
+    assert_eq!(
+        try_add(NewUser {
+            full_name: "x:0:0",
+            ..NewUser::new("bob")
+        }),
+        Err(Error::InvalidField("full name"))
+    );
+    assert_eq!(
+        try_add(NewUser {
+            shell: "sh",
+            ..NewUser::new("bob")
+        }),
+        Err(Error::InvalidField("shell"))
+    );
+    assert_eq!(
+        try_add(NewUser {
+            password: Some(b"short"),
+            ..NewUser::new("bob")
+        }),
+        Err(Error::PasswordTooShort)
+    );
+    assert_eq!(
+        try_add(NewUser {
+            groups: &["nobody-here"],
+            ..NewUser::new("bob")
+        }),
+        Err(Error::NoSuchGroup)
+    );
+    assert_eq!(
+        try_add(NewUser {
+            uid: Some(0),
+            ..NewUser::new("bob")
+        }),
+        Err(Error::Exists)
+    );
+    assert_eq!(
+        try_add(NewUser {
+            uid: Some(u32::MAX),
+            ..NewUser::new("bob")
+        }),
+        Err(Error::Exists)
+    );
+    assert_eq!(snapshot(), before);
+    assert!(!root.file("home/bob").exists());
+}
+
+#[test]
+fn damaged_lines_survive_every_change_and_break_nothing() {
+    let root = Root::initialised("damaged");
+    root.add("ada");
+    let junk: &[u8] = b"garbage without colons\n\xff\xfe\x00:binary\n\n# note\ncut:x:1500\n";
+    for file in ["etc/passwd", "etc/group", "etc/shadow"] {
+        root.append(file, junk);
+    }
+    // A line that stops in the middle, without a line break.
+    root.append("etc/passwd", b"half:x:20");
+
+    let bob = root.add("bob");
+    // The number on the damaged line counts as taken.
+    assert_eq!(bob.uid, 1501);
+    root.db.set_password("ada", b"first password").unwrap();
+    root.db.set_password("bob", b"second password").unwrap();
+    root.db.lock_password("bob").unwrap();
+    root.db
+        .remove_user(
+            "bob",
+            Removal {
+                home: true,
+                force: false,
+            },
+        )
+        .unwrap();
+    assert!(root.db.authenticate("ada", b"first password").unwrap().is_some());
+    let names: Vec<String> = root
+        .db
+        .users()
+        .unwrap()
+        .into_iter()
+        .map(|u| u.name)
+        .collect();
+    assert_eq!(names, ["root", "ada"]);
+    for file in ["etc/passwd", "etc/group", "etc/shadow"] {
+        let bytes = fs::read(root.file(file)).unwrap();
+        for line in junk.split(|&b| b == b'\n') {
+            assert!(
+                bytes.split(|&b| b == b'\n').any(|l| l == line),
+                "{file} lost {:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+    assert!(root.text("etc/passwd").contains("\nhalf:x:20\n"));
+    // A damaged name is taken, and userdel clears it away.
+    assert_eq!(
+        root.db.add_user(&NewUser::new("cut")).err(),
+        Some(Error::Exists)
+    );
+    assert_eq!(
+        root.db.remove_user("cut", Removal::default()).err(),
+        Some(Error::NoSuchUser)
+    );
+    root.add("cut");
+}
+
+#[test]
+fn a_damaged_hash_locks_only_that_account() {
+    let root = Root::initialised("hash");
+    root.add("ada");
+    root.add("bob");
+    root.db.set_password("ada", b"first password").unwrap();
+    root.db.set_password("bob", b"second password").unwrap();
+    let shadow = root.text("etc/shadow");
+    let broken: String = shadow
+        .lines()
+        .map(|l| {
+            if l.starts_with("ada:") {
+                "ada:$argon2id$v=19$m=999999999,t=2,p=1$x$y:0\n".to_string()
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    fs::write(root.file("etc/shadow"), broken).unwrap();
+    assert_eq!(root.db.password_state("ada").unwrap(), PasswordState::None);
+    assert!(root.db.authenticate("ada", b"first password").unwrap().is_none());
+    assert!(root.db.authenticate("bob", b"second password").unwrap().is_some());
+}
+
+#[test]
+fn passwords_can_be_set_locked_and_unlocked() {
+    let root = Root::initialised("password");
+    root.add("ada");
+    let ok = |p: &[u8]| root.db.authenticate("ada", p).unwrap().is_some();
+    assert_eq!(root.db.password_state("ada").unwrap(), PasswordState::Locked);
+    assert!(!ok(b""));
+    assert!(!ok(b"!"));
+    // Unlocking an account without a password must not open it.
+    root.db.unlock_password("ada").unwrap();
+    assert!(!ok(b""));
+    assert_ne!(root.db.password_state("ada").unwrap(), PasswordState::Set);
+
+    root.db.set_password("ada", b"open sesame").unwrap();
+    assert!(ok(b"open sesame"));
+    assert!(!ok(b"open sesamf"));
+    root.db.lock_password("ada").unwrap();
+    root.db.lock_password("ada").unwrap();
+    assert!(!ok(b"open sesame"));
+    assert_eq!(root.db.password_state("ada").unwrap(), PasswordState::Locked);
+    root.db.unlock_password("ada").unwrap();
+    assert!(ok(b"open sesame"));
+    assert_eq!(
+        root.db.set_password("nobody", b"open sesame"),
+        Err(Error::NoSuchUser)
+    );
+    assert_eq!(
+        root.db.set_password("ada", b"short"),
+        Err(Error::PasswordTooShort)
+    );
+    assert!(ok(b"open sesame"));
+}
+
+#[test]
+fn an_entry_without_a_passwd_line_cannot_log_in() {
+    let root = Root::initialised("orphan");
+    root.add("ada");
+    root.db.set_password("ada", b"open sesame").unwrap();
+    let passwd = root.text("etc/passwd");
+    let without: String = passwd
+        .lines()
+        .filter(|l| !l.starts_with("ada:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(root.file("etc/passwd"), without).unwrap();
+    assert!(root.db.authenticate("ada", b"open sesame").unwrap().is_none());
+    // The name can be used again and the old password is gone.
+    fs::remove_dir_all(root.file("home/ada")).unwrap();
+    root.add("ada");
+    assert!(root.db.authenticate("ada", b"open sesame").unwrap().is_none());
+}
+
+#[test]
+fn wrong_unknown_and_locked_take_the_same_time() {
+    let root = Root::initialised("timing");
+    root.add("ada");
+    root.add("locked");
+    root.db.set_password("ada", b"open sesame").unwrap();
+    root.db.set_password("locked", b"open sesame").unwrap();
+    root.db.lock_password("locked").unwrap();
+    let cases = ["ada", "nobody", "locked", "root"];
+    let mut times: Vec<Vec<Duration>> = vec![Vec::new(); cases.len()];
+    // Taken in turns, so that a busy machine affects all alike.
+    for _ in 0..9 {
+        for (name, times) in cases.iter().zip(&mut times) {
+            let start = Instant::now();
+            assert!(root.db.authenticate(name, b"wrong guess").unwrap().is_none());
+            times.push(start.elapsed());
+        }
+    }
+    let median: Vec<Duration> = times
+        .iter_mut()
+        .map(|t| {
+            t.sort();
+            t[t.len() / 2]
+        })
+        .collect();
+    for (name, m) in cases.iter().zip(&median) {
+        let ratio = m.as_secs_f64() / median[0].as_secs_f64();
+        assert!(
+            (0.6..1.6).contains(&ratio),
+            "{name}: {m:?} against {:?}",
+            median[0]
+        );
+    }
+}
+
+#[test]
+fn removing_a_user_removes_every_trace() {
+    let root = Root::initialised("remove");
+    root.add("ada");
+    let bob = root
+        .db
+        .add_user(&NewUser {
+            groups: &["video", "ada"],
+            ..NewUser::new("bob")
+        })
+        .unwrap()
+        .user;
+    fs::write(root.file("home/bob/Documents/letter"), "x").unwrap();
+    fs::create_dir(root.file("home/bob/open")).unwrap();
+    // A link out of the home directory must not be followed.
+    fs::write(root.file("precious"), "keep").unwrap();
+    symlink(root.file(""), root.file("home/bob/open/out")).unwrap();
+    symlink(root.file("precious"), root.file("home/bob/file")).unwrap();
+
+    let gone = root
+        .db
+        .remove_user(
+            "bob",
+            Removal {
+                home: true,
+                force: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(gone, bob);
+    assert!(!root.file("home/bob").exists());
+    assert_eq!(root.text("precious"), "keep");
+    let left: Vec<_> = fs::read_dir(root.file("home"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["ada"]);
+    for file in ["etc/passwd", "etc/group", "etc/shadow"] {
+        assert!(!root.text(file).contains("bob"), "{file}");
+    }
+    assert!(root.file("home/ada").exists());
+    assert_eq!(
+        root.db.remove_user("root", Removal::default()).err(),
+        Some(Error::Protected)
+    );
+}
+
+#[test]
+fn a_home_that_is_a_link_or_elsewhere_is_not_deleted() {
+    let root = Root::initialised("link-home");
+    root.add("ada");
+    fs::create_dir(root.file("victim")).unwrap();
+    fs::write(root.file("victim/data"), "keep").unwrap();
+    fs::remove_dir_all(root.file("home/ada")).unwrap();
+    symlink(root.file("victim"), root.file("home/ada")).unwrap();
+    let how = Removal {
+        home: true,
+        force: false,
+    };
+    assert_eq!(root.db.remove_user("ada", how).err(), Some(Error::Insecure));
+    assert_eq!(root.text("victim/data"), "keep");
+
+    // A hand edited entry that points at a system directory.
+    fs::create_dir_all(root.file("usr/lib")).unwrap();
+    root.append(
+        "etc/passwd",
+        b"eve:x:3000:3000::/home/../usr:/bin/sh\nmal:x:3001:3001::/usr/lib:/bin/sh\n",
+    );
+    for name in ["eve", "mal"] {
+        assert_eq!(
+            root.db.remove_user(name, how).err(),
+            Some(Error::InvalidField("home directory")),
+            "{name}"
+        );
+    }
+    assert!(root.file("usr/lib").exists());
+}
+
+#[test]
+fn an_existing_home_is_left_as_it_is() {
+    let root = Root::initialised("existing");
+    fs::create_dir_all(root.file("home/ada")).unwrap();
+    fs::write(root.file("home/ada/old"), "x").unwrap();
+    let added = root.db.add_user(&NewUser::new("ada")).unwrap();
+    assert_eq!(added.home, Some(HomeStatus::Existed));
+    assert_eq!(root.text("home/ada/old"), "x");
+    assert!(!root.file("home/ada/Documents").exists());
+}
+
+#[test]
+fn the_last_administrator_stays() {
+    let root = Root::initialised("admin");
+    let admin = |name| NewUser {
+        admin: true,
+        password: Some(b"long enough"),
+        ..NewUser::new(name)
+    };
+    root.db.add_user(&admin("ada")).unwrap();
+    assert_eq!(
+        root.db.remove_user("ada", Removal::default()).err(),
+        Some(Error::LastAdmin)
+    );
+    let demote = UserChange {
+        remove_groups: &["admin"],
+        ..UserChange::default()
+    };
+    assert_eq!(
+        root.db.update_user("ada", &demote),
+        Err(Error::LastAdmin)
+    );
+    // An administrator without a password does not count.
+    root.db
+        .add_user(&NewUser {
+            admin: true,
+            ..NewUser::new("ghost")
+        })
+        .unwrap();
+    assert_eq!(
+        root.db.update_user("ada", &demote),
+        Err(Error::LastAdmin)
+    );
+    root.db.add_user(&admin("bob")).unwrap();
+    root.db.update_user("ada", &demote).unwrap();
+    assert!(!root.db.is_admin(&root.db.user("ada").unwrap().unwrap()).unwrap());
+    assert_eq!(
+        root.db.remove_user("bob", Removal::default()).err(),
+        Some(Error::LastAdmin)
+    );
+    let force = Removal {
+        home: false,
+        force: true,
+    };
+    root.db.remove_user("bob", force).unwrap();
+    assert!(root.file("home/bob").exists());
+}
+
+#[test]
+fn users_and_groups_can_be_changed() {
+    let root = Root::initialised("change");
+    root.add("ada");
+    let staff = root.db.add_group("staff", None).unwrap();
+    assert_eq!(staff.gid, 1001);
+    root.db.add_group("lab", Some(2000)).unwrap();
+    let groups = |name: &str| {
+        let user = root.db.user(name).unwrap().unwrap();
+        root.db.group_ids(&user).unwrap()
+    };
+    let change = |c: UserChange| root.db.update_user("ada", &c);
+
+    change(UserChange {
+        full_name: Some("Ada"),
+        shell: Some("/bin/other"),
+        add_groups: &["staff", "lab"],
+        ..UserChange::default()
+    })
+    .unwrap();
+    let ada = root.db.user("ada").unwrap().unwrap();
+    assert_eq!((ada.full_name.as_str(), ada.shell.as_str()), ("Ada", "/bin/other"));
+    assert_eq!(groups("ada"), [1000, 1001, 2000]);
+    change(UserChange {
+        set_groups: Some(&["video"]),
+        ..UserChange::default()
+    })
+    .unwrap();
+    assert_eq!(groups("ada"), [1000, GID_VIDEO]);
+    assert_eq!(
+        change(UserChange {
+            add_groups: &["nope"],
+            ..UserChange::default()
+        }),
+        Err(Error::NoSuchGroup)
+    );
+    assert_eq!(
+        change(UserChange {
+            shell: Some("a:b"),
+            ..UserChange::default()
+        }),
+        Err(Error::InvalidField("shell"))
+    );
+
+    assert_eq!(root.db.add_group("staff", None).err(), Some(Error::Exists));
+    assert_eq!(
+        root.db.add_group("other", Some(2000)).err(),
+        Some(Error::Exists)
+    );
+    assert_eq!(root.db.remove_group("ada"), Err(Error::PrimaryGroup));
+    assert_eq!(root.db.remove_group("admin"), Err(Error::Protected));
+    assert_eq!(root.db.remove_group("nope"), Err(Error::NoSuchGroup));
+    root.db.remove_group("lab").unwrap();
+    assert_eq!(root.db.group("lab").unwrap(), None);
+    // The next user does not get the number of a group that exists.
+    assert_eq!(root.add("bob").uid, 1002);
+}
+
+#[test]
+fn a_missing_database_is_empty_not_an_error() {
+    let root = Root::new("missing");
+    assert_eq!(root.db.users().unwrap(), []);
+    assert_eq!(root.db.groups().unwrap(), []);
+    assert_eq!(root.db.authenticate("root", b"x").unwrap(), None);
+}
+
+#[test]
+fn threads_changing_at_once_lose_nothing() {
+    let root = Root::initialised("threads");
+    std::thread::scope(|scope| {
+        for t in 0..6 {
+            let db = root.db.clone();
+            scope.spawn(move || {
+                for i in 0..4 {
+                    let name = format!("t{t}-{i}");
+                    db.add_user(&NewUser::new(&name)).unwrap();
+                    db.lock_password(&name).unwrap();
+                }
+            });
+        }
+    });
+    check_all_present(&root, 24);
+}
+
+fn check_all_present(root: &Root, count: usize) {
+    let users = root.db.users().unwrap();
+    assert_eq!(users.len(), count + 1);
+    let ids: BTreeSet<u32> = users.iter().map(|u| u.uid).collect();
+    assert_eq!(ids.len(), count + 1, "a number was given out twice");
+    assert_eq!(root.text("etc/shadow").lines().count(), count + 1);
+    for user in &users {
+        assert!(root.db.group(&user.name).unwrap().is_some(), "{}", user.name);
+    }
+    let strays: Vec<_> = fs::read_dir(root.file("etc"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with('.'))
+        .collect();
+    assert!(strays.is_empty(), "left behind: {strays:?}");
+}
+
+const HELPER_ROOT: &str = "FE_USERS_HELPER_ROOT";
+const HELPER_PREFIX: &str = "FE_USERS_HELPER_PREFIX";
+
+/// Not a test of its own: what each process of the next test runs.
+#[test]
+fn helper_process() {
+    let (Ok(root), Ok(prefix)) = (std::env::var(HELPER_ROOT), std::env::var(HELPER_PREFIX)) else {
+        return;
+    };
+    let db = Database::at(&root);
+    for i in 0..5 {
+        db.add_user(&NewUser::new(&format!("{prefix}-{i}"))).unwrap();
+    }
+}
+
+#[test]
+fn processes_changing_at_once_lose_nothing() {
+    let root = Root::initialised("processes");
+    let me = std::env::current_exe().unwrap();
+    let children: Vec<_> = (0..5)
+        .map(|p| {
+            Command::new(&me)
+                .args(["--exact", "helper_process"])
+                .env(HELPER_ROOT, &root.dir)
+                .env(HELPER_PREFIX, format!("p{p}"))
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut child in children {
+        assert!(child.wait().unwrap().success());
+    }
+    check_all_present(&root, 25);
+}
+
+#[test]
+fn a_session_starts_clean() {
+    let root = Root::initialised("session");
+    let me = fs::metadata(&root.dir).unwrap();
+    let new = NewUser {
+        uid: Some(me.uid()),
+        ..NewUser::new("ada")
+    };
+    let user = root.db.add_user(&new).unwrap().user;
+    let session = root
+        .db
+        .session(&user, Some("bad term\n"))
+        .unwrap();
+    assert_eq!(session.var("TERM"), Some("xterm-256color"));
+    assert_eq!(session.shell(), "/bin/sh");
+    assert_eq!(session.directory(), root.file("home/ada").to_str().unwrap());
+    assert_eq!(session.groups(), [me.uid()]);
+
+    let mut homeless = user.clone();
+    homeless.home = "/home/not-there".into();
+    homeless.shell = String::new();
+    let fallback = root.db.session(&homeless, Some("vt100")).unwrap();
+    assert_eq!(fallback.directory(), "/");
+    assert_eq!(fallback.shell(), "/bin/sh");
+
+    // Running a program needs the laptop account to have equal numbers, as a
+    // new user does.
+    if me.uid() != me.gid() {
+        return;
+    }
+    let out = session.command("/usr/bin/env").output().unwrap();
+    assert!(out.status.success());
+    let mut lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "HOME=/home/ada",
+            "LOGNAME=ada",
+            "PATH=/bin",
+            "SHELL=/bin/sh",
+            "TERM=xterm-256color",
+            "USER=ada",
+        ]
+    );
+    let out = session
+        .shell_command()
+        .args(["-c", "echo $0; pwd"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("-sh\n{}\n", session.directory())
+    );
+}
+
+#[test]
+fn logs_and_last_logins() {
+    let root = Root::initialised("journal");
+    root.db.log("sudo", "ada : COMMAND=ls\nforged line").unwrap();
+    root.db.log("login", "second").unwrap();
+    let log = root.text("var/log/auth.log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].ends_with(" UTC sudo: ada : COMMAND=ls?forged line"), "{log}");
+    assert_eq!(root.mode("var/log/auth.log"), 0o600);
+    // Rotation keeps the log bounded.
+    fs::write(root.file("var/log/auth.log"), vec![b'x'; 600 * 1024]).unwrap();
+    root.db.log("login", "after").unwrap();
+    assert!(root.file("var/log/auth.log.1").exists());
+    assert_eq!(root.text("var/log/auth.log").lines().count(), 1);
+
+    assert_eq!(root.db.last_login("ada"), None);
+    root.db.record_login("ada", "console").unwrap();
+    let last = root.db.last_login("ada").unwrap();
+    assert_eq!(last.from, "console");
+    assert!(last.time > 1_700_000_000);
+    root.db.record_login("../../etc/shadow", "x").unwrap();
+    assert_eq!(root.db.last_login("../../etc/passwd"), None);
+    assert!(root.text("etc/shadow").starts_with("root:"));
+}

@@ -3,6 +3,7 @@
 use super::{PAGE_SIZE, phys_to_virt, virt_to_phys};
 use crate::arch::zero_page;
 use crate::sync::SpinLock;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Largest block: 4 MiB.
 pub const MAX_ORDER: usize = 10;
@@ -159,6 +160,10 @@ impl Buddy {
 }
 
 static MAIN: SpinLock<Buddy> = SpinLock::new(Buddy::empty());
+/// A program did not get memory, and not much was freed since.
+static SHORT: AtomicBool = AtomicBool::new(false);
+/// This much must be free above the reserve before the shortage is over.
+const RELIEF_PAGES: usize = 256;
 
 /// # Safety
 /// As for [`Buddy::setup`]. Called once.
@@ -182,31 +187,38 @@ pub fn alloc(order: usize) -> Option<u64> {
     MAIN.lock().alloc(order)
 }
 
-/// One zero filled page for a program. Fails before the kernel itself runs out.
+/// Memory that the kernel needs because of a program, for example the stack of a new thread.
+/// Fails before the kernel itself runs out.
+pub fn alloc_for_program(order: usize) -> Option<u64> {
+    let mut m = MAIN.lock();
+    if order > MAX_ORDER || m.free < RESERVE_PAGES + (1 << order) {
+        SHORT.store(true, Ordering::Relaxed);
+        return None;
+    }
+    m.alloc(order)
+}
+
+/// One zero filled page for a program or its page table. Fails before the kernel itself runs out.
 pub fn alloc_user() -> Option<u64> {
-    let phys = {
-        let mut m = MAIN.lock();
-        if m.free < RESERVE_PAGES {
-            return None;
-        }
-        m.alloc(0)?
-    };
+    let phys = alloc_for_program(0)?;
     zero_page(phys_to_virt(phys));
     Some(phys)
 }
 
-/// One zero filled page for a page table.
-pub fn alloc_zeroed() -> Option<u64> {
-    let phys = alloc(0)?;
-    zero_page(phys_to_virt(phys));
-    Some(phys)
+/// Whether programs get no more memory.
+pub fn is_short() -> bool {
+    SHORT.load(Ordering::Relaxed)
 }
 
 /// # Safety
 /// The block came from one of the functions above and nobody uses it any more.
 pub unsafe fn free(phys: u64, order: usize) {
+    let mut m = MAIN.lock();
     // SAFETY: passed on.
-    unsafe { MAIN.lock().free(phys, order) }
+    unsafe { m.free(phys, order) };
+    if SHORT.load(Ordering::Relaxed) && m.free >= RESERVE_PAGES + RELIEF_PAGES {
+        SHORT.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Total and free pages.

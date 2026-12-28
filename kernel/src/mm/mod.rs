@@ -2,7 +2,6 @@
 
 use crate::boot::{BootInfo, Region};
 
-
 pub mod dma;
 pub mod frame;
 pub mod heap;
@@ -41,6 +40,17 @@ pub const LOG_REGION: Region = Region {
     start: 0x01E0_0000,
     end: 0x01E4_0000,
 };
+
+/// Whether something that the boot firmware has loaded is clear of the kernel and its log.
+pub fn is_outside_kernel(r: Region) -> bool {
+    let kernel = Region {
+        start: virt_to_phys(&raw const __kernel_start as usize),
+        end: virt_to_phys(&raw const __kernel_end as usize),
+    };
+    [kernel, LOG_REGION]
+        .iter()
+        .all(|x| r.end <= x.start || r.start >= x.end)
+}
 
 /// A list of regions that must not be handed out, small enough for the boot stack.
 struct Reserved {
@@ -242,6 +252,3 @@ pub fn init(boot: &BootInfo) {
         pool_len >> 20
     );
 }
-
-
-

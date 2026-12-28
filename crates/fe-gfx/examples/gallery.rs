@@ -1,6 +1,10 @@
 //! Draws test pictures and saves them as PNG files.
 //!
 //! `cargo run -p fe-gfx --example gallery -- [directory]`
+//!
+//! The text comes from `fe-font` and IBM Plex, the way applications draw it.
+
+use fe_font::{Family, FontSet, GlyphCache, LayoutOptions, TextStyle, Weight, layout_text};
 
 use fe_gfx::{
     Canvas, Cap, Color, FillRule, Image, ImagePaint, Join, LinearGradient, Mask, Path,
@@ -260,12 +264,48 @@ fn lines() -> Surface<'static> {
     s
 }
 
-/// Grey bars where the toolkit would put text.
-fn words(c: &mut Canvas<'_>, x: i32, y: i32, widths: &[i32], color: Color) {
-    let mut x = x;
-    for &w in widths {
-        c.fill_round_rect(Rect::new(x, y, w, 7), 2.0, color);
-        x += w + 5;
+/// Fonts and glyph images for the mock screens.
+struct Text {
+    fonts: FontSet,
+    cache: GlyphCache,
+}
+
+impl Text {
+    fn new() -> Text {
+        let mut fonts = FontSet::new();
+        for data in [
+            &include_bytes!("../../../third_party/fonts/plex/IBMPlexSans-Regular.ttf")[..],
+            include_bytes!("../../../third_party/fonts/plex/IBMPlexSans-Medium.ttf"),
+            include_bytes!("../../../third_party/fonts/plex/IBMPlexSans-SemiBold.ttf"),
+        ] {
+            fonts.add(Family::Sans, data).expect("bundled font");
+        }
+        Text {
+            fonts,
+            cache: GlyphCache::default(),
+        }
+    }
+
+    /// Draws one line in the middle of the height of `area`, from its left edge
+    /// or centred in it.
+    fn line(
+        &mut self,
+        c: &mut Canvas<'_>,
+        text: &str,
+        area: Rect,
+        (size, weight, color): (f32, Weight, Color),
+        centred: bool,
+    ) {
+        let scale = c.scale_factor();
+        let style = TextStyle::new(size * scale)
+            .weight(weight)
+            .color(color.premultiplied());
+        let layout = layout_text(&self.fonts, text, style, &LayoutOptions::default());
+        let top = c.to_device(area.x as f32, area.y as f32);
+        let spare = (area.w as f32 * scale - layout.width()).max(0.0);
+        let x = top.x + if centred { spare / 2.0 } else { 0.0 };
+        let y = top.y + (area.h as f32 * scale - layout.height() as f32) / 2.0;
+        layout.draw(&self.fonts, &mut self.cache, x, y.round() as i32, c);
     }
 }
 
@@ -308,45 +348,88 @@ const DARK: Theme = Theme {
     soft: Color::hex(0x15362C),
 };
 
-fn window(c: &mut Canvas<'_>, cache: &mut ShadowCache, t: &Theme, r: Rect) {
+fn window(c: &mut Canvas<'_>, text: &mut Text, cache: &mut ShadowCache, t: &Theme, r: Rect) {
+    let body_text = (13.0, Weight::REGULAR, t.text);
     let shadow = Shadow::new(Color::rgba(0, 0, 0, 90), 0.0, 8.0, 24.0, 0.0);
     c.shadow(r, 10.0, &shadow, cache);
     c.fill_round_rect(r, 10.0, t.surface);
     let (title, body) = r.split_top(34);
     c.fill_round_rect(title, Radii::top(10.0), t.surface2);
     c.edge_line(title, Side::Bottom, t.line);
-    words(c, title.x + 14, title.y + 14, &[46, 30], t.text);
+    let caption = title.inset_edges(14, 0, 40, 0);
+    text.line(
+        c,
+        "Settings",
+        caption,
+        (13.0, Weight::SEMIBOLD, t.text),
+        false,
+    );
     let close = (title.right() as f32 - 18.0, title.y as f32 + 17.0);
-    let cross = Stroke::round(1.5);
     let mut p = Path::new();
     p.move_to(close.0 - 4.0, close.1 - 4.0);
     p.line_to(close.0 + 4.0, close.1 + 4.0);
     p.move_to(close.0 + 4.0, close.1 - 4.0);
     p.line_to(close.0 - 4.0, close.1 + 4.0);
-    c.stroke_path(&p, &cross, t.text2);
+    c.stroke_path(&p, &Stroke::round(1.5), t.text2);
 
-    let (side, main) = body.split_left(110);
+    let (side, main) = body.split_left(116);
     c.fill_round_rect(side, Radii::new(0.0, 0.0, 0.0, 10.0), t.surface2);
     c.edge_line(side, Side::Right, t.line);
-    for i in 0..5 {
-        let row = Rect::new(side.x + 6, side.y + 8 + i * 32, side.w - 13, 30);
-        if i == 1 {
+    let pages = ["Appearance", "Display", "Keyboard", "Network", "About"];
+    for (i, name) in pages.into_iter().enumerate() {
+        let row = Rect::new(side.x + 6, side.y + 8 + i as i32 * 32, side.w - 13, 30);
+        let weight = if i == 0 {
             c.fill_round_rect(row, 6.0, t.soft);
             c.fill_round_rect(Rect::new(row.x, row.y + 7, 3, 16), 1.5, t.accent);
-        }
-        words(c, row.x + 12, row.y + 12, &[20 + (i * 13) % 40], t.text);
+            Weight::MEDIUM
+        } else {
+            Weight::REGULAR
+        };
+        text.line(
+            c,
+            name,
+            row.inset_edges(12, 0, 0, 0),
+            (13.0, weight, t.text),
+            false,
+        );
     }
+
     let x = main.x + 20;
-    words(c, x, main.y + 20, &[60, 40, 25], t.text);
-    words(c, x, main.y + 38, &[30, 55, 40, 20], t.text2);
-    let input = Rect::new(x, main.y + 56, 200, 30);
+    let wide = main.w - 40;
+    let heading = Rect::new(x, main.y + 12, wide, 24);
+    text.line(
+        c,
+        "Appearance",
+        heading,
+        (20.0, Weight::SEMIBOLD, t.text),
+        false,
+    );
+    let note = Rect::new(x, main.y + 36, wide, 18);
+    text.line(
+        c,
+        "Theme, accent and wallpaper",
+        note,
+        (13.0, Weight::REGULAR, t.text2),
+        false,
+    );
+    // A focused field.
+    let input = Rect::new(x, main.y + 64, wide, 30);
     c.fill_round_rect(input, 6.0, t.surface3);
     c.stroke_round_rect(input, 6.0, 1.0, t.line);
-    let focus = input.inset(-4);
-    c.stroke_round_rect(focus, 10.0, 2.0, t.accent);
+    c.stroke_round_rect(input.inset(-4), 10.0, 2.0, t.accent);
+    text.line(
+        c,
+        "Core Light",
+        input.inset_edges(10, 0, 10, 0),
+        body_text,
+        false,
+    );
     // Switches.
-    for (i, on) in [true, false].into_iter().enumerate() {
-        let sw = Rect::new(x + i as i32 * 60, main.y + 102, 40, 22);
+    for (i, (on, name)) in [(true, "24 hour"), (false, "Motion")]
+        .into_iter()
+        .enumerate()
+    {
+        let sw = Rect::new(x + i as i32 * 108, main.y + 108, 40, 22);
         let (track, knob_x) = if on {
             (t.accent, sw.right() - 11)
         } else {
@@ -355,52 +438,78 @@ fn window(c: &mut Canvas<'_>, cache: &mut ShadowCache, t: &Theme, r: Rect) {
         c.fill_round_rect(sw, 11.0, track);
         let knob = if on { t.on_accent } else { t.text2 };
         c.fill_circle(knob_x as f32, sw.y as f32 + 11.0, 8.0, knob);
+        let label = Rect::new(sw.right() + 8, sw.y, 60, sw.h);
+        text.line(c, name, label, body_text, false);
     }
-    let button = Rect::new(x, main.y + 140, 90, 30);
+    let button = Rect::new(x, main.y + 144, 90, 30);
     c.fill_round_rect(button, 6.0, t.accent);
-    words(c, button.x + 24, button.y + 12, &[42], t.on_accent);
-    let other = button.offset(100, 0);
+    text.line(
+        c,
+        "Apply",
+        button,
+        (13.0, Weight::MEDIUM, t.on_accent),
+        true,
+    );
+    let other = button.offset(98, 0);
     c.stroke_round_rect(other, 6.0, 1.0, t.line);
-    words(c, other.x + 24, other.y + 12, &[42], t.text);
+    text.line(c, "Cancel", other, (13.0, Weight::MEDIUM, t.text), true);
     // A progress bar.
-    let bar = Rect::new(x, main.y + 188, 200, 6);
+    let bar = Rect::new(x, main.y + 192, wide, 6);
     c.fill_round_rect(bar, 3.0, t.surface3);
     c.fill_round_rect(bar.split_left(124).0, 3.0, t.accent);
+    let caption = Rect::new(x, main.y + 204, wide, 16);
+    text.line(
+        c,
+        "Installing fonts, 3 of 5",
+        caption,
+        (11.0, Weight::REGULAR, t.text2),
+        false,
+    );
     c.stroke_round_rect(r, 10.0, 1.0, t.line);
 }
 
-fn desktop(scale: f32) -> Surface<'static> {
-    let mut s = Surface::new((900.0 * scale) as i32, (380.0 * scale) as i32);
+fn desktop(text: &mut Text, scale: f32) -> Surface<'static> {
+    let mut s = Surface::new((900.0 * scale) as i32, (400.0 * scale) as i32);
     let mut cache = ShadowCache::new();
     let mut c = s.canvas();
     c.scale(scale);
     for (i, theme) in [LIGHT, DARK].iter().enumerate() {
         c.save();
         c.translate(i as f32 * 450.0, 0.0);
-        c.clip_rect(Rect::new(0, 0, 450, 380));
+        c.clip_rect(Rect::new(0, 0, 450, 400));
         c.clear(theme.desktop);
-        window(&mut c, &mut cache, theme, Rect::new(20, 20, 370, 270));
+        window(&mut c, text, &mut cache, theme, Rect::new(20, 20, 370, 270));
         // A menu over the window.
-        let menu = Rect::new(270, 190, 150, 110);
+        let menu = Rect::new(292, 238, 150, 108);
         let shadow = Shadow::new(Color::rgba(0, 0, 0, 80), 0.0, 4.0, 12.0, 0.0);
         c.shadow(menu, 6.0, &shadow, &mut cache);
         c.fill_round_rect(menu, 6.0, theme.surface);
         c.stroke_round_rect(menu, 6.0, 1.0, theme.line);
-        for row in 0..3 {
-            let r = Rect::new(menu.x + 4, menu.y + 6 + row * 32, menu.w - 8, 32);
+        for (row, name) in ["Copy", "Paste", "Move to bin"].into_iter().enumerate() {
+            let r = Rect::new(menu.x + 4, menu.y + 6 + row as i32 * 32, menu.w - 8, 32);
             if row == 1 {
                 c.fill_round_rect(r, 4.0, theme.surface3);
             }
-            words(&mut c, r.x + 10, r.y + 13, &[50, 25], theme.text);
+            let ink = (13.0, Weight::REGULAR, theme.text);
+            text.line(&mut c, name, r.inset_edges(10, 0, 10, 0), ink, false);
         }
-        let bar = Rect::new(0, 336, 450, 44);
+        let bar = Rect::new(0, 356, 450, 44);
         c.fill_rect(bar, theme.surface2);
         c.edge_line(bar, Side::Top, theme.line);
         for k in 0..4 {
-            let icon = Rect::new(12 + k * 40, 343, 30, 30);
+            let icon = Rect::new(12 + k * 40, 363, 30, 30);
             c.fill_round_rect(icon, 7.0, [ACCENT, COPPER, INFO, DANGER][k as usize]);
-            c.stroke_circle(icon.x as f32 + 15.0, 358.0, 7.0, 2.0, Color::WHITE);
+            // Folder, terminal, search and power on a 24 unit grid.
+            let glyph = Path::from_svg(ICONS[[0, 3, 2, 6][k as usize]]).expect("icon data");
+            c.save();
+            c.translate(icon.x as f32 + 6.0, icon.y as f32 + 6.0);
+            c.scale(18.0 / 24.0);
+            c.stroke_path(&glyph, &Stroke::round(2.0), Color::WHITE);
+            c.restore();
         }
+        let clock = Rect::new(380, 356, 58, 44);
+        let ink = (13.0, Weight::MEDIUM, theme.text);
+        text.line(&mut c, "14:05", clock, ink, true);
         c.restore();
     }
     s
@@ -432,15 +541,15 @@ fn images() -> Surface<'static> {
     c.draw_image(&art_image, Rect::new(10, 84, 48, 32));
     c.draw_image(&art_image, Rect::new(64, 84, 32, 21));
     c.draw_image(&art_image, Rect::new(10, 124, 13, 9));
-    c.blit_rotated(&art_image, 420.0, 10.0, Rotation::R90);
-    c.blit_rotated(&art_image, 490.0, 10.0, Rotation::R180);
-    c.blit_rotated(&art_image, 490.0, 80.0, Rotation::R270);
-    c.blit_opacity(&art_image, 430.0, 120.0, 110);
+    c.blit_rotated(&art_image, 414.0, 10.0, Rotation::R90);
+    c.blit_rotated(&art_image, 488.0, 10.0, Rotation::R180);
+    c.blit_rotated(&art_image, 488.0, 84.0, Rotation::R270);
+    c.blit_opacity(&art_image, 10.0, 138.0, 110);
     c.fill_circle(
-        590.0,
-        150.0,
-        40.0,
-        ImagePaint::new(art_image, Rect::new(530, 110, 120, 80)),
+        598.0,
+        132.0,
+        32.0,
+        ImagePaint::new(art_image, Rect::new(550, 100, 96, 64)),
     );
     let slow = LinearGradient::new(
         (10.0, 0.0),
@@ -490,8 +599,9 @@ fn main() -> std::io::Result<()> {
         });
     std::fs::create_dir_all(&dir)?;
     let lines = lines();
-    let desktop1 = desktop(1.0);
-    let desktop125 = desktop(1.25);
+    let mut text = Text::new();
+    let desktop1 = desktop(&mut text, 1.0);
+    let desktop125 = desktop(&mut text, 1.25);
     for (name, picture) in [
         ("shapes", shapes()),
         (

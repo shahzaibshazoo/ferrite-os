@@ -96,6 +96,13 @@ pub fn close(c: &Call) -> Result<usize> {
     Ok(0)
 }
 
+/// Memory in objects that the process has created and not closed.
+pub(super) fn created_bytes(pid: i32) -> usize {
+    let all = OBJECTS.lock();
+    let own = all.values().filter(|e| e.creator == pid);
+    own.map(|e| e.memory.len()).sum()
+}
+
 /// Drops what an ended process has created.
 pub(super) fn forget_all(pid: i32) {
     let gone: Vec<Entry> = {

@@ -40,10 +40,19 @@ extern "C" fn kmain(device_tree: u64) -> ! {
     arch::timer::init();
     arch::trap::init();
     uart::init();
-    log::init();
-    info!("Ferrite {}", env!("CARGO_PKG_VERSION"));
     BOOT.set(boot::read_device_tree(device_tree));
     let boot = boot_info();
+    // Nothing is written to memory before it is clear that nobody else's data lies there.
+    if let Some(r) = boot.initrd
+        && !mm::is_outside_kernel(r)
+    {
+        panic!(
+            "system.img is at {:x}, in memory that the kernel uses. config.txt must have: initramfs system.img 0x02000000",
+            r.start
+        );
+    }
+    log::init();
+    info!("Ferrite {}", env!("CARGO_PKG_VERSION"));
     info!("board: {}", boot.model.as_str());
     info!("command line: {}", boot.args.as_str());
     for r in boot.memory() {
@@ -70,7 +79,7 @@ fn main_thread() {
     if let Some(seconds) = boot.arg("panic").and_then(|v| v.parse().ok()) {
         panic::set_wait(seconds);
     }
-    if boot.has_flag("selftest") {
+    if boot.has_flag("selftest") || boot.arg("selftest").is_some() {
         selftest::run();
     }
     log::start_console_thread();

@@ -59,7 +59,8 @@ unsafe impl lock_api::RawMutex for RawSpin {
 
     fn try_lock(&self) -> bool {
         enter();
-        let ticket = self.serving.load(Ordering::Relaxed);
+        // This load pairs with `unlock` of the holder before.
+        let ticket = self.serving.load(Ordering::Acquire);
         let free = self
             .next
             .compare_exchange(

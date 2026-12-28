@@ -8,6 +8,7 @@
 //! weighted by its nice value, and the one with the lowest runs next. A thread that slept gets a
 //! small bonus, which keeps the desktop responsive next to heavy computation.
 
+mod queue;
 mod thread;
 
 use crate::arch::timer::{now_ns, set_deadline};
@@ -20,6 +21,7 @@ use crate::sync::SpinLock;
 use core::ptr::null;
 use core::sync::atomic::{AtomicBool, Ordering};
 pub use thread::{Class, Thread, discard, for_each, new_id, new_user, spawn};
+use queue::{List, Sorted};
 use thread::{state, unregister};
 
 /// Kernel stacks are 32 KiB.
@@ -37,17 +39,18 @@ const SLEEP_BONUS: u64 = 6 * MS;
 const WAKE_MARGIN: u64 = MS;
 /// Staying on the same core is worth this much, because its caches are warm.
 const AFFINITY: u64 = MS / 2;
+/// How far a thread may be ahead of the others, more than one tick at the lowest weight. Without a
+/// limit, one that ran alone for a while would have to wait until all others have caught up.
+const MAX_LEAD: u64 = 50 * MS;
+/// A new thread starts behind its creator by this much, so that many short threads in a row get no
+/// more than one long one.
+const START_DEBIT: u64 = MS;
 
 /// 1024 * 1.25^-n for nice values -10 to 10.
 const WEIGHTS: [u64; 21] = [
     9537, 7629, 6104, 4883, 3906, 3125, 2500, 2000, 1600, 1280, 1024, 819, 655, 524, 419, 336, 268,
     215, 172, 137, 110,
 ];
-
-struct List {
-    head: *const Thread,
-    tail: *const Thread,
-}
 
 struct Cpu {
     current: *const Thread,
@@ -64,10 +67,11 @@ struct Cpu {
 struct Sched {
     cpus: [Cpu; MAX_CPUS],
     realtime: List,
-    fair: List,
+    /// By weighted run time.
+    fair: Sorted,
     dead: List,
-    /// Sleeping threads with a deadline, earliest first.
-    timers: *const Thread,
+    /// Sleeping threads with a deadline, by deadline.
+    timers: Sorted,
     reaper: *const Thread,
     /// Lowest weighted run time that counts, never goes back.
     floor: u64,
@@ -91,9 +95,9 @@ static SCHED: SpinLock<Sched> = SpinLock::new(Sched {
         }
     }; MAX_CPUS],
     realtime: List::new(),
-    fair: List::new(),
+    fair: Sorted::new(),
     dead: List::new(),
-    timers: null(),
+    timers: Sorted::new(),
     reaper: null(),
     floor: 0,
     idle_cpus: 0,
@@ -137,6 +141,11 @@ unsafe fn data(t: &*const Thread) -> &mut thread::SchedData {
     unsafe { &mut *(**t).sched.get() }
 }
 
+/// Time as it counts for a thread with this nice value.
+fn weighted(ns: u64, nice: i32) -> u64 {
+    ns * 1024 / WEIGHTS[(nice + 10) as usize]
+}
+
 impl Sched {
     /// Adds the time since the last call to the running thread.
     fn account(&mut self, cpu: usize, now: u64) {
@@ -150,29 +159,21 @@ impl Sched {
             unsafe {
                 (*t).cpu_ns.fetch_add(ran, Ordering::Relaxed);
                 let d = data(&t);
-                d.vruntime += ran * 1024 / WEIGHTS[(d.nice + 10) as usize];
+                d.vruntime += weighted(ran, d.nice);
             }
         }
     }
 
     /// Moves the floor up to the lowest run time of all that run or want to.
     fn raise_floor(&mut self) {
-        let mut low = u64::MAX;
-        // SAFETY: running and listed threads are alive.
-        unsafe {
-            for c in &self.cpus {
-                if !c.current.is_null() && c.current != c.idle {
-                    let d = data(&c.current);
-                    if d.class == Class::Fair {
-                        low = low.min(d.vruntime);
-                    }
+        let mut low = self.fair.first().map_or(u64::MAX, |e| e.key);
+        for c in &self.cpus {
+            if !c.current.is_null() && c.current != c.idle {
+                // SAFETY: running threads are alive.
+                let d = unsafe { data(&c.current) };
+                if d.class == Class::Fair {
+                    low = low.min(d.vruntime);
                 }
-            }
-            let mut t = self.fair.head;
-            while !t.is_null() {
-                let d = data(&t);
-                low = low.min(d.vruntime);
-                t = d.next;
             }
         }
         if low != u64::MAX {
@@ -189,7 +190,10 @@ impl Sched {
             d.queued = true;
             match d.class {
                 Class::Realtime => self.realtime.push(t),
-                _ => self.fair.push(t),
+                _ => {
+                    d.vruntime = d.vruntime.min(self.floor + MAX_LEAD);
+                    self.fair.push(t, d.vruntime);
+                }
             }
         }
         self.ready += 1;
@@ -199,21 +203,18 @@ impl Sched {
     fn pick(&mut self, cpu: usize) -> *const Thread {
         // SAFETY: listed threads are alive.
         unsafe {
-            let mut best = self.realtime.head;
+            let mut best = self.realtime.first();
             if !best.is_null() {
                 self.realtime.remove(best);
             } else {
                 let mut lowest = u64::MAX;
-                let mut t = self.fair.head;
-                while !t.is_null() {
-                    let d = data(&t);
-                    let away = (*t).cpu.load(Ordering::Relaxed) as usize != cpu;
-                    let key = d.vruntime + if away { AFFINITY } else { 0 };
+                for e in self.fair.top() {
+                    let away = (*e.thread).cpu.load(Ordering::Relaxed) as usize != cpu;
+                    let key = e.key + if away { AFFINITY } else { 0 };
                     if key < lowest {
                         lowest = key;
-                        best = t;
+                        best = e.thread;
                     }
-                    t = d.next;
                 }
                 if best.is_null() {
                     self.idle_cpus |= 1 << cpu;
@@ -293,50 +294,23 @@ impl Sched {
     }
 
     /// # Safety
-    /// The thread is alive and not on the timer list.
+    /// The thread is alive and in no queue.
     unsafe fn add_timer(&mut self, t: *const Thread) {
-        // SAFETY: promised by the caller, and listed threads are alive.
+        // SAFETY: promised by the caller.
         unsafe {
-            let deadline = data(&t).deadline;
-            let mut prev: *const Thread = null();
-            let mut next = self.timers;
-            while !next.is_null() && data(&next).deadline <= deadline {
-                prev = next;
-                next = data(&next).timer_next;
-            }
             let d = data(&t);
-            d.timer_prev = prev;
-            d.timer_next = next;
             d.on_timer = true;
-            if prev.is_null() {
-                self.timers = t;
-            } else {
-                data(&prev).timer_next = t;
-            }
-            if !next.is_null() {
-                data(&next).timer_prev = t;
-            }
+            self.timers.push(t, d.deadline);
         }
     }
 
     /// # Safety
     /// The thread is alive.
     unsafe fn cancel_timer(&mut self, t: *const Thread) {
-        // SAFETY: as in `add_timer`.
+        // SAFETY: promised by the caller.
         unsafe {
-            let d = data(&t);
-            if !d.on_timer {
-                return;
-            }
-            d.on_timer = false;
-            let (prev, next) = (d.timer_prev, d.timer_next);
-            if prev.is_null() {
-                self.timers = next;
-            } else {
-                data(&prev).timer_next = next;
-            }
-            if !next.is_null() {
-                data(&next).timer_prev = prev;
+            if core::mem::take(&mut data(&t).on_timer) {
+                self.timers.remove(t);
             }
         }
     }
@@ -350,9 +324,8 @@ impl Sched {
         } else {
             now + TICK
         };
-        if !self.timers.is_null() {
-            // SAFETY: listed threads are alive.
-            at = at.min(unsafe { data(&self.timers).deadline });
+        if let Some(e) = self.timers.first() {
+            at = at.min(e.key);
         }
         set_deadline(at);
     }
@@ -369,6 +342,7 @@ fn reschedule(preempt: bool) {
     me.check_stack();
     let now = now_ns();
     s.account(cpu, now);
+    s.raise_floor();
     if this != s.cpus[cpu].idle {
         let st = me.state.load(Ordering::SeqCst);
         if st == state::BLOCKED_INTERRUPTIBLE && me.interrupt_pending() {
@@ -415,6 +389,9 @@ fn reschedule(preempt: bool) {
             paging::use_empty_user_table();
         }
         core::mem::forget(s);
+        // Cache and address translation work that this thread has started must be complete before it
+        // continues on another core.
+        arch::dsb_ish();
         write_reg!("tpidr_el1", next as *const Thread as u64);
         cpu_switch(me.context.get(), next.context.get());
         finish_switch();
@@ -447,6 +424,14 @@ unsafe fn finish_switch() {
 
 /// Lets others run. The thread stays ready.
 pub fn yield_now() {
+    {
+        let s = SCHED.lock();
+        if let Some(e) = s.fair.first() {
+            // SAFETY: lock held, thread alive.
+            let d = unsafe { &mut *current().sched.get() };
+            d.vruntime = d.vruntime.max(e.key + AFFINITY + 1);
+        }
+    }
     reschedule(true);
 }
 
@@ -534,11 +519,19 @@ fn wake_interruptible(t: &Thread) {
 /// Lets a new thread run.
 pub fn start(t: &Thread) {
     let mut s = SCHED.lock();
-    let floor = s.floor;
-    // SAFETY: the thread is alive and new, so it is in no list.
+    let cpu = cpu_id();
+    s.account(cpu, now_ns());
+    let me: *const Thread = current();
+    // SAFETY: the thread is alive and new, so it is in no list. The current one is alive as well.
     unsafe {
-        (*t.sched.get()).vruntime = floor;
-        t.cpu.store(cpu_id() as u8, Ordering::Relaxed);
+        let mut from = s.floor;
+        if data(&me).class == Class::Fair {
+            from = from.max(data(&me).vruntime);
+        }
+        let new: *const Thread = t;
+        let d = data(&new);
+        d.vruntime = from + weighted(START_DEBIT, d.nice);
+        t.cpu.store(cpu as u8, Ordering::Relaxed);
         s.enqueue(t);
         s.kick(t);
     }
@@ -573,29 +566,22 @@ pub fn on_timer() {
     s.account(cpu, now);
     // SAFETY: listed and running threads are alive.
     unsafe {
-        while !s.timers.is_null() && data(&s.timers).deadline <= now {
-            let t = s.timers;
-            s.wake(t);
+        while let Some(e) = s.timers.first()
+            && e.key <= now
+        {
+            s.wake(e.thread);
             // `wake` does nothing for a thread that is awake already, the timer must go in any case.
-            s.cancel_timer(t);
+            s.cancel_timer(e.thread);
         }
         s.raise_floor();
         let c = &s.cpus[cpu];
         if c.current != c.idle {
             let d = data(&c.current);
-            let better = if !s.realtime.is_empty() {
-                true
-            } else if d.class == Class::Fair {
-                let mut t = s.fair.head;
-                let mut found = false;
-                while !t.is_null() && !found {
-                    found = data(&t).vruntime + WAKE_MARGIN < d.vruntime;
-                    t = data(&t).next;
-                }
-                found
-            } else {
-                !s.fair.is_empty() && d.class == Class::Idle
-            };
+            let better = !s.realtime.first().is_null()
+                || s.fair.first().is_some_and(|e| {
+                    d.class == Class::Idle
+                        || (d.class == Class::Fair && e.key + WAKE_MARGIN < d.vruntime)
+                });
             if better {
                 WANTED[cpu].store(true, Ordering::Release);
             }
@@ -622,12 +608,12 @@ pub fn idle() -> ! {
 
 /// Frees threads that have ended. Started once during boot.
 pub fn start_reaper() {
-    let reaper = spawn("[reaper]", Class::Fair, || {
+    let reaper = spawn("[reaper]", Class::Realtime, || {
         loop {
             prepare_to_sleep(false);
             let id = {
                 let mut s = SCHED.lock();
-                let t = s.dead.head;
+                let t = s.dead.first();
                 if t.is_null() {
                     None
                 } else {
@@ -686,4 +672,33 @@ pub fn running_on(cpu: usize) -> Option<i32> {
         let t = (*SCHED.data_ptr()).cpus[cpu].current;
         (!t.is_null()).then(|| (*t).id())
     }
+}
+
+/// Writes the state of all threads to the log, for the search for hangs.
+pub fn dump() {
+    let floor = SCHED.lock().floor;
+    warn!("switches {:?}, threads ready {}", [0, 1, 2, 3].map(|c| cpu_load(c).switches), ready_count());
+    warn!("threads, run times relative to {floor}:");
+    thread::for_each(|t| {
+        let (class, nice, lead, queued, on_cpu, deadline) = {
+            let _s = SCHED.lock();
+            // SAFETY: lock held, thread alive.
+            let d = unsafe { &*t.sched.get() };
+            let lead = d.vruntime as i64 - floor as i64;
+            let deadline = if d.on_timer { d.deadline } else { 0 };
+            (d.class, d.nice, lead, d.queued, d.on_cpu, deadline)
+        };
+        warn!(
+            "{} {} {} {class:?} nice {nice} lead {} us, ran {} us, core {}{}{}{}",
+            t.id(),
+            t.name(),
+            ["runs", "sleeps", "waits", "ended"][t.state.load(Ordering::Relaxed) as usize & 3],
+            lead / 1000,
+            t.cpu_ns.load(Ordering::Relaxed) / 1000,
+            t.cpu.load(Ordering::Relaxed),
+            if queued { ", in the queue" } else { "" },
+            if on_cpu { ", on it" } else { "" },
+            if deadline > 0 { ", until a time" } else { "" },
+        );
+    });
 }

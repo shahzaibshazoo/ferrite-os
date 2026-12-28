@@ -10,6 +10,10 @@
 mod apps;
 mod common;
 mod icons;
+mod logo;
+mod palettes;
+mod pointers;
+mod walls;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -40,6 +44,18 @@ fn main() -> ExitCode {
     }
     if run("apps") {
         result = result.and(apps::sheets(&mut kit));
+    }
+    if run("logo") {
+        result = result.and(logo::sheets(&mut kit));
+    }
+    if run("pointers") {
+        result = result.and(pointers::sheets(&mut kit));
+    }
+    if run("walls") {
+        result = result.and(walls::sheets(&mut kit));
+    }
+    if run("palettes") {
+        result = result.and(palettes::sheets(&mut kit));
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,

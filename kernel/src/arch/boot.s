@@ -63,14 +63,33 @@ in_place:
     cmp     x1, x2
     b.lo    1b
 
-    // One table serves both halves for now: the first GiB as normal memory,
-    // the fourth GiB with the peripherals as device memory.
+    // Upper half for now: the first GiB as normal memory, the fourth GiB with the
+    // peripherals as device memory. Programs can never run or read any of it.
     adrp    x5, boot_l1
     add     x5, x5, :lo12:boot_l1
-    mov     x6, #0x701              // valid block, attribute 0, inner shareable, accessed
+    ldr     x6, =0x0040000000000701 // valid block, attribute 0, inner shareable, accessed
     str     x6, [x5]
     ldr     x6, =0x00600000C0000405 // attribute 1, never executable
     str     x6, [x5, #24]
+
+    // Lower half: only the code of the kernel at its physical address, for the moments
+    // in which a core changes its tables. Anything more could be read ahead into the
+    // caches, also memory that devices use.
+    adrp    x7, identity_l1
+    add     x7, x7, :lo12:identity_l1
+    adrp    x8, identity_l2
+    add     x8, x8, :lo12:identity_l2
+    orr     x9, x8, #3
+    str     x9, [x7]
+    ldr     x6, =0x0040000000000781 // as above, read only
+    mov     x9, #KERNEL_PHYS
+    adrp    x10, __text_end
+2:  lsr     x11, x9, #21
+    orr     x12, x9, x6
+    str     x12, [x8, x11, lsl #3]
+    add     x9, x9, #0x200000
+    cmp     x9, x10
+    b.lo    2b
 
     // Drop stale cache lines over the memory just written behind the cache.
 1:  dc      ivac, x4
@@ -79,7 +98,7 @@ in_place:
     b.lo    1b
     dsb     sy
 
-    mov     x0, x5
+    mov     x0, x7
     mov     x1, x5
     bl      mmu_on
 
@@ -96,8 +115,8 @@ in_place:
 secondary_start:
     msr     daifset, #0xf
     bl      to_el1
-    adrp    x0, boot_l1
-    add     x0, x0, :lo12:boot_l1
+    adrp    x0, identity_l1
+    add     x0, x0, :lo12:identity_l1
     adrp    x1, KERNEL_L1
     add     x1, x1, :lo12:KERNEL_L1
     bl      mmu_on
@@ -134,6 +153,9 @@ to_el1:
     mov     x9, #0x33ff             // no traps for floating point
     msr     cptr_el2, x9
     msr     hstr_el2, xzr
+    mrs     x9, pmcr_el0            // EL1 owns the event counters and all debug exceptions
+    ubfx    x9, x9, #11, #5
+    msr     mdcr_el2, x9
     msr     vttbr_el2, xzr
     mrs     x9, midr_el1
     msr     vpidr_el2, x9
@@ -151,6 +173,10 @@ to_el1:
 mmu_on:
     mov     x9, #(3 << 20)          // floating point usable, the kernel itself never does
     msr     cpacr_el1, x9
+    // Undefined after a reset: programs get no access to timers and event counters.
+    msr     cntkctl_el1, xzr
+    msr     pmuserenr_el0, xzr
+    msr     mdscr_el1, xzr
     ldr     x9, =0x4404ff           // 0 write back, 1 device nGnRE, 2 uncached
     msr     mair_el1, x9
     ldr     x9, =TCR_VALUE
@@ -200,7 +226,10 @@ install_kernel_table:
 .balign 4096
 boot_l1:
     .space  4096
-.balign 4096
+identity_l1:
+    .space  4096
+identity_l2:
+    .space  4096
 .space 32768
 .global boot_stack_top
 boot_stack_top:

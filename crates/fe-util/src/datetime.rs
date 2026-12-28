@@ -471,7 +471,8 @@ impl fmt::Display for DateTime {
 /// Supported conversions: `%Y %C %y %m %d %e %H %k %I %l %M %S %N %f %L %p %P
 /// %a %A %b %h %B %j %u %w %U %W %V %G %g %s %z %:z %Z %F %T %R %r %D %x %X %c
 /// %n %t %%`. Between `%` and the letter may stand a flag (`-` no padding,
-/// `_` spaces, `0` zeros, `^` capitals) and a width of at most 64. Anything
+/// `_` spaces, `0` zeros, `^` capitals) and a width of at most 64. For `%N`
+/// the width is the number of digits, so `%3N` gives milliseconds. Anything
 /// else is copied unchanged.
 pub fn format_into(
     out: &mut dyn Write,
@@ -613,7 +614,17 @@ impl Spec {
             'l' => self.number(out, hour12, 2, ' ')?,
             'M' => self.number(out, time.minute.into(), 2, '0')?,
             'S' => self.number(out, time.second.into(), 2, '0')?,
-            'N' => self.number(out, time.nanosecond.into(), 9, '0')?,
+            // A width is the number of digits of the fraction, as in GNU date.
+            'N' => match self.width {
+                Some(width @ 1..) => {
+                    let digits = format!("{:09}", time.nanosecond);
+                    out.write_str(&digits[..width.min(9)])?;
+                    for _ in 9..width {
+                        out.write_char('0')?;
+                    }
+                }
+                _ => self.number(out, time.nanosecond.into(), 9, '0')?,
+            },
             'f' => self.number(out, (time.nanosecond / 1000).into(), 6, '0')?,
             'L' => self.number(out, (time.nanosecond / 1_000_000).into(), 3, '0')?,
             'p' => self.text(out, if time.hour < 12 { "AM" } else { "PM" })?,
@@ -1191,6 +1202,11 @@ mod tests {
         assert_eq!(t.format("%D %R %r"), "03/05/26 09:07 09:07:02 AM");
         assert_eq!(t.format("100%% %q %-q % é%é%"), "100% %q %-q % é%é%");
         assert_eq!(t.format("%999999999999d").len(), 64);
+        let fraction = DateTime::from_unix_nanos(1_023_456_789);
+        assert_eq!(
+            fraction.format("%3N %6N %9N %12N %N"),
+            "023 023456 023456789 023456789000 023456789"
+        );
         let noon = DateTime::new(2026, 3, 5, 12, 0, 0).unwrap();
         assert_eq!(noon.format("%I %p"), "12 PM");
         let midnight = DateTime::new(2026, 3, 5, 0, 0, 0).unwrap();

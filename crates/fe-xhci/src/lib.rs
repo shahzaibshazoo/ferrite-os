@@ -25,7 +25,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 use core::mem::ManuallyDrop;
-use fe_hal::{DmaBuf, Env, Level, Mmio, Mutex, RawMutex};
+use fe_hal::{DmaBuf, Env, Level, Mmio, Mutex, RawMutex, wait_until};
 use fe_usb::host::{
     ControlData, DeviceId, EndpointConfig, HostController, HubInfo, PortStatus, Setup, Speed,
     Topology, Translator, UsbResult,
@@ -156,6 +156,10 @@ pub(crate) struct PortState {
     pub warm_resets: u8,
     pub power_cycles: u8,
     pub retry_at: u64,
+    /// Change bits the last `port_status` saw, the only ones to acknowledge.
+    pub reported: Option<u32>,
+    /// Change bits somebody has been woken for.
+    pub noticed: u32,
 }
 
 pub(crate) struct State {
@@ -206,6 +210,12 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
     /// `regs` is BAR 0, mapped as device memory. The PCI function must have
     /// memory access and bus mastering enabled.
     pub fn new(env: &'static dyn Env, regs: M, config: Config) -> Result<Xhci<M, L>, XhciError> {
+        // Right after a PCIe reset the VL805 has to load its firmware first. Give
+        // the registers a moment, what they say is checked below either way.
+        wait_until(env, 500_000, || {
+            let first = regs.read32(regs::CAPLENGTH);
+            first != u32::MAX && first & 0xFF != 0
+        });
         let hw = init::read_hardware(env, &regs, &config)?;
         init::reset(env, &regs, &hw)?;
         let mem = init::allocate(env, &hw)?;

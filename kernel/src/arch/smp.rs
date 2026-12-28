@@ -55,7 +55,7 @@ pub fn start_others() {
 extern "C" fn secondary_main(cpu: usize) -> ! {
     sched::adopt_boot_thread(cpu);
     super::trap::init();
-    mm::paging::use_empty_user_table();
+    mm::paging::leave_boot_table();
     irq::init_cpu();
     sched::cpu_online(cpu);
     ONLINE.fetch_or(1 << cpu, Ordering::Release);

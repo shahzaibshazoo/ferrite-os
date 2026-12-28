@@ -46,7 +46,9 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
     /// when the controller cannot be reading it any more.
     fn context_command(&self, input: InputContext, control: u32) -> UsbResult<()> {
         let result = self.command_ok(input.phys(), control);
-        if self.state.lock().dead && !self.quiesce() {
+        // Not one expression with the next line: the guard would still be held.
+        let dead = self.state.lock().dead;
+        if dead && !self.quiesce() {
             input.leak();
         }
         result.map(|_| ())
@@ -70,8 +72,8 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
                 .filter(|h| h.speed == Speed::High)
                 .ok_or(UsbError::Invalid)?;
         }
-        let out = DmaBuf::new(self.env, 32 * self.hw.context_size, 4096)
-            .ok_or(UsbError::NoResources)?;
+        let out =
+            DmaBuf::new(self.env, 32 * self.hw.context_size, 4096).ok_or(UsbError::NoResources)?;
         let input = self.input_context()?;
         let packet = ctx::default_control_packet(place.speed);
         let control_endpoint = self.new_endpoint(
@@ -293,9 +295,8 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
         }
         for dci in 2..=31u8 {
             if drop_flags & (1 << dci) != 0 {
-                let stop = trb::kind(trb::STOP_ENDPOINT)
-                    | trb::slot_field(dev)
-                    | trb::endpoint_field(dci);
+                let stop =
+                    trb::kind(trb::STOP_ENDPOINT) | trb::slot_field(dev) | trb::endpoint_field(dci);
                 // A context state error only says that it had stopped already.
                 self.command(0, stop)?;
             }
@@ -314,6 +315,7 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
         words[1] &= 0x00FF_FFFF;
         words[2] &= 0x0000_FFFF;
         words[3] = 0;
+        words[0] &= !HUB_FLAG;
         if let Some(h) = hub {
             words[0] |= HUB_FLAG;
             words[1] |= (h.ports as u32) << 24;
@@ -371,11 +373,11 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
                 Ok((code::SUCCESS | code::SLOT_NOT_ENABLED, _))
             );
             if !gone {
-                let mut st = self.state.lock();
                 self.env.log(
                     Level::Error,
                     format_args!("xhci: cannot disable slot {dev}"),
                 );
+                let mut st = self.state.lock();
                 self.mark_dead(&mut st);
                 self.unlock_and_notify(st);
             }

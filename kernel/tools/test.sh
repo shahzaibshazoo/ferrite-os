@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds everything and runs all tests of the kernel in the emulator, four emulators at a time.
-# usage: test.sh [group ...]     groups: kernel library basic terminal net disk-fat disk-ext2 speed
+# usage: test.sh [group ...]     groups: kernel library basic memory terminal net disk-fat disk-ext2 speed
+# Most of them use 384 MiB, so that the computer that runs this has some memory left.
 # Logs are in $CARGO_TARGET_DIR/logs. The exit code is 1 when something failed.
 here="$(cd "$(dirname "$0")" && pwd)"
 logs="$CARGO_TARGET_DIR/logs"; mkdir -p "$logs"
@@ -14,7 +15,7 @@ one() { # name, seconds, kernel arguments, emulator options
   if grep -qaE "$pattern" "$logs/$name.txt"; then echo "passed  $name  $(grep -aoE "ktest: .*" "$logs/$name.txt")"
   else echo "FAILED  $name, see $logs/$name.txt"; grep -aE "FAILED|kernel panic|error:|^at " "$logs/$name.txt" | head -5; return 1; fi
 }
-ktest() { local name="$1" secs="$2" list="$3"; shift 3; one "$name" "$secs" "panic=0 $PROFILE init=/bin/ktest -- $list" -initrd "$img" "$@"; }
+ktest() { local name="$1" secs="$2" list="$3"; shift 3; one "$name" "$secs" "panic=0 $PROFILE mem=${MEM:-384} init=/bin/ktest -- $list" -initrd "$img" "$@"; }
 
 group() {
   local pattern='the first program has ended: Exited\(0\)'
@@ -22,6 +23,7 @@ group() {
     kernel) pattern='selftest: all [0-9]+ passed'; one kernel 60 "selftest panic=0" ;;
     library) one library 60 "panic=0 init=/bin/selftest" -initrd "$img" ;;
     basic) ktest basic 60 "proc devices input pipe-limits local-stream local-poll local-close local-names local-load bad-pointers bad-numbers" ;;
+    memory) MEM=256 ktest memory 60 "rights areas memory-races hungry" ;;
     terminal) ktest terminal 60 "terminal jobs hang-up" ;;
     net) ktest net 60 "tcp net-errors net-load udp" -nic user ;;
     disk-*) local disk="$CARGO_TARGET_DIR/$1.img"
@@ -35,5 +37,5 @@ group() {
   esac
 }
 export -f one ktest group; export here logs img PROFILE
-groups=("$@"); [ $# = 0 ] && groups=(disk-fat disk-ext2 basic net library terminal kernel)
+groups=("$@"); [ $# = 0 ] && groups=(disk-fat disk-ext2 memory basic net library terminal kernel)
 printf '%s\n' "${groups[@]}" | xargs -P 4 -I{} bash -c 'group {}'

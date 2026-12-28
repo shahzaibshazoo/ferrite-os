@@ -243,6 +243,13 @@ impl SubBlocks<'_, '_> {
     }
 }
 
+/// Black, white, then black.
+const NO_TABLE: [u8; 768] = {
+    let mut t = [0; 768];
+    (t[3], t[4], t[5]) = (255, 255, 255);
+    t
+};
+
 const TABLE: usize = 4096;
 
 /// The string table of LZW: every code is a previous code plus one byte.
@@ -446,6 +453,13 @@ impl<'a> GifDecoder<'a> {
 
     /// Like `next_frame`, with the delay as the file states it.
     fn advance(&mut self) -> Result<Option<u32>> {
+        let result = self.read_frame();
+        // Behind a broken place there is nothing that can be trusted.
+        self.done |= result.is_err();
+        result
+    }
+
+    fn read_frame(&mut self) -> Result<Option<u32>> {
         if self.done {
             return Ok(None);
         }
@@ -507,10 +521,9 @@ impl<'a> GifDecoder<'a> {
             self.indices = Vec::new();
             self.indices = self.budget.vec(size, 0)?;
         }
-        let palette = image
-            .local
-            .or(self.global)
-            .ok_or(Error::Damaged("no colour table"))?;
+        // A file without any table is allowed, and common for tiny invisible
+        // pictures. The standard leaves the colours to the reader.
+        let palette = image.local.or(self.global).unwrap_or(&NO_TABLE);
 
         let mut data = SubBlocks {
             r: &mut self.r,

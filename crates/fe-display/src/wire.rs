@@ -242,9 +242,13 @@ impl<'a> Reader<'a> {
 
 /// Collects the bytes of a stream and hands out whole messages.
 pub(crate) struct Assembler {
+    /// Space for reading. It is zeroed once when it grows, not for every read,
+    /// so that a peer that sends single bytes does not make us work much.
     buf: Vec<u8>,
     /// Where the next message starts.
     start: usize,
+    /// Where the bytes that have arrived stop.
+    end: usize,
     /// The payload limit of a message type, `None` for unknown types.
     limit: fn(u16) -> Option<usize>,
 }
@@ -254,12 +258,13 @@ impl Assembler {
         Assembler {
             buf: Vec::new(),
             start: 0,
+            end: 0,
             limit,
         }
     }
 
     fn unread(&self) -> &[u8] {
-        &self.buf[self.start..]
+        &self.buf[self.start..self.end]
     }
 
     /// The length of the next message with its header, once the header is
@@ -305,26 +310,28 @@ impl Assembler {
 
     /// Read once from `source`. Returns how much came, 0 at the end.
     pub fn read_from(&mut self, source: &mut impl Read) -> Result<usize> {
-        if self.start == self.buf.len() {
-            self.buf.clear();
-            self.start = 0;
-            if self.buf.capacity() > KEEP_CAPACITY {
-                self.buf.shrink_to(CHUNK_MAX);
+        if self.start == self.end {
+            (self.start, self.end) = (0, 0);
+            if self.buf.len() > KEEP_CAPACITY {
+                self.buf.truncate(CHUNK_MAX);
+                self.buf.shrink_to_fit();
             }
         } else if self.start >= CHUNK {
-            self.buf.drain(..self.start);
-            self.start = 0;
+            self.buf.copy_within(self.start..self.end, 0);
+            (self.start, self.end) = (0, self.end - self.start);
         }
         let have = self.unread().len();
         let want = match self.next_length() {
             Ok(Some(n)) => n.saturating_sub(have).clamp(CHUNK, CHUNK_MAX),
             _ => CHUNK,
         };
-        let old = self.buf.len();
-        self.buf.resize(old + want, 0);
-        let got = source.read(&mut self.buf[old..]);
-        self.buf.truncate(old + *got.as_ref().unwrap_or(&0));
-        got
+        if self.buf.len() < self.end + want {
+            self.buf.resize(self.end + want, 0);
+        }
+        let got = source.read(&mut self.buf[self.end..self.end + want])?;
+        // A source that claims more than it was offered is not believed.
+        self.end += got.min(want);
+        Ok(got.min(want))
     }
 }
 

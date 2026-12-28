@@ -10,6 +10,7 @@ mod disks;
 mod files;
 mod hostile;
 mod inet;
+mod memory;
 mod raw;
 mod sockets;
 mod speed;
@@ -61,6 +62,10 @@ const CHECKS: &[(&str, fn() -> Check)] = &[
     ("local-close", sockets::close),
     ("local-names", sockets::names),
     ("local-load", sockets::load),
+    ("rights", memory::rights),
+    ("areas", memory::areas),
+    ("memory-races", memory::races),
+    ("hungry", memory::hungry),
     ("terminal", terminals::lines),
     ("jobs", terminals::jobs),
     ("hang-up", terminals::hang_up),
@@ -86,6 +91,11 @@ fn main() -> i32 {
             "job" => terminals::job_child(),
             "reader" => terminals::reader_child(),
             "signals" => terminals::signal_child(),
+            "no-access" => memory::no_access_child(),
+            "areas" => memory::areas_child(),
+            "hungry" => memory::hungry_child(),
+            "threads" => memory::threads_child(),
+            "tables" => memory::tables_child(),
             _ => 2,
         };
     }

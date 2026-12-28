@@ -8,7 +8,6 @@ const INPUT_ENTRIES: usize = 33;
 
 /// Endpoint states in the output context, table 6-8.
 pub const EP_DISABLED: u32 = 0;
-pub const EP_RUNNING: u32 = 1;
 pub const EP_HALTED: u32 = 2;
 
 pub const EP_TYPE_CONTROL: u32 = 4;

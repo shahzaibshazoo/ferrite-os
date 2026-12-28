@@ -182,13 +182,7 @@ fn take_from_firmware<M: Mmio>(env: &'static dyn Env, regs: &M, at: usize) {
     regs.write32(at + 4, (control & !LEGACY_SMI_ENABLES) | LEGACY_SMI_EVENTS);
 }
 
-fn read_protocol<M: Mmio>(
-    regs: &M,
-    len: usize,
-    at: usize,
-    head: u32,
-    hw: &mut Hardware,
-) {
+fn read_protocol<M: Mmio>(regs: &M, len: usize, at: usize, head: u32, hw: &mut Hardware) {
     // "USB " in the name string.
     if regs.read32(at + 4) != 0x2042_5355 {
         return;

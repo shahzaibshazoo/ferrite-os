@@ -91,8 +91,8 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
         let stride = xfer.next_multiple_of(64);
         let total = stride * IN_FLIGHT;
         // Aligned to its own size up to 64 KiB, so no TRB crosses that boundary.
-        let buf = DmaBuf::new(self.env, total, total.next_power_of_two())
-            .ok_or(UsbError::NoResources)?;
+        let buf =
+            DmaBuf::new(self.env, total, total.next_power_of_two()).ok_or(UsbError::NoResources)?;
         let mut poll = Box::new(Poll {
             buf,
             stride,

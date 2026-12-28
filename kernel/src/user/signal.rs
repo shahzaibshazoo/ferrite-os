@@ -3,7 +3,7 @@
 //! There are no handlers in programs. A signal ends or stops the process, is ignored, or is kept
 //! until the program asks for it with SIGTAKE.
 
-use super::{Identity, Process, calls::Call, end_thread, table};
+use super::{Identity, Process, calls::Call, end_thread, memory, table};
 use crate::arch::trap::{TrapFrame, class};
 use crate::mm::space::Access;
 use crate::sched;
@@ -253,6 +253,9 @@ pub fn fault(frame: &mut TrapFrame) {
             if matches!(frame.esr & 0x3F, 0x04..=0x0F) {
                 match p.space.fault(frame.far as usize, access) {
                     Ok(()) => return,
+                    // The program runs into the same fault again and gets its page then, unless it is
+                    // the one that has to end.
+                    Err(Errno::ENOMEM) if memory::make_room(p) || p.is_ending() => return,
                     Err(Errno::ENOMEM) => (SIGKILL, "out of memory"),
                     Err(_) => (
                         SIGSEGV,

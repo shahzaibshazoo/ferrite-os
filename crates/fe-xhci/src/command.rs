@@ -117,10 +117,14 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
             if st.dead {
                 return;
             }
-            let ring = st.commands.dequeue_value();
-            // The pointer bits are ignored while the ring runs.
-            self.regs.write32(op + CRCR, CRCR_CA);
-            self.regs.write32(op + CRCR + 4, (ring >> 32) as u32);
+            // Command Ring Running is set from the doorbell until a stop. While it
+            // is set the pointer bits of this write are ignored. QEMU acts on the
+            // abort when the upper half is written.
+            if self.regs.read32(op + CRCR) & CRCR_CRR != 0 {
+                let base = st.commands.dequeue_value();
+                self.regs.write32(op + CRCR, CRCR_CA);
+                self.regs.write32(op + CRCR + 4, (base >> 32) as u32);
+            }
         }
         let stopped = wait_until(self.env, CMD_TIMEOUT_US, || {
             self.regs.read32(op + CRCR) & CRCR_CRR == 0
@@ -130,11 +134,10 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
         if !stopped {
             st.log_death = Some(self.regs.read32(op + USBSTS));
             self.mark_dead(&mut st);
-        } else if !st.dead {
-            // Go on behind everything queued so far.
-            let next = st.commands.dequeue_value();
-            self.regs.write64(op + CRCR, next);
-            st.cmd.pending = None;
+        } else if let Some(at) = st.cmd.pending.take() {
+            // The controller goes on where it stopped. If that is still at this
+            // command, it must do nothing.
+            st.commands.make_no_op(self.env, at);
             st.cmd.result = None;
         }
         self.unlock_and_notify(st);
@@ -144,17 +147,22 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
     /// that cannot be done, the memory must then never be used again.
     pub(crate) fn quiesce(&self) -> bool {
         let halted = wait_until(self.env, 100_000, || {
-            if !self.state.lock().dead {
-                // Restarted, and a restart resets the controller.
+            let (dead, restarting) = {
+                let st = self.state.lock();
+                (st.dead, st.restarting)
+            };
+            if !dead {
+                // Restarted, and a restart begins with a reset.
                 return true;
             }
             let sts = self.regs.read32(self.hw.op + USBSTS);
-            sts != u32::MAX && sts & STS_HCH != 0
+            !restarting && sts != u32::MAX && sts & STS_HCH != 0
         });
         if halted {
             return true;
         }
-        crate::init::reset(self.env, &self.regs, &self.hw).is_ok()
+        // Not while somebody else is resetting it.
+        let restarting = self.state.lock().restarting;
+        !restarting && crate::init::reset(self.env, &self.regs, &self.hw).is_ok()
     }
-
 }

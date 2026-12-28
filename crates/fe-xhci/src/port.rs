@@ -80,6 +80,8 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
         status.enabled = v & PORT_PED != 0;
         status.over_current = v & PORT_OCA != 0;
         status.changed |= v & PORT_CHANGES != 0;
+        st.ports[i].reported = Some(v & PORT_CHANGES);
+        st.ports[i].noticed = v & PORT_CHANGES;
         if status.connected {
             status.speed = self.hw.ports[i].speeds[((v >> PORT_SPEED_SHIFT) & 0xF) as usize];
         }
@@ -92,9 +94,12 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
         };
         let mut st = self.state.lock();
         st.ports[i].changed = false;
+        // A change that came after the caller looked stays for the next look.
+        let seen = st.ports[i].reported.take().unwrap_or(PORT_CHANGES);
+        st.ports[i].noticed = 0;
         if !st.dead {
             let v = self.portsc(i);
-            self.portsc_write(i, v & PORT_CHANGES);
+            self.portsc_write(i, v & PORT_CHANGES & seen);
         }
     }
 
@@ -182,6 +187,13 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
             if v == u32::MAX {
                 return;
             }
+            // A change that arrives while another is not yet acknowledged raises
+            // no event (4.19.2), so the bits are looked at as well.
+            let new = v & PORT_CHANGES & !st.ports[i].noticed;
+            if new != 0 {
+                st.ports[i].noticed |= new;
+                st.event_count += 1;
+            }
             let pls = (v >> PORT_PLS_SHIFT) & 0xF;
             let usb3 = self.hw.ports[i].usb3;
             let p = &mut st.ports[i];
@@ -224,14 +236,12 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
         loop {
             self.tend_ports();
             let left = timeout_us.saturating_sub(self.env.now_us().saturating_sub(start));
-            let news = self.env.block_on(
-                self.event_key(),
-                left.min(TEND_EVERY_US),
-                &mut || {
+            let news = self
+                .env
+                .block_on(self.event_key(), left.min(TEND_EVERY_US), &mut || {
                     let st = self.state.lock();
                     st.event_count != st.seen_count
-                },
-            );
+                });
             if news || self.env.now_us().saturating_sub(start) >= timeout_us {
                 break;
             }

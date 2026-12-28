@@ -130,7 +130,12 @@ fn lower(c: char) -> char {
 }
 
 fn upper(c: char) -> char {
-    c.to_uppercase().next().unwrap_or(c)
+    // The German sharp s becomes "SS", which must not make it equal to an S.
+    let mut mapped = c.to_uppercase();
+    match (mapped.next(), mapped.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -671,6 +676,8 @@ mod tests {
         assert!(g.matches("dir/.photo.JPG"));
         assert!(g.matches("x.jpg"));
         assert!(!g.matches("x.png"));
+        let s = Glob::with_options("[s]", names).unwrap();
+        assert!(s.matches("S") && !s.matches("ß") && !s.matches("ẞ"));
     }
 
     #[test]

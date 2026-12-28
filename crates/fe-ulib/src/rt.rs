@@ -85,8 +85,15 @@ macro_rules! entry {
 pub fn run_host<T: Termination>(main: fn() -> T) -> i32 {
     crate::back::prepare_runtime();
     crate::exit::register();
-    let code = std::panic::catch_unwind(move || main().report()).unwrap_or(101);
-    crate::exit::finish(code)
+    match std::panic::catch_unwind(move || main().report()) {
+        Ok(code) => crate::exit::finish(code),
+        Err(_) => {
+            // As on Ferrite: a closed pipe does not change the code of a panic.
+            crate::io::stdio::flush_after_panic();
+            crate::exit::cleanup();
+            101
+        }
+    }
 }
 
 #[cfg(target_os = "none")]

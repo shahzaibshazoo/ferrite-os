@@ -41,6 +41,68 @@ pub(super) struct Program {
     pub(super) prefix: String,
     /// Every match starts at the start of the text.
     pub(super) anchored: bool,
+    /// What every match begins with, when that leaves something out.
+    pub(super) starts: Option<Starts>,
+}
+
+/// The first bytes that a match can have, so that a search can pass over all
+/// others without running the machine.
+#[derive(Debug)]
+pub(super) struct Starts {
+    ascii: [bool; 128],
+    /// A match may begin with a character beyond ASCII.
+    other: bool,
+}
+
+impl Starts {
+    /// Only lead bytes count beyond ASCII, so a search stops at a boundary.
+    pub(super) fn admits(&self, byte: u8) -> bool {
+        match self.ascii.get(usize::from(byte)) {
+            Some(&admitted) => admitted,
+            None => self.other && byte >= 0xC0,
+        }
+    }
+}
+
+/// Collects what the instructions reachable without reading can read. `None`
+/// when a match may be empty or begin with almost anything.
+fn starts(insts: &[Inst], classes: &[Arc<Class>]) -> Option<Starts> {
+    let mut out = Starts {
+        ascii: [false; 128],
+        other: false,
+    };
+    let mut seen = alloc::vec![false; insts.len()];
+    let mut work = alloc::vec![0];
+    while let Some(pc) = work.pop() {
+        if core::mem::replace(&mut seen[pc], true) {
+            continue;
+        }
+        match insts[pc] {
+            Inst::Jump(to) => work.push(to),
+            Inst::Split(first, second) => work.extend([first, second]),
+            Inst::EndRound { again, exit, .. } => work.extend([again, exit]),
+            // Taking an assertion to hold only lets too much through.
+            Inst::Save(_) | Inst::Assert(_) => work.push(pc + 1),
+            Inst::Char(c) => match out.ascii.get_mut(c as usize) {
+                Some(admitted) => *admitted = true,
+                None => out.other = true,
+            },
+            Inst::Folded(want) => {
+                for b in 0..128u8 {
+                    out.ascii[usize::from(b)] |= fold(char::from(b)) == want;
+                }
+                out.other = true;
+            }
+            Inst::Class(i) => {
+                for b in 0..128u8 {
+                    out.ascii[usize::from(b)] |= classes[i].matches(char::from(b));
+                }
+                out.other = true;
+            }
+            Inst::Any | Inst::AnyButNewline | Inst::Match => return None,
+        }
+    }
+    out.ascii.contains(&false).then_some(out)
 }
 
 /// Targets that are not known yet.
@@ -247,10 +309,12 @@ pub(super) fn compile(node: &Node) -> Result<Program, RegexError> {
     compiler.emit(Inst::Save(1))?;
     compiler.emit(Inst::Match)?;
     let (prefix, anchored) = leading(&compiler.insts);
+    let starts = starts(&compiler.insts, &compiler.classes);
     Ok(Program {
         insts: compiler.insts,
         classes: compiler.classes,
         prefix,
         anchored,
+        starts,
     })
 }

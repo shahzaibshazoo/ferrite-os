@@ -9,7 +9,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use miniz_oxide::deflate::core::CompressorOxide;
 use miniz_oxide::deflate::stream::deflate;
-use miniz_oxide::{DataFormat, MZFlush, MZStatus};
+use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 /// How hard [`encode_png`] works to make the file small. All settings are
 /// lossless.
@@ -103,6 +103,9 @@ impl Zlib {
             match r.status {
                 Ok(MZStatus::StreamEnd) => return Ok(()),
                 Ok(_) => {}
+                // Nothing left to do. This comes up when the output of the
+                // call before just filled the buffer.
+                Err(MZError::Buf) if flush != MZFlush::Finish && input.is_empty() => return Ok(()),
                 Err(_) => return Err(Error::InvalidArgument("compressor failed")),
             }
             let drained = r.bytes_written < self.buffer.len();
@@ -194,4 +197,42 @@ pub fn encode_png(image: &Image, compression: PngCompression) -> Result<Vec<u8>>
     }
     chunk(&mut out, b"IEND", &[])?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The compressor reports an error when it is asked to go on although there
+    /// is nothing left, which happens when its output just fills the buffer. A
+    /// tiny buffer makes that happen all the time.
+    #[test]
+    fn output_that_exactly_fills_the_buffer_is_not_an_error() {
+        // Noise, so that the compressor has many blocks to give out.
+        let mut seed = 0x2545_F491u32;
+        let data: Vec<u8> = (0..200_000)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed >> 24) as u8
+            })
+            .collect();
+        for size in [1, 2, 3, 7, 64] {
+            let mut compressor = Box::<CompressorOxide>::default();
+            compressor.set_format_and_level(DataFormat::Zlib, 5);
+            let mut zlib = Zlib {
+                compressor,
+                buffer: alloc::vec![0; size],
+                out: Vec::new(),
+            };
+            // One byte at a time, so that a block ends with the input used up.
+            for part in data.chunks(1) {
+                zlib.push(part, MZFlush::None).unwrap();
+            }
+            zlib.push(&[], MZFlush::Finish).unwrap();
+            let back = miniz_oxide::inflate::decompress_to_vec_zlib(&zlib.out).unwrap();
+            assert_eq!(back, data, "buffer of {size}");
+        }
+    }
 }

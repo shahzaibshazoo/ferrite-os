@@ -27,10 +27,8 @@ pub fn box_blur_opaque(surface: &mut Surface<'_>, area: Rect, radius: u32, passe
     let data = surface.pixels_mut();
     let size = 2 * radius as u32 + 1;
     // Multiplying by this and shifting by 24 divides by `size`.
-    // A sum is at most 255 * size, so the product and the rounding stay below
-    // 2^32 and the vector units can work on four pixels at once.
-    let reciprocal = ((1u32 << 24) + size / 2) / size;
-    let average = |sum: u32| (sum * reciprocal + (1 << 23)) >> 24;
+    let reciprocal = ((1u64 << 24) + u64::from(size) / 2) / u64::from(size);
+    let average = |sum: u32| ((u64::from(sum) * reciprocal + (1 << 23)) >> 24) as u32;
     // Red and blue share one register and green has the other. A sum of at
     // most 255 values of 255 fits 16 bits, so the two never touch.
     let split = |p: u32| (p & 0x00FF_00FF, (p >> 8) & 0xFF);

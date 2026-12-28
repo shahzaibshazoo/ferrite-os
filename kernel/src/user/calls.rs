@@ -3,6 +3,7 @@
 use super::{Identity, Process, exec, futex, info, memory, shm, signal, table};
 use crate::arch::trap::TrapFrame;
 use crate::file::{OpenFile, calls as file};
+use crate::mm::frame;
 use crate::mm::space::AddressSpace;
 use crate::sched::{self, Thread};
 use crate::sync::Sleep;
@@ -61,15 +62,24 @@ fn can_restart(number: usize, args: &[usize; 6]) -> bool {
     }
 }
 
+/// Calls that need no memory, or free some.
+fn gives_back(number: usize) -> bool {
+    use nr::*;
+    matches!(
+        number,
+        EXIT | THREAD_EXIT | MUNMAP | SHM_CLOSE | CLOSE | KILL | GETPID | GETTID | YIELD | CLOCK_GET
+    )
+}
+
 /// Entry from the trap handler, with interrupts enabled.
-pub fn system_call(frame: &mut TrapFrame) {
+pub fn system_call(regs: &mut TrapFrame) {
     let thread = sched::current();
     let Some(process) = thread.process() else {
         panic!("system call without a program")
     };
-    let number = frame.x[8] as usize;
+    let number = regs.x[8] as usize;
     let mut args = [0; 6];
-    for (a, x) in args.iter_mut().zip(frame.x) {
+    for (a, x) in args.iter_mut().zip(regs.x) {
         *a = x as usize;
     }
     let call = Call {
@@ -78,6 +88,9 @@ pub fn system_call(frame: &mut TrapFrame) {
         args,
     };
     signal::forget_old_note(&call);
+    if frame::is_short() && !gives_back(number) {
+        memory::make_room(process);
+    }
     let result = dispatch(number, &call);
     if result == Err(Errno::EINTR) {
         signal::forget_old_note(&call);
@@ -85,10 +98,10 @@ pub fn system_call(frame: &mut TrapFrame) {
     if result == Err(Errno::EINTR) && !thread.take_notified() && can_restart(number, &args) {
         // No signal for the program: it was stopped for a while or has to end. The registers still
         // hold the arguments, so going back to the instruction repeats the call.
-        frame.pc -= 4;
+        regs.pc -= 4;
         return;
     }
-    frame.x[0] = encode(result) as u64;
+    regs.x[0] = encode(result) as u64;
 }
 
 fn dispatch(number: usize, c: &Call) -> Result<usize> {

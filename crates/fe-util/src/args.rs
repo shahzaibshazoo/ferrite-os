@@ -326,6 +326,11 @@ impl Command {
                     {
                         return Err(ArgError::Version(format!("{} {version}", self.name)));
                     }
+                    if name == "help" || (name == "version" && self.version.is_some()) {
+                        return Err(
+                            self.error(format_args!("option '--{name}' does not take a value"))
+                        );
+                    }
                     return Err(self.unknown_long(name));
                 };
                 let value = match self.options[index].takes {
@@ -746,6 +751,14 @@ mod tests {
             "option '--all' does not take a value"
         );
         assert_eq!(message(&["--lines"]), "option '--lines' needs a value");
+        assert_eq!(
+            message(&["--help=all"]),
+            "option '--help' does not take a value"
+        );
+        assert_eq!(
+            message(&["--version=2"]),
+            "option '--version' does not take a value"
+        );
         assert_eq!(message(&["-n"]), "option '-n' needs a value");
         assert_eq!(message(&["-é"]), "unknown option '-é'");
         let e = parse(&["-n", "many"]).parsed::<u32>("lines").unwrap_err();

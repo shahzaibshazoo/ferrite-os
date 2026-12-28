@@ -35,6 +35,9 @@ struct Component {
     samples: Vec<u8>,
     /// Coefficients of a progressive image, 64 per block.
     coefs: Vec<i16>,
+    /// For each block, which AC coefficients are set, one bit for each
+    /// position in file order. Later scans only have to visit those.
+    nonzero: Vec<u64>,
     /// Quantization table, taken at the first scan of the component.
     quant: Option<[u16; 64]>,
     dc_pred: i32,
@@ -277,6 +280,7 @@ impl<'a> Decoder<'a> {
                 rows: 0,
                 samples: Vec::new(),
                 coefs: Vec::new(),
+                nonzero: Vec::new(),
                 quant: None,
                 dc_pred: 0,
                 dc_table: 0,
@@ -308,6 +312,7 @@ impl<'a> Decoder<'a> {
                 .vec(blocks.checked_mul(64).ok_or(Error::TooLarge)?, 128)?;
             if progressive {
                 c.coefs = self.budget.vec(blocks * 64, 0)?;
+                c.nonzero = self.budget.vec(blocks, 0)?;
             }
         }
         self.frame = Some(Frame {
@@ -498,7 +503,8 @@ impl<'a> Decoder<'a> {
                     }
                 }
                 0xE0 => self.jfif |= payload.starts_with(b"JFIF\0"),
-                0xE1 => {
+                // Only in front of the frame header, where `probe` looks too.
+                0xE1 if self.frame.is_none() => {
                     self.orientation = exif::orientation(payload).unwrap_or(self.orientation);
                 }
                 0xEE if payload.starts_with(b"Adobe") => {
@@ -576,6 +582,14 @@ impl<'a> Decoder<'a> {
         )?;
         if let Some(cut) = self.cut {
             clear_missing(&mut image, cut);
+        }
+        // Turning needs a second picture. What the picture was made from is no
+        // longer needed for that, and a large photograph would not fit.
+        drop(planes);
+        for c in frame.components {
+            self.budget.release::<u8>(c.samples.len());
+            self.budget.release::<i16>(c.coefs.len());
+            self.budget.release::<u64>(c.nonzero.len());
         }
         let image = image.oriented(self.orientation, &mut self.budget)?;
         Ok((image, self.truncated))
@@ -682,6 +696,7 @@ fn block_ac_first(
     scan: &Scan,
     eob_run: &mut u32,
     coefs: &mut [i16],
+    nonzero: &mut u64,
 ) -> Result<()> {
     if *eob_run > 0 {
         *eob_run -= 1;
@@ -703,7 +718,13 @@ fn block_ac_first(
                 return Err(Error::Damaged("coefficient index"));
             }
             let v = bits.receive_extend(size) << scan.low;
+            // Past the end of the data the reader makes up zero bits, which
+            // would read as a large value and show as a speck.
+            if bits.overrun() {
+                break;
+            }
             coefs[usize::from(ZIGZAG[k])] = clamp_i16(v) as i16;
+            *nonzero |= 1 << k;
             k += 1;
         }
     }
@@ -724,6 +745,7 @@ fn block_ac_refine(
     scan: &Scan,
     eob_run: &mut u32,
     coefs: &mut [i16],
+    nonzero: &mut u64,
 ) -> Result<()> {
     let bit = 1i16 << scan.low;
     let mut k = scan.start;
@@ -753,22 +775,31 @@ fn block_ac_refine(
                 }
                 k += 1;
             }
+            if bits.overrun() {
+                break;
+            }
             if new != 0 {
                 if k > scan.end {
                     return Err(Error::Damaged("coefficient index"));
                 }
                 coefs[usize::from(ZIGZAG[k])] = new;
+                *nonzero |= 1 << k;
             }
             k += 1;
         }
     }
     if *eob_run > 0 {
-        while k <= scan.end {
-            let c = &mut coefs[usize::from(ZIGZAG[k])];
-            if *c != 0 {
-                refine(bits, c, bit);
-            }
-            k += 1;
+        // Only coefficients that are set take a bit. A run can cover tens of
+        // thousands of blocks, so nothing else is looked at.
+        let mut rest = if k <= scan.end {
+            *nonzero & (u64::MAX << k) & (u64::MAX >> (63 - scan.end))
+        } else {
+            0
+        };
+        while rest != 0 {
+            let at = usize::from(ZIGZAG[rest.trailing_zeros() as usize]);
+            refine(bits, &mut coefs[at], bit);
+            rest &= rest - 1;
         }
         *eob_run -= 1;
     }
@@ -836,12 +867,16 @@ fn run_scan(
                         idct(&block, &mut c.samples[by * 8 * stride + bx * 8..], stride);
                     }
                 } else {
-                    let at = (by * c.stride + bx) * 64;
-                    let coefs = &mut c.coefs[at..at + 64];
+                    let block_at = by * c.stride + bx;
+                    let coefs = &mut c.coefs[block_at * 64..block_at * 64 + 64];
+                    let nonzero = &mut c.nonzero[block_at];
                     result = match (scan.start, scan.high) {
                         (0, 0) => match dc {
-                            Some(dc) => dc_value(bits, dc, &mut c.dc_pred)
-                                .map(|v| coefs[0] = clamp_i16(v << scan.low) as i16),
+                            Some(dc) => dc_value(bits, dc, &mut c.dc_pred).map(|v| {
+                                if !bits.overrun() {
+                                    coefs[0] = clamp_i16(v << scan.low) as i16;
+                                }
+                            }),
                             None => Err(Error::Damaged("missing table")),
                         },
                         (0, _) => {
@@ -852,9 +887,11 @@ fn run_scan(
                         }
                         (_, high) => match ac {
                             Some(ac) if high == 0 => {
-                                block_ac_first(bits, ac, scan, &mut eob_run, coefs)
+                                block_ac_first(bits, ac, scan, &mut eob_run, coefs, nonzero)
                             }
-                            Some(ac) => block_ac_refine(bits, ac, scan, &mut eob_run, coefs),
+                            Some(ac) => {
+                                block_ac_refine(bits, ac, scan, &mut eob_run, coefs, nonzero)
+                            }
                             None => Err(Error::Damaged("missing table")),
                         },
                     };
@@ -891,4 +928,59 @@ pub(crate) fn decode(data: &[u8], limits: &Limits) -> Result<(Image, bool)> {
     };
     decoder.run(limits)?;
     decoder.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where the data ends the reader goes on with zero bits. Nothing that was
+    /// built from them may be stored.
+    #[test]
+    fn a_cut_scan_stores_no_made_up_coefficients() {
+        // The code 0 means no zeros and then a value of eight bits.
+        let mut counts = [0; 16];
+        counts[0] = 1;
+        let table = Huffman::new(&counts, &[0x08]).unwrap();
+        let scan = Scan {
+            components: [0; 4],
+            count: 1,
+            start: 1,
+            end: 63,
+            high: 0,
+            low: 0,
+        };
+        // One byte holds the code and seven of the eight bits.
+        let data = [0x7F];
+        let mut bits = Bits::new(&data, 0);
+        let (mut eob_run, mut coefs, mut nonzero) = (0, [0i16; 64], 0);
+        let _ = block_ac_first(
+            &mut bits,
+            &table,
+            &scan,
+            &mut eob_run,
+            &mut coefs,
+            &mut nonzero,
+        );
+        assert!(bits.overrun());
+        assert_eq!((coefs, nonzero), ([0; 64], 0));
+
+        // The same for a later pass, where the code 0 brings a new value of
+        // one bit whose sign is missing.
+        let table = Huffman::new(&counts, &[0x01]).unwrap();
+        let scan = Scan { high: 1, ..scan };
+        let data = [0x7E];
+        let mut bits = Bits::new(&data, 0);
+        bits.get(7);
+        let _ = block_ac_refine(
+            &mut bits,
+            &table,
+            &scan,
+            &mut eob_run,
+            &mut coefs,
+            &mut nonzero,
+        );
+        assert!(bits.overrun());
+        assert_eq!((coefs, nonzero), ([0; 64], 0));
+    }
 }

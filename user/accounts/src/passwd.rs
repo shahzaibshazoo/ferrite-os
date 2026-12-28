@@ -1,0 +1,140 @@
+//! `passwd`: change a password.
+
+use fe_ulib::fs::File;
+use fe_ulib::prelude::*;
+use fe_users::{Error, PasswordState, Secret, Strength};
+use fe_util::args;
+
+use crate::auth;
+use crate::context::{Context, arguments};
+use crate::terminal::{self, Answer, Terminal};
+
+fn spec() -> args::Command {
+    args::Command::new("passwd")
+        .about("Change a password")
+        .flag('l', "lock", "Stop the password from working (root)")
+        .flag('u', "unlock", "Let a locked password work again (root)")
+        .flag(
+            None,
+            "stdin",
+            "Read the new password from standard input (root)",
+        )
+        .positional("USER", "Whose password, your own by default", 0, 1)
+}
+
+fn log(context: &Context, message: &str) {
+    if let Err(e) = context.db.log("passwd", message) {
+        eprintln!("passwd: cannot write the log: {e}");
+    }
+}
+
+fn line(answer: fe_ulib::Result<Answer>) -> Result<Secret, String> {
+    match answer {
+        Ok(Answer::Line(line)) => Ok(line),
+        Ok(_) => Err("nothing changed".into()),
+        Err(e) => Err(format!("cannot read the password: {e}")),
+    }
+}
+
+/// Ask for the old password, unless root is asking, and twice for the new one.
+fn interactive(context: &Context, name: &str) -> Result<Secret, String> {
+    let mut terminal =
+        Terminal::controlling().map_err(|_| "a terminal is needed to ask for the password")?;
+    if context.ruid != 0 {
+        let old = line(terminal.ask_secret("Current password: ", None))?;
+        match auth::check(context, name, &old) {
+            Ok(true) => {}
+            Ok(false) => {
+                log(context, &format!("wrong current password for {name}"));
+                auth::pause(context);
+                return Err("authentication failure".into());
+            }
+            Err(e) => return Err(auth::explain(e)),
+        }
+    }
+    let new = line(terminal.ask_secret("New password: ", None))?;
+    fe_users::check_new_password(&new).map_err(|e| e.to_string())?;
+    let weak = core::str::from_utf8(&new)
+        .is_ok_and(|p| fe_users::strength(p, name) == Strength::Weak);
+    if weak {
+        let _ = terminal.say("This password is easy to guess. A few unrelated words are better.\n");
+    }
+    let again = line(terminal.ask_secret("Retype new password: ", None))?;
+    if *again != *new {
+        return Err("the passwords do not match, nothing changed".into());
+    }
+    Ok(new)
+}
+
+fn change(context: &Context, args: &args::Matches) -> Result<&'static str, String> {
+    let caller = context.caller();
+    let name = match args.positional(0) {
+        Some(name) => name.to_string(),
+        None => match &caller {
+            Some(user) => user.name.clone(),
+            None => return Err(format!("user number {} has no account", context.ruid)),
+        },
+    };
+    let (lock, unlock, stdin) = (args.flag("lock"), args.flag("unlock"), args.flag("stdin"));
+    if context.ruid != 0 {
+        if caller.as_ref().is_none_or(|u| u.name != name) {
+            return Err("only root may change the password of somebody else".into());
+        }
+        if lock || unlock || stdin {
+            return Err("only root may use this option".into());
+        }
+    }
+    if !context.privileged {
+        return Err("must be owned by root and have the set-user-id bit".into());
+    }
+    let fail = |e: Error| format!("{name}: {e}");
+    if context.db.user(&name).map_err(fail)?.is_none() {
+        return Err(fail(Error::NoSuchUser));
+    }
+    let by = caller.map_or_else(|| context.ruid.to_string(), |u| u.name);
+
+    if lock {
+        context.db.lock_password(&name).map_err(fail)?;
+        log(context, &format!("password of {name} locked by {by}"));
+        return Ok("Password locked.");
+    }
+    if unlock {
+        context.db.unlock_password(&name).map_err(fail)?;
+        log(context, &format!("password of {name} unlocked by {by}"));
+        return match context.db.password_state(&name).map_err(fail)? {
+            PasswordState::Set => Ok("Password unlocked."),
+            _ => Ok("Unlocked, but no password is set yet."),
+        };
+    }
+    let new = if stdin {
+        let mut input = File::open("/dev/stdin").map_err(|e| format!("standard input: {e}"))?;
+        line(terminal::read_line(&mut input, None))?
+    } else {
+        interactive(context, &name)?
+    };
+    context.db.set_password(&name, &new).map_err(fail)?;
+    log(context, &format!("password of {name} changed by {by}"));
+    Ok("Password changed.")
+}
+
+/// Run `passwd`.
+pub fn main(context: &Context, args: &[String]) -> i32 {
+    let matches = match arguments(&spec(), args) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+    if matches.flag("lock") && matches.flag("unlock") {
+        eprintln!("{}", spec().error("--lock and --unlock exclude each other"));
+        return 2;
+    }
+    match change(context, &matches) {
+        Ok(done) => {
+            println!("{done}");
+            0
+        }
+        Err(message) => {
+            eprintln!("passwd: {message}");
+            1
+        }
+    }
+}

@@ -10,13 +10,16 @@
 //! dhcp = yes
 //! ```
 //!
-//! Comments, blank lines, order and spacing survive when a value is changed and
-//! the file is written back. Keys before the first `[section]` belong to the
-//! top level. When a key appears twice the last one counts.
+//! Comments, blank lines, order, spacing and the line endings survive when a
+//! value is changed and the file is written back. Keys before the first
+//! `[section]` belong to the top level. When a key appears twice the last one
+//! counts. Keys below a section line that is broken belong to no section, so
+//! that a typing mistake cannot change the settings of the section above.
 //!
 //! Reading never fails: a line that cannot be understood is kept as it is and
 //! listed by [`Config::errors`].
 
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
@@ -48,6 +51,8 @@ enum Kind {
     /// Blank or comment.
     Trivia,
     Section(String),
+    /// A section line that cannot be read. It ends the section before it.
+    BadSection(&'static str),
     Entry {
         key: String,
         value: String,
@@ -60,8 +65,11 @@ enum Kind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Line {
+    /// Without the line ending.
     raw: String,
     kind: Kind,
+    /// The line ends in a carriage return, as in files written on Windows.
+    cr: bool,
 }
 
 /// A configuration file held in memory.
@@ -149,14 +157,14 @@ fn parse_line(raw: &str, first: bool) -> Kind {
     }
     if let Some(rest) = trimmed.strip_prefix('[') {
         let Some((name, tail)) = rest.split_once(']') else {
-            return Kind::Invalid("section without a closing bracket");
+            return Kind::BadSection("section without a closing bracket");
         };
         let tail = tail.trim_start();
         if !tail.is_empty() && !tail.starts_with('#') {
-            return Kind::Invalid("text after a section name");
+            return Kind::BadSection("text after a section name");
         }
         if name.trim().is_empty() {
-            return Kind::Invalid("section without a name");
+            return Kind::BadSection("section without a name");
         }
         return Kind::Section(name.trim().to_string());
     }
@@ -197,7 +205,8 @@ fn parse_line(raw: &str, first: bool) -> Kind {
 fn check_key(key: &str) -> Result<(), ConfigError> {
     let bad = key.is_empty()
         || key.trim() != key
-        || key.starts_with(['#', '['])
+        // A byte order mark at the start of a file is not part of the key.
+        || key.starts_with(['#', '[', '\u{feff}'])
         || key.contains('=')
         || key.chars().any(char::is_control);
     if bad {
@@ -261,16 +270,20 @@ impl<'a> Section<'a> {
     /// Keys and values in the order of the file, repeats included.
     pub fn entries(&self) -> impl Iterator<Item = (&'a str, &'a str)> {
         let name = self.name;
-        let mut current = "";
+        let mut current = Some("");
         self.config
             .lines
             .iter()
             .filter_map(move |line| match &line.kind {
                 Kind::Section(s) => {
-                    current = s;
+                    current = Some(s);
                     None
                 }
-                Kind::Entry { key, value, .. } if current == name => {
+                Kind::BadSection(_) => {
+                    current = None;
+                    None
+                }
+                Kind::Entry { key, value, .. } if current == Some(name) => {
                     Some((key.as_str(), value.as_str()))
                 }
                 _ => None,
@@ -366,9 +379,15 @@ impl Config {
         } else {
             body.split('\n')
                 .enumerate()
-                .map(|(i, raw)| Line {
-                    kind: parse_line(raw, i == 0),
-                    raw: raw.to_string(),
+                .map(|(i, raw)| {
+                    let (raw, cr) = raw
+                        .strip_suffix('\r')
+                        .map_or((raw, false), |raw| (raw, true));
+                    Line {
+                        kind: parse_line(raw, i == 0),
+                        raw: raw.to_string(),
+                        cr,
+                    }
                 })
                 .collect()
         };
@@ -384,7 +403,7 @@ impl Config {
             .iter()
             .enumerate()
             .filter_map(|(i, line)| match line.kind {
-                Kind::Invalid(message) => Some(ConfigError {
+                Kind::Invalid(message) | Kind::BadSection(message) => Some(ConfigError {
                     line: i + 1,
                     message,
                 }),
@@ -395,15 +414,15 @@ impl Config {
 
     /// The names of the sections in order, each once.
     pub fn sections(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = Vec::new();
-        for line in &self.lines {
-            if let Kind::Section(name) = &line.kind
-                && !out.contains(&name.as_str())
-            {
-                out.push(name);
-            }
-        }
-        out
+        let mut seen = BTreeSet::new();
+        self.lines
+            .iter()
+            .filter_map(|line| match &line.kind {
+                Kind::Section(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .filter(|&name| seen.insert(name))
+            .collect()
     }
 
     /// The keys below `[name]`. The empty name is the top level.
@@ -451,14 +470,26 @@ impl Config {
             self.rewrite(*i, value);
             return Ok(());
         }
-        let entry = entry_line(key, value);
+        // New lines end like the first one does.
+        let cr = self.lines.first().is_some_and(|l| l.cr);
+        let entry = entry_line(key, value, cr);
         match self.insertion_point(section) {
-            Some(at) => self.lines.insert(at, entry),
+            Some(at) => {
+                // The line before may have been the last one, without an end.
+                if let Some(before) = at.checked_sub(1) {
+                    self.lines[before].cr |= cr;
+                }
+                self.lines.insert(at, entry);
+            }
             None => {
+                if let Some(last) = self.lines.last_mut() {
+                    last.cr |= cr;
+                }
                 if self.lines.last().is_some_and(|l| !l.raw.trim().is_empty()) {
                     self.lines.push(Line {
                         raw: String::new(),
                         kind: Kind::Trivia,
+                        cr,
                     });
                 }
                 let mut raw = String::from("[");
@@ -467,6 +498,7 @@ impl Config {
                 self.lines.push(Line {
                     raw,
                     kind: Kind::Section(section.to_string()),
+                    cr,
                 });
                 self.lines.push(entry);
                 self.final_newline = true;
@@ -490,12 +522,13 @@ impl Config {
     }
 
     fn matching(&self, section: &str, key: &str) -> Vec<usize> {
-        let mut current = "";
+        let mut current = Some("");
         let mut out = Vec::new();
         for (i, line) in self.lines.iter().enumerate() {
             match &line.kind {
-                Kind::Section(s) => current = s,
-                Kind::Entry { key: k, .. } if current == section && k == key => out.push(i),
+                Kind::Section(s) => current = Some(s.as_str()),
+                Kind::BadSection(_) => current = None,
+                Kind::Entry { key: k, .. } if current == Some(section) && k == key => out.push(i),
                 _ => {}
             }
         }
@@ -534,7 +567,7 @@ impl Config {
     /// The line number at which a new key of a section belongs, `None` when
     /// the section does not exist.
     fn insertion_point(&self, section: &str) -> Option<usize> {
-        let is_header = |l: &Line| matches!(l.kind, Kind::Section(_));
+        let is_header = |l: &Line| matches!(l.kind, Kind::Section(_) | Kind::BadSection(_));
         let start = if section.is_empty() {
             0
         } else {
@@ -567,7 +600,7 @@ impl Config {
     }
 }
 
-fn entry_line(key: &str, value: &str) -> Line {
+fn entry_line(key: &str, value: &str, cr: bool) -> Line {
     let mut raw = String::from(key);
     raw.push_str(" = ");
     let start = raw.len();
@@ -586,6 +619,7 @@ fn entry_line(key: &str, value: &str) -> Line {
             end,
         },
         raw,
+        cr,
     }
 }
 
@@ -594,6 +628,9 @@ impl fmt::Display for Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, line) in self.lines.iter().enumerate() {
             f.write_str(&line.raw)?;
+            if line.cr {
+                f.write_str("\r")?;
+            }
             if i + 1 < self.lines.len() || self.final_newline {
                 f.write_str("\n")?;
             }
@@ -773,6 +810,42 @@ enabled = sshd, netd ,, remoted
     }
 
     #[test]
+    fn windows_line_endings_are_kept() {
+        let mut c = Config::parse("k =\r\nz = 1\r\n[s]\r\nb = 2");
+        c.set("k", "v").unwrap();
+        c.set("n", "2").unwrap();
+        c.set_in("s", "c", "3").unwrap();
+        c.set_in("t", "d", "4").unwrap();
+        assert_eq!(
+            c.to_string(),
+            "k = v\r\nz = 1\r\nn = 2\r\n[s]\r\nb = 2\r\nc = 3\r\n\r\n[t]\r\nd = 4\r\n"
+        );
+        assert_eq!(Config::parse(&c.to_string()), c);
+    }
+
+    #[test]
+    fn keys_below_a_broken_section_line_belong_to_no_section() {
+        let text = "top = 0\n[a]\nx = 1\n[b\nx = 2\ny = 3\n[c]\nz = 4\n";
+        let mut c = Config::parse(text);
+        assert_eq!(c.section("a").get("x"), Some("1"));
+        assert_eq!(c.section("a").get("y"), None);
+        assert_eq!(c.get("x"), None);
+        assert_eq!(c.section("c").get("z"), Some("4"));
+        c.set_in("a", "y", "5").unwrap();
+        assert_eq!(c.to_string(), text.replace("x = 1\n", "x = 1\ny = 5\n"));
+        let mut c = Config::parse("[broken\nk = 1\n");
+        c.set("k", "2").unwrap();
+        assert_eq!(c.to_string(), "k = 2\n[broken\nk = 1\n");
+        assert_eq!(c.get("k"), Some("2"));
+    }
+
+    #[test]
+    fn many_sections_are_listed_quickly() {
+        let text: String = (0..50_000).map(|i| format!("[s{i}]\n[s0]\n")).collect();
+        assert_eq!(Config::parse(&text).sections().len(), 50_000);
+    }
+
+    #[test]
     fn bad_lines_are_reported() {
         let c = Config::parse("ok = 1\njunk\n[open\n[a] b\n= 2\n[]\n");
         let lines: Vec<usize> = c.errors().iter().map(|e| e.line).collect();
@@ -787,7 +860,7 @@ enabled = sshd, netd ,, remoted
     #[test]
     fn names_that_would_break_the_file_are_refused() {
         let mut c = Config::new();
-        for key in ["", " a", "a=b", "#a", "[a", "a\nb"] {
+        for key in ["", " a", "a=b", "#a", "[a", "a\nb", "\u{feff}a"] {
             assert!(c.set(key, "v").is_err(), "{key:?}");
         }
         for section in ["a]", "a\n", " a"] {

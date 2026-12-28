@@ -473,6 +473,10 @@ const UTC_NAMES: &[&str] = &[
     "Universal",
     "Etc/Zulu",
     "Zulu",
+    "Etc/GMT0",
+    "GMT0",
+    "Etc/Greenwich",
+    "Greenwich",
 ];
 
 /// A time zone.
@@ -502,9 +506,45 @@ fn table_index(name: &str) -> Option<usize> {
         .or_else(|| ZONES.iter().position(|(n, _)| n.eq_ignore_ascii_case(name)))
 }
 
+/// Zones east of Greenwich by their hours, with the POSIX sign in the name.
+const EAST: [&str; 14] = [
+    "Etc/GMT-1",
+    "Etc/GMT-2",
+    "Etc/GMT-3",
+    "Etc/GMT-4",
+    "Etc/GMT-5",
+    "Etc/GMT-6",
+    "Etc/GMT-7",
+    "Etc/GMT-8",
+    "Etc/GMT-9",
+    "Etc/GMT-10",
+    "Etc/GMT-11",
+    "Etc/GMT-12",
+    "Etc/GMT-13",
+    "Etc/GMT-14",
+];
+/// Zones west of Greenwich.
+const WEST: [&str; 12] = [
+    "Etc/GMT+1",
+    "Etc/GMT+2",
+    "Etc/GMT+3",
+    "Etc/GMT+4",
+    "Etc/GMT+5",
+    "Etc/GMT+6",
+    "Etc/GMT+7",
+    "Etc/GMT+8",
+    "Etc/GMT+9",
+    "Etc/GMT+10",
+    "Etc/GMT+11",
+    "Etc/GMT+12",
+];
+
 /// `Etc/GMT+5` is five hours behind UTC: these names use the POSIX sign.
 fn fixed_zone(name: &str) -> Option<TimeZone> {
-    let rest = name.strip_prefix("Etc/GMT")?;
+    let (head, rest) = name.split_at_checked("Etc/GMT".len())?;
+    if !head.eq_ignore_ascii_case("Etc/GMT") {
+        return None;
+    }
     let (sign, digits) = match rest.split_at_checked(1)? {
         ("+", d) => (-1, d),
         ("-", d) => (1, d),
@@ -513,26 +553,26 @@ fn fixed_zone(name: &str) -> Option<TimeZone> {
     if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let hours: i32 = digits.parse().ok()?;
-    let limit = if sign > 0 { 14 } else { 12 };
-    if hours > limit {
-        return None;
-    }
-    let shown = [
-        if sign > 0 { b'+' } else { b'-' },
-        b'0' + (hours / 10) as u8,
-        b'0' + (hours % 10) as u8,
-    ];
-    let abbreviation = if hours == 0 {
-        Abbreviation::new("GMT")?
+    let hours: usize = digits.parse().ok()?;
+    let names: &[&str] = if sign > 0 { &EAST } else { &WEST };
+    let (name, abbreviation) = if hours == 0 {
+        ("Etc/GMT", Abbreviation::new("GMT")?)
     } else {
-        Abbreviation::new(core::str::from_utf8(&shown).ok()?)?
+        let shown = [
+            if sign > 0 { b'+' } else { b'-' },
+            b'0' + (hours / 10) as u8,
+            b'0' + (hours % 10) as u8,
+        ];
+        (
+            *names.get(hours - 1)?,
+            Abbreviation::new(core::str::from_utf8(&shown).ok()?)?,
+        )
     };
     Some(TimeZone {
-        name: "",
+        name,
         rules: Rules {
             abbreviation,
-            offset: sign * hours * 3600,
+            offset: sign * hours as i32 * 3600,
             dst: None,
         },
         history: &[],
@@ -718,6 +758,16 @@ mod tests {
         assert_eq!(zone("Etc/GMT+5").utc_offset(0), -18_000);
         assert_eq!(zone("Etc/GMT-14").utc_offset(0), 50_400);
         assert_eq!(zone("Etc/GMT-5").offset_at(0).abbreviation.as_str(), "+05");
+        // The name of a zone found by name can be saved and looked up again.
+        assert_eq!(zone("etc/gmt+05").name(), "Etc/GMT+5");
+        assert_eq!(zone("Etc/GMT-14").name(), "Etc/GMT-14");
+        assert_eq!(zone("Etc/GMT+0").name(), "Etc/GMT");
+        assert_eq!(zone("Etc/GMT").name(), "UTC");
+        assert_eq!(zone("Etc/GMT0").utc_offset(0), 0);
+        for hours in 1..=14 {
+            let name = alloc::format!("Etc/GMT-{hours}");
+            assert_eq!(zone(&name).name(), name);
+        }
         for bad in [
             "",
             "Mars/Base",

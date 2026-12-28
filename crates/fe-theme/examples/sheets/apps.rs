@@ -25,7 +25,10 @@ pub fn sheets(kit: &mut Kit) -> Result<(), Box<dyn std::error::Error>> {
     let mut surface = Surface::new(14 * 60 + 8, 6 * 56);
     let mut canvas = surface.canvas();
     canvas.clear(light.colors.surface2);
-    canvas.fill_rect(Rect::new(0, 3 * 56, 14 * 60 + 8, 3 * 56), dark.colors.surface2);
+    canvas.fill_rect(
+        Rect::new(0, 3 * 56, 14 * 60 + 8, 3 * 56),
+        dark.colors.surface2,
+    );
     for (i, name) in names.iter().enumerate() {
         let x = i as i32 * 60 + 8;
         for theme_row in [0, 3 * 56] {

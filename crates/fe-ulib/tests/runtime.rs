@@ -79,6 +79,12 @@ fn child(mode: &str) -> i32 {
             }
             0
         }
+        // Panic with output waiting for a reader that has gone.
+        "panic-closed" => {
+            let _ = stdin().read_to_end(&mut Vec::new());
+            print!("never read");
+            panic!("deliberate")
+        }
         // Another thread is printing just as the program ends.
         "exit-while-printing" => {
             print!("not lost");
@@ -180,6 +186,18 @@ fn parent(program: &str) {
     let out = run(program, "order");
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout, b"first\nsecond\nthird\n");
+
+    let mut child = Command::new(program)
+        .arg("child:panic-closed")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("cannot run");
+    drop(child.stdout.take());
+    drop(child.stdin.take());
+    let status = child.wait().expect("cannot wait");
+    assert_eq!(status.code(), Some(101), "a panic stays a panic");
 
     let out = run(program, "exit-while-printing");
     assert_eq!(out.status.code(), Some(0));

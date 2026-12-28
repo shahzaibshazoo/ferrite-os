@@ -10,14 +10,14 @@ use crate::time::now_ns;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use fe_abi::Errno;
 
 const MS: u64 = 1_000_000;
 
 pub fn run() {
     crate::panic::set_wait(0);
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 16] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),
         ("device memory is aligned and uncached", device_memory),
@@ -27,11 +27,18 @@ pub fn run() {
         ("queues lose no wake-up", producer_consumer),
         ("waits end at the deadline and by interruption", wait_ends),
         ("busy threads share the cores fairly", fairness),
+        ("a thread that was alone gets its share later", lead),
+        ("short threads in a row get no more than others", chains),
+        ("sleeps end early or on time in any order", mixed_sleeps),
         ("threads give everything back", thread_churn),
         ("address spaces map, protect and copy", address_space),
+        ("content survives a time without access", no_access),
+        ("changes of the same addresses do not mix", layout_races),
     ];
     let mut n = 0;
-    for (name, f) in tests {
+    // `selftest=lock` runs only the tests with this word in the name.
+    let wanted = crate::boot_info().arg("selftest").unwrap_or("");
+    for (name, f) in tests.into_iter().filter(|(name, _)| name.contains(wanted)) {
         let start = now_ns();
         f();
         n += 1;
@@ -55,11 +62,15 @@ fn in_threads(count: usize, f: impl Fn(usize) + Send + Sync + 'static) {
         })
         .expect("memory for a thread");
     }
-    left.1
+    let done = left
+        .1
         .wait_until(Sleep::until(now_ns() + 30_000 * MS), || {
             left.0.load(Ordering::SeqCst) == 0
-        })
-        .expect("threads did not finish in 30 seconds");
+        });
+    if done.is_err() {
+        sched::dump();
+        panic!("threads did not finish in 30 seconds");
+    }
 }
 
 /// A simple source of varied numbers, good enough to mix up a test.
@@ -363,4 +374,188 @@ fn address_space() {
     }
     let after = frame::stats().1;
     assert!(after + 8 >= before, "{before} pages before, {after} after");
+}
+
+/// Keeps a core busy for a time.
+fn burn(ns: u64) {
+    let end = now_ns() + ns;
+    while now_ns() < end {
+        core::hint::spin_loop();
+    }
+}
+
+/// Busy threads that run until the flag is set.
+fn hogs(count: usize, nice: i32, stop: &Arc<AtomicBool>) -> Vec<Arc<Thread>> {
+    (0..count)
+        .map(|_| {
+            let stop = stop.clone();
+            let t = sched::spawn("[hog]", Class::Fair, move || {
+                while !stop.load(Ordering::Relaxed) {
+                    core::hint::spin_loop();
+                }
+            })
+            .expect("memory for a thread");
+            sched::set_nice(&t, nice);
+            t
+        })
+        .collect()
+}
+
+fn run_time(threads: &[Arc<Thread>]) -> u64 {
+    threads
+        .iter()
+        .map(|t| t.cpu_ns.load(Ordering::Relaxed))
+        .sum::<u64>()
+        / MS
+}
+
+fn lead() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let nice = hogs(1, 10, &stop);
+    let normal = hogs(1, 0, &stop);
+    sched::sleep_ns(800 * MS);
+    let alone = run_time(&nice);
+    let more = hogs(6, 0, &stop);
+    sched::sleep_ns(1000 * MS);
+    let together = run_time(&nice) - alone;
+    let others = run_time(&normal) + run_time(&more);
+    stop.store(true, Ordering::Relaxed);
+    sched::sleep_ns(20 * MS);
+    info!("selftest: nice thread {alone} ms alone, then {together} ms, the others {others} ms");
+    assert!(together >= 15, "starved: {together} ms in a second");
+}
+
+/// Each thread works a little, starts the next one and ends.
+fn link(work: u64, stop: Arc<AtomicBool>, made: Arc<AtomicUsize>) {
+    burn(work);
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    made.fetch_add(1, Ordering::Relaxed);
+    let next = made.clone();
+    let _ = sched::spawn("[link]", Class::Fair, move || link(work, stop, next));
+}
+
+fn chains() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let made = Arc::new(AtomicUsize::new(0));
+    let cores = smp::online_count();
+    let long = hogs(cores, 0, &stop);
+    for _ in 0..cores {
+        let (stop, made) = (stop.clone(), made.clone());
+        sched::spawn("[link]", Class::Fair, move || link(MS / 5, stop, made))
+            .expect("memory for a thread");
+    }
+    sched::sleep_ns(1000 * MS);
+    let got = run_time(&long);
+    let made = made.load(Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    sched::sleep_ns(50 * MS);
+    let all = cores as u64 * 1000;
+    info!("selftest: long threads got {got} of {all} ms next to {made} short ones");
+    assert!(got * 3 > all, "short threads take over: {got} of {all} ms");
+}
+
+fn mixed_sleeps() {
+    let q = Arc::new(WaitQueue::new());
+    let early = Arc::new(AtomicUsize::new(0));
+    let (waker, count) = (q.clone(), early.clone());
+    in_threads(121, move |i| {
+        if i == 120 {
+            for _ in 0..60 {
+                sched::sleep_ns(MS);
+                waker.wake_one();
+            }
+            return;
+        }
+        let mut seed = 0x51F0_9A77 + i as u64;
+        for _ in 0..5 {
+            let ns = random(&mut seed) % (30 * MS);
+            let start = now_ns();
+            let mut looks = 0;
+            let r = q.wait_until(Sleep::until(start + ns), || {
+                looks += 1;
+                looks > 1 && now_ns() < start + ns
+            });
+            if r.is_ok() {
+                count.fetch_add(1, Ordering::Relaxed);
+            } else {
+                assert!(now_ns() >= start + ns);
+                assert!(now_ns() < start + ns + 200 * MS, "much too late");
+            }
+        }
+    });
+    assert!(early.load(Ordering::Relaxed) > 0);
+}
+
+fn no_access() {
+    let rw = Some(Prot {
+        write: true,
+        exec: false,
+    });
+    let s = AddressSpace::new().expect("an address space");
+    let shared = SharedMemory::new(8192).expect("shared memory");
+    for backing in [Backing::Anonymous, Backing::Shared(shared)] {
+        let a = s.map(None, 8192, rw, backing).expect("memory");
+        s.write(a + 4090, b"still here").expect("write");
+        let mut buf = [0; 10];
+        s.protect(a, 8192, None).expect("protect");
+        assert_eq!(s.read(a + 4090, &mut buf), Err(Errno::EFAULT));
+        assert_eq!(s.fault(a, Access::Read), Err(Errno::EFAULT));
+        s.protect(a, 8192, rw).expect("protect");
+        s.read(a + 4090, &mut buf).expect("read");
+        assert_eq!(&buf, b"still here");
+        s.write(a, b"and usable").expect("write");
+    }
+}
+
+/// Several threads map, protect and unmap overlapping ranges. Nothing may be lost or stay behind.
+fn layout_races() {
+    let before = frame::stats().1;
+    let s = AddressSpace::new().expect("an address space");
+    let rw = Some(Prot {
+        write: true,
+        exec: false,
+    });
+    let base = s
+        .map(None, 4 << 20, rw, Backing::Anonymous)
+        .expect("memory");
+    let shared = SharedMemory::new(16 * PAGE_SIZE).expect("shared memory");
+    let end = now_ns() + 700 * MS;
+    let (space, object) = (s.clone(), shared.clone());
+    in_threads(6, move |i| {
+        let mut seed = 0xACE1_0000 + i as u64;
+        while now_ns() < end {
+            let at = base + (random(&mut seed) as usize % 960) * PAGE_SIZE;
+            let len = (1 + random(&mut seed) as usize % 64) * PAGE_SIZE;
+            match random(&mut seed) % 6 {
+                0 => {
+                    let _ = space.unmap(at, len);
+                }
+                1 => {
+                    let _ = space.protect(at, len, rw);
+                }
+                2 => {
+                    let _ = space.protect(at, len, None);
+                }
+                3 => {
+                    let _ = space.map(Some(at), len, rw, Backing::Anonymous);
+                }
+                4 => {
+                    let backing = Backing::Shared(object.clone());
+                    let _ = space.map(Some(at), 16 * PAGE_SIZE, rw, backing);
+                }
+                _ => {
+                    let _ = space.write(at, &[i as u8; 5000]);
+                }
+            }
+        }
+    });
+    s.clear();
+    assert_eq!(s.shared_bytes(), 0);
+    assert_eq!(Arc::strong_count(&shared), 1, "an area keeps the object");
+    drop((s, shared));
+    sched::sleep_ns(20 * MS);
+    let after = frame::stats().1;
+    assert!(after + 16 >= before, "{before} pages before, {after} after");
 }

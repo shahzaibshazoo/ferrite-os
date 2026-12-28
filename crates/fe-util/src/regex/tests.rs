@@ -336,3 +336,34 @@ fn escaping() {
     let special = r"a.b*c+d?e(f)g|h[i]j{k}l^m$n\o-p";
     assert!(re(&escape(special)).is_full_match(special));
 }
+
+#[test]
+fn ignoring_case_keeps_the_sharp_s_apart_from_s() {
+    for p in ["(?i)ß", "(?i)ẞ", "(?i)[ß]"] {
+        is(p, "sSß", "ß");
+        is(p, "sSẞ", "ẞ");
+    }
+    not("(?i)s", "ßẞ");
+    not("(?i)[s]", "ßẞ");
+    not("(?i)ﬁ", "f");
+    is("(?i)s", "ſ", "ſ");
+}
+
+#[test]
+fn skipping_to_a_possible_start_misses_nothing() {
+    let filler = "é 漢 xyz ".repeat(50);
+    for (pattern, found) in [
+        ("error|warn", "warn"),
+        (r"\d+-\d+", "10-12"),
+        ("(?i)Error", "eRRoR"),
+        ("[äq]1", "ä1"),
+        ("ü|q", "ü"),
+        (r"\b(?:q|Q)uit\b", "Quit"),
+        (r"(?:^|\s)@\w+", " @joe"),
+    ] {
+        let text = format!("{filler}{found}");
+        let m = re(pattern).find(&text).map(|m| m.as_str());
+        assert_eq!(m, Some(found), "{pattern}");
+        assert!(re(pattern).find(&filler).is_none(), "{pattern}");
+    }
+}

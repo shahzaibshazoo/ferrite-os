@@ -314,6 +314,26 @@ pub(crate) fn outline(lines: &Polylines, pen: Pen, raster: &mut Rasterizer) {
     }
 }
 
+/// On a closed outline the dash that ends at the start point and the one that
+/// begins there are the same dash. `first` is the first piece of the outline,
+/// the last piece ends where it begins.
+fn join_ends(out: &mut Polylines, first: usize) {
+    if out.parts.len() == first + 1 {
+        // Never cut, so the outline stays closed.
+        if let Some(whole) = out.parts.pop() {
+            out.finish(whole.start, true);
+        }
+    } else if out.parts.len() > first + 1 {
+        let head = out.parts.remove(first);
+        out.points
+            .extend_from_within((head.start + 1).min(head.end)..head.end);
+        let end = out.points.len();
+        if let Some(tail) = out.parts.last_mut() {
+            tail.end = end;
+        }
+    }
+}
+
 /// Cuts lines into dashes. Returns false when the pattern means a solid line or
 /// would produce an unreasonable number of pieces, `out` is then unused.
 pub(crate) fn dash(lines: &Polylines, pattern: &[f32], offset: f32, out: &mut Polylines) -> bool {
@@ -371,6 +391,8 @@ pub(crate) fn dash(lines: &Polylines, pattern: &[f32], offset: f32, out: &mut Po
             rest = item(index);
         }
         rest = (rest - left).max(0.0);
+        let pieces = out.parts.len();
+        let starts_on = index % 2 == 0;
         if line.len() == 1 {
             if index % 2 == 0 {
                 let start = out.points.len();
@@ -410,6 +432,9 @@ pub(crate) fn dash(lines: &Polylines, pattern: &[f32], offset: f32, out: &mut Po
         }
         if index % 2 == 0 && out.points.len() > start {
             out.finish(start, false);
+            if part.closed && starts_on {
+                join_ends(out, pieces);
+            }
         }
     }
     true

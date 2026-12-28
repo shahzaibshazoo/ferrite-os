@@ -76,6 +76,12 @@ fn child(role: &str) -> i32 {
             print!("kept");
             panic!("deliberate")
         }
+        // Panic with output waiting for a reader that has gone.
+        "panic-closed" => {
+            let _ = io::stdin().read_to_end(&mut Vec::new());
+            print!("never read");
+            panic!("deliberate")
+        }
         "shout" => {
             let threads: Vec<_> = (0..8)
                 .map(|_| thread::spawn(|| (0..200).for_each(|_| println!("{LINE}"))))
@@ -347,7 +353,16 @@ fn streams(program: &str) -> Result<()> {
     let mut out = child.stdout.take().ok_or(Errno::EBADF)?;
     out.read_exact(&mut [0; 4000])?;
     drop(out);
-    require(child.wait()?.code() == Some(141))
+    require(child.wait()?.code() == Some(141))?;
+    let mut child = Command::new(program)
+        .arg("panic-closed")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    drop(child.stdout.take());
+    drop(child.stdin.take());
+    require(child.wait()?.code() == Some(101))
 }
 
 fn time(_: &str) -> Result<()> {
@@ -489,8 +504,7 @@ fn screen(_: &str) -> Result<()> {
             let pixels = screen.map()?;
             require(pixels.len() as u64 * 4 == info.size)?;
             // Read and write back, so that nothing on the screen changes.
-            let first = pixels[0];
-            pixels[0] = first;
+            pixels[0] = core::hint::black_box(pixels[0]);
             let all = Rect {
                 x: 0,
                 y: 0,

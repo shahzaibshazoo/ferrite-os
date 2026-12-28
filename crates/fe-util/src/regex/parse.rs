@@ -107,11 +107,22 @@ pub(super) struct Class {
 }
 
 pub(super) fn lower(c: char) -> char {
+    // Only the capital I with a dot becomes two characters, and the first one
+    // is its partner.
     c.to_lowercase().next().unwrap_or(c)
 }
 
 fn upper(c: char) -> char {
-    c.to_uppercase().next().unwrap_or(c)
+    // A character such as the German sharp s becomes "SS". Taking the first
+    // one would make it equal to a plain s.
+    if c == 'ß' {
+        return 'ẞ';
+    }
+    let mut mapped = c.to_uppercase();
+    match (mapped.next(), mapped.next()) {
+        (Some(one), None) => one,
+        _ => c,
+    }
 }
 
 /// The form in which two characters are equal without regard to case.

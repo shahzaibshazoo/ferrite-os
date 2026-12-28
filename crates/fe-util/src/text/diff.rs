@@ -1,10 +1,11 @@
 //! Differences between two sequences, by the algorithm of Eugene Myers, and
 //! the unified format that `patch` reads.
 //!
-//! The result is the smallest possible one unless the two sides differ in many
-//! thousands of places. Past that point the search gives up on minimality so
-//! that it always finishes quickly. Memory grows with the length of the input
-//! only.
+//! The result is the smallest possible one for two sides that differ in up to
+//! a few hundred places, and in a few thousand when together they are shorter
+//! than some ten thousand items. Past that point the search gives up on
+//! minimality, so that the time grows about as the length of the input does.
+//! Memory grows with the length of the input only.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -13,8 +14,13 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 use core::ops::Range;
 
-/// Edits after which one search settles for the best path so far.
-const COST_LIMIT: isize = 2048;
+/// Edits from each end after which one search settles for the best path so
+/// far. The time is about the length of the input times this, so long input
+/// gets less of it.
+fn cost_limit(length: usize) -> isize {
+    const WORK: usize = 1 << 26;
+    (WORK / length.max(1)).clamp(256, 2048) as isize
+}
 
 /// What happened to a stretch of items.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,12 +67,12 @@ fn advance(v: &[isize], at: usize, k: isize, d: isize, n: isize, m: isize) -> is
 
 /// A point on a shortest path, about half way. Both sides are non empty and
 /// differ at both ends, so the point cuts the problem into two smaller ones.
-fn middle<T: PartialEq>(a: &[T], b: &[T]) -> (usize, usize) {
+fn middle<T: PartialEq>(a: &[T], b: &[T], limit: isize) -> (usize, usize) {
     let n = a.len() as isize;
     let m = b.len() as isize;
     let delta = n - m;
     let odd = delta & 1 != 0;
-    let max = ((n + m + 1) / 2).min(COST_LIMIT);
+    let max = ((n + m + 1) / 2).min(limit);
     let zero = max + 1;
     let mut forward = vec![NONE; (2 * max + 3) as usize];
     let mut backward = vec![NONE; (2 * max + 3) as usize];
@@ -123,28 +129,50 @@ fn middle<T: PartialEq>(a: &[T], b: &[T]) -> (usize, usize) {
     (best.0 as usize, best.1 as usize)
 }
 
-/// Appends the pairs of equal items, in order.
-fn matches<T: PartialEq>(a: &[T], b: &[T], at: (usize, usize), out: &mut Vec<(usize, usize)>) {
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    out.extend((0..prefix).map(|i| (at.0 + i, at.1 + i)));
-    let (a, b) = (&a[prefix..], &b[prefix..]);
-    let at = (at.0 + prefix, at.1 + prefix);
-    let suffix = a
-        .iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    let (core_a, core_b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
-    if !core_a.is_empty() && !core_b.is_empty() {
-        let (x, y) = middle(core_a, core_b);
-        // A cut at a corner would not make the problem smaller.
-        if (x, y) != (0, 0) && (x, y) != (core_a.len(), core_b.len()) {
-            matches(&core_a[..x], &core_b[..y], at, out);
-            matches(&core_a[x..], &core_b[y..], (at.0 + x, at.1 + y), out);
+/// A part of the problem that is still to be done.
+enum Work {
+    /// Compare these stretches of the two sides.
+    Compare(Range<usize>, Range<usize>),
+    /// This many equal items start here.
+    Same(usize, usize, usize),
+}
+
+/// Appends the pairs of equal items, in order. The parts to do are kept in a
+/// list, because a long input has too many of them for the call stack.
+fn matches<T: PartialEq>(a: &[T], b: &[T], limit: isize, out: &mut Vec<(usize, usize)>) {
+    let mut work = vec![Work::Compare(0..a.len(), 0..b.len())];
+    while let Some(next) = work.pop() {
+        let (old, new) = match next {
+            Work::Compare(old, new) => (old, new),
+            Work::Same(x, y, count) => {
+                out.extend((0..count).map(|i| (x + i, y + i)));
+                continue;
+            }
+        };
+        let (at_a, at_b) = (old.start, new.start);
+        let (a, b) = (&a[old], &b[new]);
+        let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        out.extend((0..prefix).map(|i| (at_a + i, at_b + i)));
+        let (a, b) = (&a[prefix..], &b[prefix..]);
+        let (at_a, at_b) = (at_a + prefix, at_b + prefix);
+        let suffix = a
+            .iter()
+            .rev()
+            .zip(b.iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+        // The list is read from its end, so what comes last goes in first.
+        work.push(Work::Same(at_a + a.len(), at_b + b.len(), suffix));
+        if !a.is_empty() && !b.is_empty() {
+            let (x, y) = middle(a, b, limit);
+            // A cut at a corner would not make the problem smaller.
+            if (x, y) != (0, 0) && (x, y) != (a.len(), b.len()) {
+                work.push(Work::Compare(at_a + x..at_a + a.len(), at_b + y..at_b + b.len()));
+                work.push(Work::Compare(at_a..at_a + x, at_b..at_b + y));
+            }
         }
     }
-    out.extend((0..suffix).map(|i| (at.0 + core_a.len() + i, at.1 + core_b.len() + i)));
 }
 
 fn changes(pairs: &[(usize, usize)], old_len: usize, new_len: usize) -> Vec<Change> {
@@ -209,7 +237,8 @@ pub fn diff<T: Ord>(old: &[T], new: &[T]) -> Vec<Change> {
     let short_b: Vec<usize> = kept_b.iter().map(|&i| b[i]).collect();
 
     let mut pairs = Vec::new();
-    matches(&short_a, &short_b, (0, 0), &mut pairs);
+    let limit = cost_limit(short_a.len() + short_b.len());
+    matches(&short_a, &short_b, limit, &mut pairs);
     for pair in &mut pairs {
         *pair = (kept_a[pair.0], kept_b[pair.1]);
     }
@@ -378,6 +407,22 @@ mod tests {
         let a: Vec<u8> = vec![1; 50_000];
         let b: Vec<u8> = vec![2; 50_000];
         assert_eq!(check(&a, &b), 100_000);
+    }
+
+    #[test]
+    fn long_shuffled_input_needs_little_stack() {
+        let mut state = 99;
+        let mut side = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| (random(&mut state) % 200) as u8)
+                .collect()
+        };
+        let (a, b) = (side(150_000), side(150_000));
+        let small = std::thread::Builder::new().stack_size(64 * 1024);
+        let worker = small.spawn(move || check(&a, &b)).unwrap();
+        assert!(worker.join().unwrap() < 300_000);
+        assert_eq!(cost_limit(100), 2048);
+        assert_eq!(cost_limit(usize::MAX), 256);
     }
 
     #[test]

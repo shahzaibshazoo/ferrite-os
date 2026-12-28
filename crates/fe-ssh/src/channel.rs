@@ -183,8 +183,8 @@ impl Server {
     }
 
     /// How many bytes [`Server::send_data`] would accept right now. It is 0
-    /// during a key exchange, when the client's window is full and while the
-    /// output has not been taken, so check again after each input and write.
+    /// during a key exchange, when the client's window is full and while 1 MiB
+    /// of output is waiting, so check again after each input and write.
     pub fn send_space(&self, channel: ChannelId) -> usize {
         match self.connection.channels.get(&channel.0) {
             // A client that takes no bytes per message can be sent nothing.

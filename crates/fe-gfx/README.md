@@ -70,6 +70,8 @@ the pixel position of a logical point and render glyphs at the size times
 
 - Surfaces and images are at most 16384 pixels wide and high.
 - Device coordinates are limited to plus or minus 10 million.
+- A single path flattens into about half a million points at most. Curves beyond
+  that become straight lines.
 - Shadows blur at most 128 pixels and round at most 256. `box_blur_opaque`
   has a radius of at most 127.
 - Shrinking uses 8 bit weights, so beyond 256 to 1 some source pixels are not

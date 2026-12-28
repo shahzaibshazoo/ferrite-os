@@ -3,7 +3,7 @@
 //! The kernel table is built once at boot and never changes. Each program has a table of its own.
 
 use super::{PAGE_SIZE, frame, phys_to_virt, virt_to_phys};
-use crate::arch::{dsb_ish, install_kernel_table, isb, write_reg};
+use crate::arch::{dmb_ishst, dsb_ish, flush_own_tlb, install_kernel_table, isb, write_reg};
 use crate::boot::Region;
 use crate::sync::SpinLock;
 use core::arch::asm;
@@ -108,12 +108,19 @@ impl KernelMap {
         dsb_ish();
         // SAFETY: the new table maps the kernel at the same addresses. Interrupts are masked during boot.
         unsafe { install_kernel_table(virt_to_phys(&raw const KERNEL_L1 as usize)) };
-        use_empty_user_table();
+        leave_boot_table();
     }
 }
 
 fn empty_table() -> u64 {
     virt_to_phys(&raw const EMPTY_L1 as usize)
+}
+
+/// Leaves the table that the boot code used for the lower half. Its entries are valid for every address
+/// space, so the core must forget them before the first program runs.
+pub fn leave_boot_table() {
+    use_empty_user_table();
+    flush_own_tlb();
 }
 
 /// Leaves the lower half without any mapping, for kernel threads.
@@ -149,7 +156,6 @@ pub enum Kind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mapping {
     pub phys: u64,
-    pub prot: Prot,
     pub owned: bool,
 }
 
@@ -184,6 +190,8 @@ fn take_asid() -> Option<u16> {
 pub struct UserTable {
     root: u64,
     asid: u16,
+    /// Pages used by the table itself.
+    pages: usize,
     /// Lowest and highest address, exclusive, that cores may remember a wrong entry for.
     stale: (usize, usize),
 }
@@ -197,40 +205,42 @@ fn entries(table: u64) -> &'static Table {
     unsafe { &*(phys_to_virt(table) as *const Table) }
 }
 
-fn page_entry(phys: u64, prot: Prot, kind: Kind) -> u64 {
-    let mut e = phys | VALID | TABLE | USER | SHARED | ACCESSED | NOT_GLOBAL | NO_EXEC_KERNEL;
-    if !prot.write {
-        e |= READ_ONLY;
+/// Without access the page stays in the table, but programs cannot reach it.
+fn rights(prot: Option<Prot>) -> u64 {
+    match prot {
+        None => READ_ONLY | NO_EXEC_USER,
+        Some(p) => {
+            USER | if p.write { 0 } else { READ_ONLY } | if p.exec { 0 } else { NO_EXEC_USER }
+        }
     }
-    if !prot.exec {
-        e |= NO_EXEC_USER;
-    }
-    match kind {
-        Kind::Owned => e |= OWNED,
-        Kind::Borrowed => {}
-        Kind::BorrowedUncached => e |= UNCACHED,
-    }
-    e
+}
+
+fn page_entry(phys: u64, prot: Option<Prot>, kind: Kind) -> u64 {
+    let common = VALID | TABLE | SHARED | ACCESSED | NOT_GLOBAL | NO_EXEC_KERNEL;
+    phys | common
+        | rights(prot)
+        | match kind {
+            Kind::Owned => OWNED,
+            Kind::Borrowed => 0,
+            Kind::BorrowedUncached => UNCACHED,
+        }
 }
 
 fn describe(entry: u64) -> Option<Mapping> {
     (entry & VALID != 0).then_some(Mapping {
         phys: entry & ADDRESS,
-        prot: Prot {
-            write: entry & READ_ONLY == 0,
-            exec: entry & NO_EXEC_USER == 0,
-        },
         owned: entry & OWNED != 0,
     })
 }
 
 impl UserTable {
     pub fn new() -> Option<UserTable> {
-        let root = frame::alloc_zeroed()?;
+        let root = frame::alloc_user()?;
         match take_asid() {
             Some(asid) => Some(UserTable {
                 root,
                 asid,
+                pages: 1,
                 stale: NOTHING_STALE,
             }),
             None => {
@@ -244,6 +254,10 @@ impl UserTable {
     /// Value for the translation table register.
     pub fn ttbr(&self) -> u64 {
         self.root | (self.asid as u64) << 48
+    }
+
+    pub fn pages(&self) -> usize {
+        self.pages
     }
 
     fn entry(&self, va: usize) -> Option<&'static AtomicU64> {
@@ -264,7 +278,8 @@ impl UserTable {
             let e = &entries(table).0[(va >> shift) & 511];
             let old = e.load(Ordering::Relaxed);
             table = if old & VALID == 0 {
-                let new = frame::alloc_zeroed()?;
+                let new = frame::alloc_user()?;
+                self.pages += 1;
                 // The table must read as empty before the hardware can find it.
                 dsb_ish();
                 e.store(new | VALID | TABLE, Ordering::Release);
@@ -279,11 +294,13 @@ impl UserTable {
     /// Maps one page that was not mapped before. Returns false without memory for tables.
     /// Call [`UserTable::publish`] after the last page.
     #[must_use]
-    pub fn map(&mut self, va: usize, phys: u64, prot: Prot, kind: Kind) -> bool {
+    pub fn map(&mut self, va: usize, phys: u64, prot: Option<Prot>, kind: Kind) -> bool {
         let Some(e) = self.entry_or_create(va) else {
             return false;
         };
         debug_assert!(e.load(Ordering::Relaxed) & VALID == 0);
+        // Another core may find the entry at once. It must not see what the page contained before.
+        dmb_ishst();
         e.store(page_entry(phys, prot, kind), Ordering::Relaxed);
         true
     }
@@ -309,17 +326,12 @@ impl UserTable {
         self.stale = (self.stale.0.min(va), self.stale.1.max(va + PAGE_SIZE));
     }
 
-    pub fn protect(&mut self, va: usize, prot: Prot) {
+    /// Changes the rights of a page that exists.
+    pub fn protect(&mut self, va: usize, prot: Option<Prot>) {
         if let Some(e) = self.entry(va) {
             let old = e.load(Ordering::Relaxed);
             if old & VALID != 0 {
-                let mut new = old & !(READ_ONLY | NO_EXEC_USER);
-                if !prot.write {
-                    new |= READ_ONLY;
-                }
-                if !prot.exec {
-                    new |= NO_EXEC_USER;
-                }
+                let new = old & !(USER | READ_ONLY | NO_EXEC_USER) | rights(prot);
                 e.store(new, Ordering::Relaxed);
                 self.changed(va);
             }

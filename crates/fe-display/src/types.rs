@@ -4,9 +4,7 @@ use fe_ulib::prelude::*;
 use fe_ulib::{Errno, Result};
 
 use crate::wire::{Reader, Writer};
-use crate::{
-    MAX_APP_ID, MAX_BODY, MAX_ICON, MAX_NAME, MAX_PATH, MAX_SIDE, MAX_TITLE,
-};
+use crate::{MAX_APP_ID, MAX_BODY, MAX_ICON, MAX_NAME, MAX_PATH, MAX_SIDE, MAX_TITLE};
 
 /// A window, as its client numbers it. Never 0.
 pub type WindowId = u32;

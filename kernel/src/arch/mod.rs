@@ -95,6 +95,21 @@ pub fn dsb_ish() {
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
 }
 
+/// Orders earlier writes to memory before later ones, for the other cores and their table walks.
+#[inline]
+pub fn dmb_ishst() {
+    // SAFETY: a barrier.
+    unsafe { asm!("dmb ishst", options(nostack, preserves_flags)) };
+}
+
+/// Makes this core forget all address translations.
+pub fn flush_own_tlb() {
+    // SAFETY: translations are found again in the tables.
+    unsafe {
+        asm!("dsb nshst", "tlbi vmalle1", "dsb nsh", "isb", options(nostack, preserves_flags))
+    };
+}
+
 /// Orders writes to memory before a following register write that starts a device.
 #[inline]
 pub fn dsb_st() {

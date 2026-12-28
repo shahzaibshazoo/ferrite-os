@@ -76,16 +76,17 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
             }
             trb::PORT_STATUS_CHANGE => {
                 let port = (e.param >> 24) as u8;
-                if let Some(p) = port.checked_sub(1).and_then(|i| st.ports.get_mut(i as usize)) {
+                if let Some(p) = port
+                    .checked_sub(1)
+                    .and_then(|i| st.ports.get_mut(i as usize))
+                {
                     p.changed = true;
                     st.event_count += 1;
                     st.wake_event = true;
                 }
             }
-            trb::HOST_CONTROLLER_EVENT => {
-                if (e.status >> 24) as u16 == code::EVENT_RING_FULL {
-                    st.log_overflow = true;
-                }
+            trb::HOST_CONTROLLER_EVENT if (e.status >> 24) as u16 == code::EVENT_RING_FULL => {
+                st.log_overflow = true;
             }
             _ => {}
         }

@@ -64,10 +64,9 @@ pub fn draw_icon(
 
     let rect: RectF = rect.into();
     let scale = canvas.scale_factor();
-    let side = libm::roundf(rect.w.min(rect.h) * scale).min(MAX_SIDE);
-    if side.is_nan() || side < 1.0 || color.a == 0 {
+    let Some(side) = crate::pixel_side(rect, scale, 1.0, MAX_SIDE) else {
         return known;
-    }
+    };
     // The square the icon covers, starting on a whole pixel.
     let centre = canvas.to_device(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
     let left = libm::floorf(centre.x - side * 0.5 + 0.5);
@@ -87,7 +86,9 @@ pub fn draw_icon(
     // The placement gives surface pixels, the canvas wants logical units.
     let origin = canvas.to_device(0.0, 0.0);
     let to_logical = |path: &Path| {
-        placement.apply(path, |x, y| ((x - origin.x) / scale, (y - origin.y) / scale))
+        placement.apply(path, |x, y| {
+            ((x - origin.x) / scale, (y - origin.y) / scale)
+        })
     };
 
     if !fill.is_empty() {
@@ -119,11 +120,16 @@ pub fn icon_for_file(name: &str, is_directory: bool) -> &'static str {
         ),
         (
             "file-image",
-            &["png", "jpg", "jpeg", "gif", "bmp", "qoi", "ppm", "pgm", "pbm", "pnm"],
+            &[
+                "png", "jpg", "jpeg", "gif", "bmp", "qoi", "ppm", "pgm", "pbm", "pnm",
+            ],
         ),
         ("file-audio", &["wav", "mp3", "flac", "ogg"]),
         ("file-video", &["mp4", "mkv", "avi", "webm", "mov"]),
-        ("file-archive", &["zip", "tar", "gz", "xz", "bz2", "zst", "7z", "img"]),
+        (
+            "file-archive",
+            &["zip", "tar", "gz", "xz", "bz2", "zst", "7z", "img"],
+        ),
         ("file-pdf", &["pdf"]),
         ("file-program", &["elf", "bin"]),
         ("file-config", &["conf", "cfg", "ini"]),
@@ -142,10 +148,13 @@ mod tests {
     #[test]
     fn all_path_data_parses_and_stays_on_the_grid() {
         for e in ICONS {
-            assert!(!(e.stroke.is_empty() && e.fill.is_empty()), "{} is blank", e.name);
+            assert!(
+                !(e.stroke.is_empty() && e.fill.is_empty()),
+                "{} is blank",
+                e.name
+            );
             for data in [e.stroke, e.fill] {
-                let path = Path::from_svg(data)
-                    .unwrap_or_else(|err| panic!("{}: {err}", e.name));
+                let path = Path::from_svg(data).unwrap_or_else(|err| panic!("{}: {err}", e.name));
                 if let Some(b) = path.bounds() {
                     assert!(
                         b.x >= 2.0 && b.y >= 2.0 && b.right() <= 22.0 && b.bottom() <= 22.0,
@@ -180,7 +189,9 @@ mod tests {
         assert_eq!(icon_for_file(".profile", false), "file");
         assert_eq!(icon_for_file("Makefile", false), "file");
         assert_eq!(icon_for_file("src.rs", true), "folder");
-        for name in ["a.conf", "a.ttf", "a.zip", "a.pdf", "a.elf", "a.mp4", "a.wav", "a.rs"] {
+        for name in [
+            "a.conf", "a.ttf", "a.zip", "a.pdf", "a.elf", "a.mp4", "a.wav", "a.rs",
+        ] {
             assert!(has_icon(icon_for_file(name, false)), "{name}");
         }
     }

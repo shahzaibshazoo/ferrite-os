@@ -1,6 +1,7 @@
 //! Threads.
 
-use super::{List, STACK_ORDER, STACK_SIZE};
+use super::queue::CAPACITY;
+use super::{STACK_ORDER, STACK_SIZE};
 use crate::arch::trap::TrapFrame;
 use crate::arch::{Context, FpState, thread_start};
 use crate::mm::{frame, phys_to_virt, virt_to_phys};
@@ -22,7 +23,7 @@ const ATTENTION: u8 = 1;
 /// A signal has arrived that the program wants to know about.
 const NOTIFIED: u8 = 2;
 /// Programs together cannot have more threads than this.
-const MAX_THREADS: usize = 4096;
+pub const MAX_THREADS: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
@@ -58,8 +59,8 @@ pub(super) struct SchedData {
     pub next: *const Thread,
     pub prev: *const Thread,
     pub on_timer: bool,
-    pub timer_next: *const Thread,
-    pub timer_prev: *const Thread,
+    /// Index in the sorted queue that the thread is in.
+    pub place: usize,
     pub deadline: u64,
 }
 
@@ -128,8 +129,7 @@ impl Thread {
                 next: null(),
                 prev: null(),
                 on_timer: false,
-                timer_next: null(),
-                timer_prev: null(),
+                place: 0,
                 deadline: u64::MAX,
             }),
             start: UnsafeCell::new(Start::Nothing),
@@ -139,7 +139,12 @@ impl Thread {
     }
 
     fn new(name: &str, class: Class, start: Start, user: Option<Box<UserPart>>) -> Result<Thread> {
-        let stack = phys_to_virt(frame::alloc(STACK_ORDER).ok_or(Errno::ENOMEM)?);
+        let stack = if user.is_some() {
+            frame::alloc_for_program(STACK_ORDER)
+        } else {
+            frame::alloc(STACK_ORDER)
+        };
+        let stack = phys_to_virt(stack.ok_or(Errno::ENOMEM)?);
         // SAFETY: the stack is new memory.
         unsafe { (stack as *mut u64).write(CANARY) };
         let mut t = Thread::boot();
@@ -265,12 +270,11 @@ static NEXT_ID: AtomicI32 = AtomicI32::new(2);
 
 /// Process and thread ids come from the same numbers. Skips those in use.
 pub fn new_id() -> i32 {
+    let next = |id: i32| if id + 1 < 1 << 22 { id + 1 } else { 300 };
     loop {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        if id >= 1 << 22 {
-            NEXT_ID.store(300, Ordering::Relaxed);
-            continue;
-        }
+        // One step, so that two cores never get the same number.
+        let (Ok(id) | Err(id)) =
+            NEXT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| Some(next(id)));
         if !THREADS.lock().contains_key(&id) && !crate::user::id_in_use(id) {
             return id;
         }
@@ -286,6 +290,10 @@ fn register(t: Thread, id: i32) -> Arc<Thread> {
 
 /// Starts a kernel thread.
 pub fn spawn(name: &str, class: Class, f: impl FnOnce() + Send + 'static) -> Result<Arc<Thread>> {
+    // A few places are left for others that are created at the same moment.
+    if THREADS.lock().len() >= CAPACITY - 16 {
+        return Err(Errno::EAGAIN);
+    }
     let t = Thread::new(name, class, Start::Kernel(Box::new(f)), None)?;
     let t = register(t, new_id());
     super::start(&t);
@@ -357,57 +365,4 @@ extern "C" fn thread_main() -> ! {
         Start::Nothing => {}
     }
     super::exit_thread()
-}
-
-/// Intrusive list of threads for the run queues.
-impl List {
-    pub(super) const fn new() -> List {
-        List {
-            head: null(),
-            tail: null(),
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.head.is_null()
-    }
-
-    /// # Safety
-    /// Scheduler lock held, thread alive and in no list.
-    pub(super) unsafe fn push(&mut self, t: *const Thread) {
-        // SAFETY: as promised, and listed threads are alive.
-        unsafe {
-            let d = &mut *(*t).sched.get();
-            d.prev = self.tail;
-            d.next = null();
-            if self.tail.is_null() {
-                self.head = t;
-            } else {
-                (*(*self.tail).sched.get()).next = t;
-            }
-        }
-        self.tail = t;
-    }
-
-    /// # Safety
-    /// Scheduler lock held, thread in this list.
-    pub(super) unsafe fn remove(&mut self, t: *const Thread) {
-        // SAFETY: as in `push`.
-        unsafe {
-            let (prev, next) = {
-                let d = &*(*t).sched.get();
-                (d.prev, d.next)
-            };
-            if prev.is_null() {
-                self.head = next;
-            } else {
-                (*(*prev).sched.get()).next = next;
-            }
-            if next.is_null() {
-                self.tail = prev;
-            } else {
-                (*(*next).sched.get()).prev = prev;
-            }
-        }
-    }
 }

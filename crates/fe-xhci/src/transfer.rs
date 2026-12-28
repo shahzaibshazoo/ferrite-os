@@ -420,15 +420,14 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
             }
         }
         // The controller does not do what it is told. Nothing it has can be trusted.
-        {
+        let dead = self.state.lock().dead;
+        if !dead {
+            self.env.log(
+                Level::Error,
+                format_args!("xhci: cannot stop endpoint {} of slot {}", c.dci, c.slot),
+            );
             let mut st = self.state.lock();
-            if !st.dead {
-                self.env.log(
-                    Level::Error,
-                    format_args!("xhci: cannot stop endpoint {} of slot {}", c.dci, c.slot),
-                );
-                self.mark_dead(&mut st);
-            }
+            self.mark_dead(&mut st);
             self.unlock_and_notify(st);
         }
         self.quiesce()

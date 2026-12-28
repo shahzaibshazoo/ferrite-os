@@ -53,10 +53,7 @@ const APPS: &[App] = &[
         name: "files",
         color: 0x2D6AA3,
         parts: &[
-            Fill(
-                "M9 14a3 3 0 0 1 3-3h8.5l4 4.5H36a3 3 0 0 1 3 3V22H9z",
-                Tint,
-            ),
+            Fill("M9 14a3 3 0 0 1 3-3h8.5l4 4.5H36a3 3 0 0 1 3 3V22H9z", Tint),
             Fill("M9 20h30v14a3 3 0 0 1-3 3H12a3 3 0 0 1-3-3z", Light),
         ],
     },
@@ -141,11 +138,14 @@ const APPS: &[App] = &[
         color: 0x454E5B,
         parts: &[
             Line(
-                "M24 8.500v31M8.500 24h31M13 13l22 22M35 13L13 35",
+                "M24 8.500v31M8.500 24h31M14.200 14.200l19.6 19.6M33.800 14.200L14.200 33.800",
                 3.0,
                 Light,
             ),
-            Fill("M13.500 24a10.500 10.500 0 1 0 21 0a10.500 10.500 0 1 0-21 0z", Light),
+            Fill(
+                "M13.500 24a10.500 10.500 0 1 0 21 0a10.500 10.500 0 1 0-21 0z",
+                Light,
+            ),
             Fill("M17.500 20.500a3 3 0 1 0 6 0a3 3 0 1 0-6 0z", Back),
         ],
     },
@@ -153,10 +153,20 @@ const APPS: &[App] = &[
         name: "snake",
         color: 0x2B7340,
         parts: &[
-            Line("M10 35h16a5.500 5.500 0 0 0 0-11h-8a5.500 5.500 0 0 1 0-11h13", 5.5, Light),
+            Line(
+                "M10 35h16a5.500 5.500 0 0 0 0-11h-8a5.500 5.500 0 0 1 0-11h13",
+                5.5,
+                Light,
+            ),
             Fill("M27.500 13a5 5 0 1 0 10 0a5 5 0 1 0-10 0z", Light),
-            Fill("M32.500 11.700a1.500 1.500 0 1 0 3 0a1.500 1.500 0 1 0-3 0z", Back),
-            Fill("M34 32.500a3.500 3.500 0 1 0 7 0a3.500 3.500 0 1 0-7 0z", Spot(0xF2A57C)),
+            Fill(
+                "M32.500 11.700a1.500 1.500 0 1 0 3 0a1.500 1.500 0 1 0-3 0z",
+                Back,
+            ),
+            Fill(
+                "M34 32.500a3.500 3.500 0 1 0 7 0a3.500 3.500 0 1 0-7 0z",
+                Spot(0xF2A57C),
+            ),
         ],
     },
     App {
@@ -167,10 +177,7 @@ const APPS: &[App] = &[
                 "M9 28h9.500v9.500H9zM19.300 28h9.400v9.500h-9.400zM29.500 28H39v9.500h-9.500zM29.500 17.700H39v9.500h-9.500z",
                 Light,
             ),
-            Fill(
-                "M9 10.500h9.500V20H9zM19.300 10.500h9.400V20h-9.400z",
-                Tint,
-            ),
+            Fill("M9 10.500h9.500V20H9zM19.300 10.500h9.400V20h-9.400z", Tint),
         ],
     },
     App {
@@ -188,13 +195,11 @@ const APPS: &[App] = &[
     App {
         name: "generic",
         color: 0x6B7785,
-        parts: &[
-            Line(
-                "M13 12h22a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4H13a4 4 0 0 1-4-4V16a4 4 0 0 1 4-4zM9 19.500h30",
-                3.0,
-                Light,
-            ),
-        ],
+        parts: &[Line(
+            "M13 12h22a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4H13a4 4 0 0 1-4-4V16a4 4 0 0 1 4-4zM9 19.500h30",
+            3.0,
+            Light,
+        )],
     },
 ];
 
@@ -227,10 +232,9 @@ pub fn draw_app_icon(canvas: &mut Canvas<'_>, name: &str, rect: impl Into<RectF>
 
     let rect: RectF = rect.into();
     let scale = canvas.scale_factor();
-    let side = libm::roundf(rect.w.min(rect.h) * scale).min(4096.0);
-    if side.is_nan() || side < 4.0 {
+    let Some(side) = crate::pixel_side(rect, scale, 4.0, 4096.0) else {
         return known;
-    }
+    };
     let centre = canvas.to_device(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
     let left = libm::floorf(centre.x - side * 0.5 + 0.5);
     let top = libm::floorf(centre.y - side * 0.5 + 0.5);
@@ -282,8 +286,20 @@ mod tests {
     #[test]
     fn every_program_has_an_icon() {
         for name in [
-            "terminal", "files", "textedit", "settings", "monitor", "calculator", "clock",
-            "viewer", "paint", "mines", "snake", "blocks", "help", "generic",
+            "terminal",
+            "files",
+            "textedit",
+            "settings",
+            "monitor",
+            "calculator",
+            "clock",
+            "viewer",
+            "paint",
+            "mines",
+            "snake",
+            "blocks",
+            "help",
+            "generic",
         ] {
             assert!(find(name).is_some(), "{name}");
         }
@@ -298,7 +314,9 @@ mod tests {
                     Line(data, w, _) => (data, w / 2.0),
                 };
                 let path = Path::from_svg(data).unwrap_or_else(|e| panic!("{}: {e}", app.name));
-                let b = path.bounds().unwrap_or_else(|| panic!("{}: empty", app.name));
+                let b = path
+                    .bounds()
+                    .unwrap_or_else(|| panic!("{}: empty", app.name));
                 assert!(
                     b.x - half >= 4.0
                         && b.y - half >= 4.0

@@ -551,7 +551,7 @@ fn colors(id: ThemeId, accent_id: Accent) -> Colors {
     let row_alt = surface.mix(surface2, 0.55);
 
     let soft_amount = if high {
-        0.22
+        0.38
     } else if dark {
         0.20
     } else {
@@ -648,11 +648,7 @@ fn colors(id: ThemeId, accent_id: Accent) -> Colors {
         focus_ring: accent,
         scrollbar_thumb: surface.mix(text, if high { 0.62 } else { 0.26 }),
         scrollbar_thumb_hover: surface.mix(text, if high { 0.85 } else { 0.44 }),
-        scrollbar_track: if high {
-            surface3
-        } else {
-            Color::TRANSPARENT
-        },
+        scrollbar_track: if high { surface3 } else { Color::TRANSPARENT },
         title_active: if dark { surface2 } else { surface },
         title_active_text: text,
         title_inactive: if dark { surface } else { surface2 },
@@ -669,9 +665,8 @@ fn colors(id: ThemeId, accent_id: Accent) -> Colors {
 fn fonts(c: &Colors, factor: f32) -> Fonts {
     let color = c.text.premultiplied();
     let size = |design: f32| libm::roundf(design * factor);
-    let sans = |design: f32, weight: Weight| {
-        TextStyle::new(size(design)).weight(weight).color(color)
-    };
+    let sans =
+        |design: f32, weight: Weight| TextStyle::new(size(design)).weight(weight).color(color);
     Fonts {
         caption: sans(11.0, Weight::REGULAR).color(c.text2.premultiplied()),
         body: sans(13.0, Weight::REGULAR),
@@ -739,23 +734,30 @@ fn terminal(id: ThemeId, c: &Colors) -> TerminalColors {
 
 fn syntax(id: ThemeId, c: &Colors) -> SyntaxColors {
     let dark = id.is_dark();
-    let pick = |light: u32, on_dark: u32| {
-        let color = hex(if dark { on_dark } else { light });
-        let min = if id == ThemeId::HighContrast { 7.0 } else { 4.5 };
-        readable_on(color, &[c.surface, c.surface2], min)
+    let body = if id == ThemeId::HighContrast {
+        7.0
+    } else {
+        4.5
     };
+    // Readable on the editor and the current line, and still legible while
+    // selected.
+    let fit = |color: Color, min: f32| {
+        let color = readable_on(color, &[c.surface, c.surface2], min);
+        readable_on(color, &[c.text_selection], 3.0)
+    };
+    let pick = |light: u32, on_dark: u32| fit(hex(if dark { on_dark } else { light }), body);
     SyntaxColors {
         text: c.text,
         keyword: pick(0x813C8E, 0xD0A0E0),
         string: pick(0x1D7239, 0x8FD19E),
         number: pick(0xA8481F, 0xEFA27C),
-        comment: readable_on(c.text2.mix(c.text3, 0.6), &[c.surface, c.surface2], 4.5),
+        comment: fit(c.text2.mix(c.text3, 0.6), 4.5),
         function: pick(0x1F5AA0, 0x86B8F5),
         type_name: pick(0x0A6670, 0x6FD0C8),
         constant: pick(0x835300, 0xE5BC66),
         attribute: pick(0x6A5A00, 0xCDC27A),
-        punctuation: readable_on(c.text2, &[c.surface, c.surface2], 4.5),
+        punctuation: fit(c.text2, 4.5),
         heading: pick(0x0B5F4A, 0x5FD3AC),
-        invalid: c.danger_text,
+        invalid: fit(c.danger_text, 4.5),
     }
 }

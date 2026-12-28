@@ -95,7 +95,12 @@ pub fn sheets(kit: &mut Kit) -> Result<(), Box<dyn std::error::Error>> {
         canvas.scale(scale);
         for (k, name) in names.iter().take(48).enumerate() {
             let (x, y) = ((k as i32 % 24) * 24 + 8, (k as i32 / 24) * 30 + 8);
-            draw_icon(&mut canvas, name, Rect::new(x, y, 16, 16), light.colors.text);
+            draw_icon(
+                &mut canvas,
+                name,
+                Rect::new(x, y, 16, 16),
+                light.colors.text,
+            );
         }
         canvas.restore();
     }

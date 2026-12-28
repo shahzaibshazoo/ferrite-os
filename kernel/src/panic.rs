@@ -3,15 +3,16 @@
 use crate::arch::{self, MAX_CPUS, cpu_id, gic, irq_mask, smp};
 use crate::mm::phys_to_virt;
 use crate::time::{delay_ns, now_ns};
-use crate::{irq, log, sched};
+use crate::{irq, log, sched, uart};
 use core::fmt;
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use fe_hal::{Mmio, RawMmio};
 
 /// Core that panics plus one, 0 when all is well.
 static PANICKING: AtomicUsize = AtomicUsize::new(0);
 static STOPPED: AtomicU32 = AtomicU32::new(0);
+static AGAIN: AtomicBool = AtomicBool::new(false);
 /// How long the report stays on the screen before the machine starts again.
 static SECONDS: AtomicU64 = AtomicU64::new(10);
 
@@ -33,9 +34,12 @@ fn panic(info: &PanicInfo) -> ! {
         PANICKING.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
     {
         if other == me {
-            // The report itself failed.
-            log::write_panic(format_args!("\npanic inside the panic handler\n"));
-            restart();
+            // The report itself failed. Perhaps the memory of the log cannot be written, so only the
+            // serial port gets this.
+            if !AGAIN.swap(true, Ordering::Relaxed) {
+                uart::send_all(b"\npanic inside the panic handler\n");
+            }
+            reset();
         }
         stop_core();
     }

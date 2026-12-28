@@ -172,9 +172,16 @@ pub(super) fn run(
     let mut at = start;
     loop {
         if !found && (at == start || !anchored) {
-            if current.pcs.is_empty() && !anchored && !program.prefix.is_empty() {
+            if current.pcs.is_empty() && !anchored {
                 // Nothing is under way, so jump to where a match can begin.
-                let Some(skip) = text[at..].find(program.prefix.as_str()) else {
+                let skip = if !program.prefix.is_empty() {
+                    text[at..].find(program.prefix.as_str())
+                } else if let Some(starts) = &program.starts {
+                    text.as_bytes()[at..].iter().position(|&b| starts.admits(b))
+                } else {
+                    Some(0)
+                };
+                let Some(skip) = skip else {
                     break;
                 };
                 if skip > 0 {

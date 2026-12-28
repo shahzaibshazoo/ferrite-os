@@ -8,3 +8,7 @@ description = "File and text commands"
 [dependencies]
 fe-util = { workspace = true }
 fe-ulib = { workspace = true }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+md-5 = { version = "0.11", default-features = false }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }

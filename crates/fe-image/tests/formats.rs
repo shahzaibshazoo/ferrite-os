@@ -5,8 +5,8 @@ mod common;
 
 use common::*;
 use fe_image::{
-    Error, Format, Image, Limits, PngCompression, decode, decode_animation, detect, encode_bmp,
-    encode_png, encode_qoi, premultiply, probe,
+    Error, Format, GifDecoder, Image, Limits, PngCompression, decode, decode_animation, detect,
+    encode_bmp, encode_png, encode_qoi, premultiply, probe,
 };
 
 // PNG.
@@ -926,4 +926,139 @@ fn limits_are_checked_before_allocating() {
     };
     assert_eq!(decode_animation(&file, &few), Err(Error::TooLarge));
     assert_eq!(decode_animation(&file, &limits).unwrap().frames.len(), 5);
+}
+
+/// After an error the decoder must not go on reading what follows the broken
+/// place as if it were new frames.
+#[test]
+fn gif_decoder_stops_after_an_error() {
+    let frame = GifFrame {
+        left: 0,
+        top: 0,
+        width: 2,
+        height: 2,
+        disposal: 1,
+        transparent: None,
+        delay: 5,
+        pixels: &[1; 4],
+    };
+    let mut file = gif_header(2, 2);
+    gif_frame(&mut file, &frame);
+    // A block type that does not exist, followed by a good frame.
+    file.push(0x77);
+    gif_frame(&mut file, &frame);
+    file.push(0x3B);
+
+    let mut gif = GifDecoder::new(&file, &Limits::default()).unwrap();
+    assert!(gif.next_frame().unwrap().is_some());
+    assert!(matches!(gif.next_frame(), Err(Error::Damaged(_))));
+    assert_eq!(gif.next_frame(), Ok(None));
+    gif.rewind();
+    assert!(gif.next_frame().unwrap().is_some());
+}
+
+/// A photograph held upright: the coefficients and planes are no longer needed
+/// while the picture is turned, so they must not count against the memory
+/// limit at that moment.
+#[test]
+fn turning_a_jpeg_does_not_count_the_working_memory() {
+    let (w, h) = (640u32, 480u32);
+    let options = fe_image::JpegOptions {
+        quality: 80,
+        subsampling: fe_image::Subsampling::Full,
+    };
+    let plain = fe_image::encode_jpeg(&photo(w, h), &options).unwrap();
+    // An EXIF segment that asks for a quarter turn.
+    let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let mut turned = plain[..2].to_vec();
+    turned.extend([0xFF, 0xE1]);
+    turned.extend((exif.len() as u16 + 2).to_be_bytes());
+    turned.extend_from_slice(exif);
+    turned.extend_from_slice(&plain[2..]);
+
+    // Three planes and two pictures are 11 bytes per pixel, two pictures are 8.
+    let limits = Limits {
+        max_memory: (w * h * 9) as usize,
+        ..Limits::default()
+    };
+    let upright = whole(&plain, "plain");
+    let got = decode(&turned, &limits).unwrap().image;
+    assert_eq!((got.width, got.height), (h, w));
+    // The turn goes clockwise, and it is checked for every pixel.
+    for y in 0..got.height {
+        for x in 0..got.width {
+            assert_eq!(got.pixel(x, y), upright.pixel(y, h - 1 - x), "{x},{y}");
+        }
+    }
+}
+
+#[test]
+fn bmp_with_an_alpha_mask_that_is_never_used_is_opaque() {
+    for bpp in [16u16, 32] {
+        let (masks, one, clear): (Vec<u32>, u32, u32) = if bpp == 16 {
+            (vec![0x7C00, 0x03E0, 0x001F, 0x8000], 0x7C00, 0x8000)
+        } else {
+            (
+                vec![0x00FF_0000, 0xFF00, 0xFF, 0xFF00_0000],
+                0x00FF_0000,
+                0xFF00_0000,
+            )
+        };
+        let pack = |values: [u32; 2]| -> Vec<u8> {
+            let size = usize::from(bpp / 8);
+            let mut row: Vec<u8> = values
+                .iter()
+                .flat_map(|v| v.to_le_bytes()[..size].to_vec())
+                .collect();
+            row.resize(row.len().next_multiple_of(4), 0);
+            row
+        };
+        let mut file = bmp(2, 1, bpp, pack([one, one]));
+        file.compression = 3;
+        file.header = 108;
+        file.masks = masks;
+        let red = Image::from_pixels(2, 1, vec![0xFFFF_0000; 2]).unwrap();
+        assert_eq!(whole(&file.build(), "alpha never set"), red, "{bpp}");
+
+        // As soon as one pixel is opaque the mask counts.
+        file.data = pack([one, one | clear]);
+        let mixed = Image::from_pixels(2, 1, vec![0, 0xFFFF_0000]).unwrap();
+        assert_eq!(whole(&file.build(), "alpha used"), mixed, "{bpp}");
+    }
+}
+
+#[test]
+fn gif_without_a_colour_table() {
+    // The usual invisible pixel: no table, and colour 1 is transparent.
+    let file =
+        b"GIF89a\x01\0\x01\0\0\0\0!\xF9\x04\x01\x0a\0\x01\0,\0\0\0\0\x01\0\x01\0\0\x02\x02L\x01\0;";
+    assert_eq!(whole(file, "invisible pixel"), Image::new(1, 1).unwrap());
+
+    // Without transparency the first two colours are black and white.
+    let mut file = gif_header(2, 1);
+    // Drop the global table and its flag.
+    file.truncate(13);
+    file[10] = 0;
+    file.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 1, 0, 0]);
+    file.extend_from_slice(&lzw(&[0, 1], 2));
+    file.push(0x3B);
+    let want = Image::from_pixels(2, 1, vec![0xFF00_0000, 0xFFFF_FFFF]).unwrap();
+    assert_eq!(whole(&file, "no table"), want);
+}
+
+/// `probe` stops at the frame header, so a turn asked for behind it must not
+/// change the size that `decode` gives.
+#[test]
+fn exif_behind_the_frame_header_is_ignored() {
+    let plain = fe_image::encode_jpeg(&photo(24, 16), &fe_image::JpegOptions::default()).unwrap();
+    let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let scan = plain.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+    let mut file = plain[..scan].to_vec();
+    file.extend([0xFF, 0xE1]);
+    file.extend((exif.len() as u16 + 2).to_be_bytes());
+    file.extend_from_slice(exif);
+    file.extend_from_slice(&plain[scan..]);
+    let info = probe(&file).unwrap();
+    assert_eq!((info.width, info.height), (24, 16));
+    assert_eq!(whole(&file, "late EXIF"), whole(&plain, "plain"));
 }

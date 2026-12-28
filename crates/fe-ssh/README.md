@@ -107,6 +107,8 @@ application of that kind for the development machine.
 ## Duties of the application
 
 - **Randomness.** `Random` must deliver cryptographically secure bytes and cannot report failure.
+- **Host key.** Store what `HostKey::to_openssh` returns readable for its owner only, and write it under another
+  name first and then rename it, so that a power cut cannot leave half a key.
 - **Time.** Call `tick` about once a second or keys are only renewed by volume. Drop connections where
   `is_authenticated` is still false after a time limit. Delay `reject_auth` for a wrong password.
 - **Logins.** Compare passwords in constant time and do the same work for unknown users. Root login and empty

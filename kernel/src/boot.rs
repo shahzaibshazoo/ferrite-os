@@ -110,6 +110,17 @@ impl BootInfo {
         }
     }
 
+    /// Keeps the first part of the memory and forgets the rest.
+    fn limit_memory(&mut self, total: u64) {
+        let mut left = total;
+        for r in &mut self.memory[..self.memory_count] {
+            r.end = r.end.min(r.start + left);
+            left -= r.end - r.start;
+        }
+        let used = self.memory().iter().take_while(|r| r.start < r.end).count();
+        self.memory_count = used;
+    }
+
     fn add_reserved(&mut self, start: u64, size: u64) {
         if size > 0 && self.reserved_count < self.reserved.len() {
             self.reserved[self.reserved_count] = Region {
@@ -171,6 +182,11 @@ pub fn read_device_tree(phys: u64) -> BootInfo {
     if info.memory_count == 0 {
         // Better than nothing: the smallest board, minus the memory of the video processor.
         info.add_memory(0, 0x3000_0000);
+    }
+    info.memory[..info.memory_count].sort_unstable_by_key(|r| r.start);
+    // `mem=256` leaves the rest alone, to see how the system behaves with little memory.
+    if let Some(mib) = info.arg("mem").and_then(|v| v.parse::<u32>().ok()) {
+        info.limit_memory((mib.max(192) as u64) << 20);
     }
     info
 }

@@ -1268,3 +1268,19 @@ fn zero_seconds_means_no_renewal_by_time() {
     client.collect();
     assert!(client.drain().is_empty());
 }
+
+#[test]
+fn held_back_messages_are_never_dropped_in_silence() {
+    let mut client = Client::new(Config::default());
+    client.login();
+    let id = start_exec(&mut client, 0);
+    client.send_kexinit();
+    client.expect(msg::KEXINIT);
+    // More than can be held back, produced by the application between the two
+    // messages of the client's key exchange.
+    let text = "x".repeat(2 * 1024 * 1024);
+    client.server.exit_signal(id, "KILL", false, &text).unwrap();
+    let init = client.kex_init_message();
+    client.send(&init);
+    assert_eq!(client.server.error(), Some(Error::Overflow));
+}

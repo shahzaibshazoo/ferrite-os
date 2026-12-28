@@ -58,6 +58,17 @@ impl Ring {
         (self.mem.phys() + (self.index * TRB_SIZE) as u64) | self.cycle as u64
     }
 
+    /// Turns a command that is still queued into a No Op command, 6.4.3.1.
+    pub fn make_no_op(&mut self, env: &dyn Env, phys: u64) {
+        let offset = phys.wrapping_sub(self.mem.phys()) as usize;
+        if offset < (RING_TRBS - 1) * TRB_SIZE && offset.is_multiple_of(TRB_SIZE) {
+            let cycle = u32::from_le(self.mem.read::<u32>(offset + 12)) & trb::CYCLE;
+            let control = trb::kind(trb::NO_OP_COMMAND) | cycle;
+            write_trb(&self.mem, offset / TRB_SIZE, 0, 0, control);
+            env.dma_wmb();
+        }
+    }
+
     /// Queues the TRBs and hands them to the controller in one step: the first one
     /// gets its cycle bit after all others are in memory. `at` receives the address
     /// of every TRB.

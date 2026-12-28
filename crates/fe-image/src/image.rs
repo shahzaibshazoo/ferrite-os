@@ -191,13 +191,66 @@ impl Image {
             7 => (w_i * h_i - 1, -w_i, -1),
             _ => (w_i - 1, w_i, -1),
         };
-        for (y, row) in out.pixels.chunks_exact_mut(nw as usize).enumerate() {
-            let mut at = start + y as isize * step_y;
-            for p in row {
-                *p = self.pixels[at as usize];
-                at += step_x;
+        // In square pieces: a quarter turn reads down a column of the source,
+        // and row by row that would miss the cache at every pixel.
+        const TILE: usize = 32;
+        let (nw, nh) = (nw as usize, nh as usize);
+        for top in (0..nh).step_by(TILE) {
+            for left in (0..nw).step_by(TILE) {
+                for y in top..nh.min(top + TILE) {
+                    let mut at = start + y as isize * step_y + left as isize * step_x;
+                    for p in &mut out.pixels[y * nw + left..y * nw + nw.min(left + TILE)] {
+                        *p = self.pixels[at as usize];
+                        at += step_x;
+                    }
+                }
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::Limits;
+
+    /// Sizes around the piece size of the turning loop, every orientation,
+    /// compared with the definition of each.
+    #[test]
+    fn every_orientation_moves_every_pixel_to_its_place() {
+        for (w, h) in [(1, 1), (1, 70), (70, 1), (31, 33), (64, 32), (97, 65)] {
+            let pixels = (0..w * h).collect();
+            let image = Image::from_pixels(w, h, pixels).unwrap();
+            for orientation in 1..=8u8 {
+                let mut budget = Budget::new(&Limits::default());
+                let got = image.clone().oriented(orientation, &mut budget).unwrap();
+                let turned = orientation >= 5;
+                assert_eq!(
+                    (got.width, got.height),
+                    if turned { (h, w) } else { (w, h) }
+                );
+                for y in 0..got.height {
+                    for x in 0..got.width {
+                        // Where this output pixel comes from in the file.
+                        let (sx, sy) = match orientation {
+                            1 => (x, y),
+                            2 => (w - 1 - x, y),
+                            3 => (w - 1 - x, h - 1 - y),
+                            4 => (x, h - 1 - y),
+                            5 => (y, x),
+                            6 => (y, h - 1 - x),
+                            7 => (w - 1 - y, h - 1 - x),
+                            _ => (w - 1 - y, x),
+                        };
+                        assert_eq!(
+                            got.pixel(x, y),
+                            image.pixel(sx, sy),
+                            "{w}x{h} orientation {orientation} at {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
