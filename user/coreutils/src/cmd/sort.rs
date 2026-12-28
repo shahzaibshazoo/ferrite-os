@@ -622,9 +622,8 @@ impl PartialOrd for MergeItem<'_> {
 impl Ord for MergeItem<'_> {
     fn cmp(&self, other: &Self) -> Ordering {
         // Reverse because `BinaryHeap` is a max-heap and we want the smallest line first.
-        other
-            .cfg
-            .cmp_lines(&self.line, &other.line)
+        self.cfg
+            .cmp_lines(&other.line, &self.line)
             .then_with(|| other.source_idx.cmp(&self.source_idx))
     }
 }

@@ -235,13 +235,24 @@ fn parse_head_count(text: &str, bytes: bool) -> Option<HeadMode> {
 fn rewrite_head_legacy(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len() + 1);
     let mut after_sep = false;
+    let mut skip_next = false;
     for arg in args {
+        if skip_next {
+            skip_next = false;
+            out.push(arg.clone());
+            continue;
+        }
         if after_sep {
             out.push(arg.clone());
             continue;
         }
         if arg == "--" {
             after_sep = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if matches!(arg.as_str(), "-n" | "--lines" | "-c" | "--bytes") {
+            skip_next = true;
             out.push(arg.clone());
             continue;
         }
@@ -699,10 +710,9 @@ pub fn nl(args: &[String]) -> i32 {
                     } else {
                         out.extend_from_slice(blank_pad.as_bytes());
                     }
+                    let _ = ended;
                     out.extend_from_slice(&line);
-                    if ended {
-                        out.push(b'\n');
-                    }
+                    out.push(b'\n');
                     put(&out);
                 }
                 Ok(None) => break,
