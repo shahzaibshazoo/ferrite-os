@@ -796,3 +796,59 @@ fn pty_completion_menu_backtab_and_escape_cancel() {
         ReadOutcome::Line(format!("cat {}/item_b.txt", tmp.path))
     );
 }
+
+#[test]
+fn history_save_does_not_follow_or_clobber_symlink() {
+    let tmp = TempDir::new("hist-symlink");
+    let victim = tmp.join("victim.txt");
+    fs::write(&victim, "untouched secret\n").unwrap();
+    fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let hist_link = tmp.join(".sh_history");
+    fs::symlink(&victim, &hist_link).unwrap();
+
+    let mut hist = History::new(32);
+    hist.push("echo leaked".into()).unwrap();
+
+    assert!(
+        hist.save(&hist_link).is_err(),
+        "saving through a symlink must be refused"
+    );
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "untouched secret\n",
+        "symlink target content was clobbered"
+    );
+    assert_eq!(
+        fs::metadata(&victim).unwrap().mode() & 0o777,
+        0o644,
+        "symlink target mode was modified"
+    );
+
+    let dangling_target = tmp.join("should_not_exist.txt");
+    let dangling_link = tmp.join(".sh_history_dangling");
+    fs::symlink(&dangling_target, &dangling_link).unwrap();
+    assert!(
+        hist.save(&dangling_link).is_err(),
+        "saving through a dangling symlink must be refused"
+    );
+    assert!(
+        !fs::exists(&dangling_target),
+        "dangling symlink target should not be created"
+    );
+}
+
+#[test]
+fn history_load_survives_invalid_utf8_lines() {
+    let tmp = TempDir::new("hist-utf8");
+    let hist_file = tmp.join(".sh_history");
+    fs::write(
+        &hist_file,
+        b"echo valid_one\n\xff\xfe bad_utf8\necho valid_two\n",
+    )
+    .unwrap();
+
+    let mut hist = History::new(32);
+    hist.load(&hist_file).unwrap();
+    assert_eq!(hist.entries(), &["echo valid_one", "echo valid_two"]);
+}

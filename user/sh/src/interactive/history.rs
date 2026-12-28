@@ -3,8 +3,9 @@
 //! Owned by Track 7. Embedded in [`crate::shell::Shell`] and queried by the
 //! `history` builtin in Track 6.
 
-use fe_ulib::fs;
+use fe_ulib::io::Write;
 use fe_ulib::prelude::*;
+use fe_ulib::{Errno, fs, path, rand};
 
 /// Default maximum number of stored history lines.
 pub const DEFAULT_MAX_ENTRIES: usize = 1000;
@@ -170,16 +171,22 @@ impl History {
     }
 
     /// Load history lines from `path` (typically `~/.sh_history`).
+    ///
+    /// Lines containing invalid UTF-8 bytes are skipped so a single corrupt
+    /// entry does not discard the rest of the history file.
     pub fn load(&mut self, path: &str) -> Result<(), String> {
-        let content = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         if self.max_entries == 0 {
             self.entries.clear();
             return Ok(());
         }
-        for raw_line in content.split('\n') {
-            if raw_line.is_empty() || raw_line == "\r" {
+        for raw_bytes in bytes.split(|&b| b == b'\n') {
+            if raw_bytes.is_empty() || raw_bytes == b"\r" {
                 continue;
             }
+            let Ok(raw_line) = core::str::from_utf8(raw_bytes) else {
+                continue;
+            };
             let decoded = decode_entry(raw_line);
             if !decoded.trim().is_empty() {
                 self.entries.push(decoded);
@@ -189,14 +196,68 @@ impl History {
         Ok(())
     }
 
-    /// Persist history lines to `path` atomically with mode `0600`.
+    /// Persist history lines to `path` atomically with mode `0600` without
+    /// following symbolic links.
     pub fn save(&self, path: &str) -> Result<(), String> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => return Err(format!("{path}: {}", Errno::ELOOP)),
+            Ok(meta) if meta.is_dir() => return Err(format!("{path}: {}", Errno::EISDIR)),
+            Ok(meta) if !meta.is_file() => return Err(format!("{path}: {}", Errno::EINVAL)),
+            Ok(_) | Err(Errno::ENOENT) => {}
+            Err(e) => return Err(format!("{path}: {e}")),
+        }
+
         let mut out = String::new();
         for entry in &self.entries {
             out.push_str(&encode_entry(entry));
             out.push('\n');
         }
-        fs::write_atomic_mode(path, out.as_bytes(), 0o600).map_err(|e| format!("{path}: {e}"))
+
+        let name = path::file_name(path).ok_or_else(|| format!("{path}: {}", Errno::EINVAL))?;
+        let directory = match path::parent(path) {
+            Some("") | None => ".",
+            Some(d) => d,
+        };
+        let mut keep = name
+            .len()
+            .min(fe_ulib::abi::fs::NAME_MAX.saturating_sub(32));
+        while !name.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let (tmp_path, mut file) = loop {
+            let candidate = path::join(
+                directory,
+                &format!(".{}.{:016x}.tmp", &name[..keep], rand::u64()),
+            );
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(Errno::EEXIST) => {}
+                Err(e) => return Err(format!("{path}: {e}")),
+            }
+        };
+
+        let result = (|| -> fe_ulib::Result<()> {
+            file.write_all(out.as_bytes())?;
+            match fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)) {
+                Ok(()) | Err(Errno::EOPNOTSUPP) => {}
+                Err(e) => return Err(e),
+            }
+            file.sync_all()?;
+            fs::rename(&tmp_path, path)
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("{path}: {e}"));
+        }
+        if let Ok(dir) = fs::File::open(directory) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 
     /// Return indices of entries matching `prefix` from newest to oldest.
