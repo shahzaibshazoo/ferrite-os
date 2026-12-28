@@ -151,7 +151,6 @@ pub(crate) fn read_dir_names(dir: &File) -> Result<Vec<String>> {
 }
 
 /// Try to acquire a non-blocking exclusive `flock` on an open file descriptor.
-#[allow(dead_code)]
 pub(crate) fn try_flock_exclusive(file: &File) -> Result<bool> {
     // SAFETY: `file` is an open descriptor and `flock` touches no pointers.
     let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
