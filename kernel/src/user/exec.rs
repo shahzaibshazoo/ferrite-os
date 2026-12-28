@@ -287,8 +287,9 @@ pub fn start_first(args: &[&str], files: &[Arc<OpenFile>]) -> Result<()> {
         ignored_signals: 0,
         nice: 0,
     };
+    let slot = table::reserve(0)?;
     let (process, thread) = create(1, plan)?;
-    table::insert(process, 0, 1, Session::new(1));
+    slot.insert(process, 0, 1, Session::new(1));
     sched::start(&thread);
     Ok(())
 }
@@ -352,9 +353,7 @@ pub fn spawn(c: &Call) -> Result<usize> {
             real_gid: gid,
         };
     }
-    if !table::has_room(identity.real_uid) {
-        return Err(Errno::EAGAIN);
-    }
+    let slot = table::reserve(identity.real_uid)?;
 
     let files = Descriptors::new();
     if a.fd_count > Descriptors::MAX {
@@ -424,7 +423,7 @@ pub fn spawn(c: &Call) -> Result<usize> {
         }
         session.set_terminal(Some(object));
     }
-    table::insert(process, me.pid, group, session.clone());
+    slot.insert(process, me.pid, group, session.clone());
     if a.flags & SPAWN_FOREGROUND != 0
         && let Some(object) = session.terminal()
         && let Some(tty) = object.terminal()

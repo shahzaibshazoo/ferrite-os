@@ -267,10 +267,52 @@ impl Drop for Thread {
     }
 }
 
+struct Registry {
+    threads: BTreeMap<i32, Arc<Thread>>,
+    reserved: usize,
+}
+
 /// All threads except the idle ones. This keeps them alive, the scheduler only has plain pointers.
-static THREADS: SpinLock<BTreeMap<i32, Arc<Thread>>> = SpinLock::new(BTreeMap::new());
+static THREADS: SpinLock<Registry> = SpinLock::new(Registry {
+    threads: BTreeMap::new(),
+    reserved: 0,
+});
 /// Number 1 belongs to the first program.
 static NEXT_ID: AtomicI32 = AtomicI32::new(2);
+
+/// A reserved place in the thread table, returned on drop unless [`ThreadSlot::commit`] consumes it.
+pub(crate) struct ThreadSlot {
+    active: bool,
+}
+
+impl ThreadSlot {
+    pub(crate) fn reserve(limit: usize) -> Result<ThreadSlot> {
+        let mut reg = THREADS.lock();
+        if reg.threads.len() + reg.reserved >= limit {
+            return Err(Errno::EAGAIN);
+        }
+        reg.reserved += 1;
+        Ok(ThreadSlot { active: true })
+    }
+
+    fn commit(mut self, t: Thread, id: i32) -> Arc<Thread> {
+        t.id.store(id, Ordering::Relaxed);
+        let t = Arc::new(t);
+        let mut reg = THREADS.lock();
+        self.active = false;
+        reg.reserved -= 1;
+        reg.threads.insert(id, t.clone());
+        t
+    }
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        if self.active {
+            THREADS.lock().reserved -= 1;
+        }
+    }
+}
 
 /// Process and thread ids come from the same numbers. Skips those in use.
 pub fn new_id() -> i32 {
@@ -278,28 +320,18 @@ pub fn new_id() -> i32 {
     loop {
         // One step, so that two cores never get the same number.
         let (Ok(id) | Err(id)) =
-            NEXT_ID.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| Some(next(id)));
-        if !THREADS.lock().contains_key(&id) && !crate::user::id_in_use(id) {
+            NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| Some(next(id)));
+        if !THREADS.lock().threads.contains_key(&id) && !crate::user::id_in_use(id) {
             return id;
         }
     }
 }
 
-fn register(t: Thread, id: i32) -> Arc<Thread> {
-    t.id.store(id, Ordering::Relaxed);
-    let t = Arc::new(t);
-    THREADS.lock().insert(id, t.clone());
-    t
-}
-
 /// Starts a kernel thread.
 pub fn spawn(name: &str, class: Class, f: impl FnOnce() + Send + 'static) -> Result<Arc<Thread>> {
-    // A few places are left for others that are created at the same moment.
-    if THREADS.lock().len() >= CAPACITY - 16 {
-        return Err(Errno::EAGAIN);
-    }
+    let slot = ThreadSlot::reserve(CAPACITY - 16)?;
     let t = Thread::new(name, class, Start::Kernel(Box::new(f)), None)?;
-    let t = register(t, new_id());
+    let t = slot.commit(t, new_id());
     super::start(&t);
     Ok(t)
 }
@@ -313,9 +345,7 @@ pub fn new_user(
     tls: u64,
     nice: i32,
 ) -> Result<Arc<Thread>> {
-    if THREADS.lock().len() >= MAX_THREADS {
-        return Err(Errno::EAGAIN);
-    }
+    let slot = ThreadSlot::reserve(MAX_THREADS)?;
     let user = Box::new(UserPart {
         process,
         fp: UnsafeCell::new(FpState::ZERO),
@@ -324,12 +354,12 @@ pub fn new_user(
     });
     let mut t = Thread::new(name, Class::Fair, Start::User(Box::new(frame)), Some(user))?;
     t.sched.get_mut().nice = nice;
-    Ok(register(t, id))
+    Ok(slot.commit(t, id))
 }
 
 /// Forgets a thread that ended or never started.
 pub(super) fn unregister(id: i32) -> Option<Arc<Thread>> {
-    THREADS.lock().remove(&id)
+    THREADS.lock().threads.remove(&id)
 }
 
 /// Drops a thread that was created but not started.
@@ -339,7 +369,7 @@ pub fn discard(t: Arc<Thread>) {
 
 /// Calls `each` for every thread. `each` must not sleep.
 pub fn for_each(mut each: impl FnMut(&Arc<Thread>)) {
-    for t in THREADS.lock().values() {
+    for t in THREADS.lock().threads.values() {
         each(t);
     }
 }
