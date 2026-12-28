@@ -5,7 +5,8 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use fe_ulib::fs::{self, Permissions};
+use fe_ulib::abi::fs::open as oflags;
+use fe_ulib::fs::{self, OpenOptions, Permissions};
 use fe_ulib::prelude::*;
 use fe_ulib::{Errno, path, process, rand};
 
@@ -127,18 +128,147 @@ pub(crate) fn create(database: &Database, user: &User) -> Result<HomeStatus> {
     Ok(HomeStatus::Created)
 }
 
+/// Open `dir` strictly as a real directory without following a symlink,
+/// returning `Error::Insecure` if the path was swapped for a link or non-dir.
+fn open_dir_no_follow(dir: &str) -> Result<fs::File> {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(oflags::NOFOLLOW | oflags::DIRECTORY)
+        .open(dir)
+    {
+        Ok(file) => Ok(file),
+        Err(Errno::ELOOP | Errno::ENOTDIR) => Err(Error::Insecure),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Remove a directory tree iteratively without ever following a symbolic link
+/// or crossing a filesystem boundary. Symlinks inside the tree are unlinked as
+/// symlinks without inspecting or touching their targets.
+fn remove_tree_no_follow(root: &str, root_dev: u32) -> Result<()> {
+    let root_fd = open_dir_no_follow(root)?;
+    let root_meta = root_fd.metadata()?;
+    if !root_meta.is_dir() || root_meta.dev() != root_dev {
+        return Err(Error::Insecure);
+    }
+    let mut work: Vec<(String, u64, bool)> = Vec::new();
+    work.push((root.into(), root_meta.ino(), false));
+    drop(root_fd);
+
+    while let Some((dir, expected_ino, emptied)) = work.pop() {
+        if emptied {
+            let meta = match fs::symlink_metadata(&dir) {
+                Ok(m) => m,
+                Err(Errno::ENOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if meta.is_symlink()
+                || !meta.is_dir()
+                || meta.dev() != root_dev
+                || meta.ino() != expected_ino
+            {
+                return Err(Error::Insecure);
+            }
+            match fs::remove_dir(&dir) {
+                Ok(()) | Err(Errno::ENOENT) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        let dir_fd = match open_dir_no_follow(&dir) {
+            Ok(fd) => fd,
+            Err(Error::Io(Errno::ENOENT)) => continue,
+            Err(e) => return Err(e),
+        };
+        let fd_meta = dir_fd.metadata()?;
+        if !fd_meta.is_dir() || fd_meta.dev() != root_dev || fd_meta.ino() != expected_ino {
+            return Err(Error::Insecure);
+        }
+
+        let entries: Vec<fs::DirEntry> = match fs::read_dir(&dir) {
+            Ok(iter) => iter.collect::<fe_ulib::Result<_>>()?,
+            Err(Errno::ENOENT) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        // Re-verify the path still resolves to the exact directory we opened.
+        let after_meta = fs::symlink_metadata(&dir)?;
+        if after_meta.is_symlink()
+            || !after_meta.is_dir()
+            || after_meta.dev() != root_dev
+            || after_meta.ino() != expected_ino
+        {
+            return Err(Error::Insecure);
+        }
+        drop(dir_fd);
+
+        work.push((dir.clone(), expected_ino, true));
+        for entry in entries {
+            let name = entry.file_name();
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                return Err(Error::Insecure);
+            }
+            let child = path::join(&dir, &name);
+            let cmeta = match fs::symlink_metadata(&child) {
+                Ok(m) => m,
+                Err(Errno::ENOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if cmeta.is_symlink() || !cmeta.is_dir() {
+                match fs::remove_file(&child) {
+                    Ok(()) | Err(Errno::ENOENT) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                if cmeta.dev() != root_dev {
+                    return Err(Error::Insecure);
+                }
+                let child_fd = open_dir_no_follow(&child)?;
+                let child_fd_meta = child_fd.metadata()?;
+                if !child_fd_meta.is_dir()
+                    || child_fd_meta.dev() != root_dev
+                    || child_fd_meta.ino() != cmeta.ino()
+                {
+                    return Err(Error::Insecure);
+                }
+                drop(child_fd);
+                work.push((child, cmeta.ino(), false));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Take back a directory that [`create`] has just made.
 pub(crate) fn discard(database: &Database, user: &User) {
-    if let Ok(home) = location(database, user) {
+    if let Ok(home) = location(database, user)
+        && let Ok(meta) = fs::symlink_metadata(&home)
+        && !meta.is_symlink()
+        && meta.is_dir()
+    {
         // What cannot be removed stays as a directory only root can enter, or
         // one that belongs to nobody.
-        let _ = fs::remove_dir_all(&home);
+        let _ = remove_tree_no_follow(&home, meta.dev());
     }
 }
 
 /// Delete the home directory of a removed user.
 pub(crate) fn remove(database: &Database, user: &User) -> Result<()> {
+    if user.uid == 0 {
+        return Err(Error::Protected);
+    }
     let home = location(database, user)?;
+    let home_parent = database.path("/home");
+    let parent_meta = match fs::symlink_metadata(&home_parent) {
+        Ok(meta) => meta,
+        Err(Errno::ENOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if parent_meta.is_symlink()
+        || !parent_meta.is_dir()
+        || (database.is_system() && parent_meta.uid() != 0)
+    {
+        return Err(Error::Insecure);
+    }
     let meta = match fs::symlink_metadata(&home) {
         Ok(meta) => meta,
         Err(Errno::ENOENT) => return Ok(()),
@@ -146,19 +276,28 @@ pub(crate) fn remove(database: &Database, user: &User) -> Result<()> {
     };
     let owned =
         meta.uid() == user.uid || (!database.is_system() && meta.uid() == process::getuid());
-    if !meta.is_dir() || !owned {
-        // A link, or somebody else's directory: not ours to delete.
+    if meta.is_symlink() || !meta.is_dir() || !owned || meta.dev() != parent_meta.dev() {
+        // A link, mount point, or somebody else's directory: not ours to delete.
         return Err(Error::Insecure);
     }
-    // Deleting walks the tree by path. Moving it under a directory that only
-    // root can enter first means nobody can swap a part of it for a link to
-    // somewhere else while that goes on.
+    let home_fd = open_dir_no_follow(&home)?;
+    let fd_meta = home_fd.metadata()?;
+    if !fd_meta.is_dir() || fd_meta.dev() != meta.dev() || fd_meta.ino() != meta.ino() {
+        return Err(Error::Insecure);
+    }
+    drop(home_fd);
+
+    // Move the home directory under a private root-only staging directory
+    // before walking it with `O_NOFOLLOW | O_DIRECTORY` and `(dev, ino)`
+    // checks so symlinks are only unlinked and never followed.
     let aside = database.path(&format!("/home/.removed-{:016x}", rand::u64()));
     fs::create_dir(&aside)?;
     fs::set_permissions(&aside, Permissions::from_mode(0o700))?;
-    if let Err(e) = fs::rename(&home, &path::join(&aside, "home")) {
+    let staged = path::join(&aside, "home");
+    if let Err(e) = fs::rename(&home, &staged) {
         let _ = fs::remove_dir(&aside);
         return Err(e.into());
     }
-    Ok(fs::remove_dir_all(&aside)?)
+    remove_tree_no_follow(&staged, meta.dev())?;
+    Ok(fs::remove_dir(&aside)?)
 }

@@ -124,7 +124,7 @@ fn userdel_spec() -> args::Command {
         .flag(
             'f',
             "force",
-            "Even with programs running or as the last administrator",
+            "Even as the last administrator (or with programs running without -r)",
         )
         .positional("NAME", "The login name", 1, 1)
 }

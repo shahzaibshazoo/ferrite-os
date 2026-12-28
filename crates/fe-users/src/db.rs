@@ -540,6 +540,40 @@ impl Database {
         Ok(false)
     }
 
+    /// Whether any non-zombie process owned by `uid` is currently running.
+    fn has_running_processes(&self, uid: u32) -> Result<bool> {
+        if self.is_system() {
+            return Ok(sys::processes()?
+                .iter()
+                .any(|p| p.uid == uid && p.state != sys::ProcState::Zombie));
+        }
+        let proc_root = self.path("/proc");
+        if !fs::metadata(&proc_root).is_ok_and(|m| m.is_dir()) {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(&proc_root)? {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(Errno::ENOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let name = entry.file_name();
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let status_path = format!("{proc_root}/{name}/status");
+            let text = match fs::read_to_string(&status_path) {
+                Ok(t) => t,
+                Err(Errno::ENOENT | Errno::ESRCH) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if proc_status_matches_live_uid(&text, uid) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Remove a user, the group of the same name and every membership.
     pub fn remove_user(&self, name: &str, how: Removal) -> Result<User> {
         let lock = self.lock()?;
@@ -552,13 +586,15 @@ impl Database {
         if user.uid == 0 || name == "root" {
             return Err(Error::Protected);
         }
-        if !how.force {
-            if self.is_admin(&user)? && !self.another_admin(name)? {
-                return Err(Error::LastAdmin);
-            }
-            if self.is_system() && sys::processes()?.iter().any(|p| p.uid == user.uid) {
-                return Err(Error::InUse);
-            }
+        if !how.force && self.is_admin(&user)? && !self.another_admin(name)? {
+            return Err(Error::LastAdmin);
+        }
+        // Refuse deleting an account that still has live processes whenever
+        // removing its home directory (even with `--force`), or when `--force`
+        // is not set: a live process could hold an open directory descriptor
+        // inside the home tree and race recursive deletion.
+        if (how.home || !how.force) && self.has_running_processes(user.uid)? {
+            return Err(Error::InUse);
         }
         users.remove(name);
         self.save_passwd(&lock, &users)?;
@@ -578,8 +614,12 @@ impl Database {
             groups.remove(name);
         }
         self.save_group(&lock, &groups)?;
-        // Another account may share the directory.
+        // Another account may share the directory. Re-confirm zero live
+        // processes before touching the home tree.
         if how.home && !users.records().any(|u| u.home == user.home) {
+            if self.has_running_processes(user.uid)? {
+                return Err(Error::InUse);
+            }
             home::remove(self, &user)?;
         }
         Ok(user)
@@ -706,6 +746,27 @@ impl Database {
         groups.remove(name);
         self.save_group(&lock, &groups)
     }
+}
+
+fn proc_status_matches_live_uid(status: &str, uid: u32) -> bool {
+    let mut zombie = false;
+    let mut matches_uid = false;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("State:") {
+            let code = rest.trim_start().as_bytes().first().copied();
+            if matches!(code, Some(b'Z' | b'X')) {
+                zombie = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("Uid:")
+            && rest
+                .split_whitespace()
+                .filter_map(|w| w.parse::<u32>().ok())
+                .any(|u| u == uid)
+        {
+            matches_uid = true;
+        }
+    }
+    matches_uid && !zombie
 }
 
 fn validate_new_user(new: &NewUser) -> Result<()> {

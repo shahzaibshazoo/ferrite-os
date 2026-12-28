@@ -1047,3 +1047,56 @@ fn closed_standard_descriptors_and_hostile_umask_are_handled_safely() {
     );
     assert!(Path::new(&root.file("var/log/auth.log")).exists());
 }
+
+#[test]
+fn userdel_rf_refuses_live_process_and_defeats_symlink_trap() {
+    let root = TestRoot::new("userdel-rf-sec");
+    let ada = root
+        .db
+        .add_user(&NewUser {
+            password: Some(b"secure pass 1"),
+            ..NewUser::new("ada")
+        })
+        .unwrap()
+        .user;
+    let outside_dir = root.dir.join("outside_protected");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let sentinel = outside_dir.join("important.txt");
+    fs::write(&sentinel, "do not delete").unwrap();
+    std::os::unix::fs::symlink(&outside_dir, root.dir.join("home/ada/trap")).unwrap();
+
+    // Simulate a live process owned by ada under `<root>/proc`.
+    let pid_dir = root.dir.join("proc/424242");
+    fs::create_dir_all(&pid_dir).unwrap();
+    fs::write(
+        pid_dir.join("status"),
+        format!(
+            "Name:\tsleep\nState:\tS (sleeping)\nUid:\t{0}\t{0}\t{0}\t{0}\n",
+            ada.uid
+        ),
+    )
+    .unwrap();
+
+    let blocked = root.run("userdel", 0, &["-r", "-f", "ada"]);
+    assert!(!blocked.status.success());
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("still has programs running"),
+        "{}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    assert!(root.db.user("ada").unwrap().is_some());
+    assert!(root.dir.join("home/ada").exists());
+
+    // Once the user has no running processes, `userdel -r -f` removes the home
+    // safely and never touches the symlink target outside the home directory.
+    fs::remove_dir_all(&pid_dir).unwrap();
+    let ok = root.run("userdel", 0, &["-r", "-f", "ada"]);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(root.db.user("ada").unwrap().is_none());
+    assert!(!root.dir.join("home/ada").exists());
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "do not delete");
+}

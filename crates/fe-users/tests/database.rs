@@ -924,3 +924,121 @@ fn add_user_with_hash_and_set_password_hash_validate_and_authenticate() {
         Err(Error::NoSuchUser)
     );
 }
+
+#[test]
+fn userdel_remove_force_refuses_when_user_has_running_process() {
+    let root = Root::initialised("remove-live-force");
+    let ada = root.add("ada");
+    let note = root.dir.join("home/ada/note");
+    fs::write(&note, "keep me").unwrap();
+
+    // Provide a procfs view under the test root.
+    let proc_dir = root.dir.join("proc");
+    let mut live_child: Option<std::process::Child> = None;
+    let fake_pid_dir = proc_dir.join("999999");
+
+    if fe_ulib::process::getuid() == 0 {
+        // As root we can spawn a real child process owned by ada's UID and
+        // point `<root>/proc` at the real `/proc`.
+        use std::os::unix::process::CommandExt;
+        std::os::unix::fs::symlink("/proc", &proc_dir).unwrap();
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .uid(ada.uid)
+            .gid(ada.gid)
+            .spawn()
+            .unwrap();
+        // Wait briefly until the child's status reflects ada's UID.
+        let status_path = format!("/proc/{}/status", child.id());
+        let expected = format!("Uid:\t{}", ada.uid);
+        for _ in 0..50 {
+            if fs::read_to_string(&status_path).is_ok_and(|s| s.contains(&expected)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        live_child = Some(child);
+    } else {
+        fs::create_dir_all(&fake_pid_dir).unwrap();
+        fs::write(
+            fake_pid_dir.join("status"),
+            format!(
+                "Name:\tsleep\nState:\tS (sleeping)\nUid:\t{0}\t{0}\t{0}\t{0}\n",
+                ada.uid
+            ),
+        )
+        .unwrap();
+    }
+
+    let force_remove = Removal {
+        home: true,
+        force: true,
+    };
+    let res = root.db.remove_user("ada", force_remove);
+    if let Some(mut child) = live_child {
+        let _ = child.kill();
+        let _ = child.wait();
+    } else {
+        let _ = fs::remove_dir_all(&fake_pid_dir);
+    }
+
+    assert_eq!(res, Err(Error::InUse));
+    assert!(root.db.user("ada").unwrap().is_some());
+    assert_eq!(fs::read_to_string(&note).unwrap(), "keep me");
+
+    // Once no live processes remain for ada, `userdel -r -f` succeeds.
+    root.db.remove_user("ada", force_remove).unwrap();
+    assert!(root.db.user("ada").unwrap().is_none());
+    assert!(!root.dir.join("home/ada").exists());
+}
+
+#[test]
+fn removing_home_with_symlink_traps_never_deletes_outside_targets() {
+    let root = Root::initialised("remove-symlink-trap");
+    let _ada = root.add("ada");
+    let outside_dir = root.dir.join("outside_secret");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_nested = outside_dir.join("keep.txt");
+    fs::write(&outside_nested, "must survive").unwrap();
+    let outside_file = root.dir.join("outside_file.txt");
+    fs::write(&outside_file, "also survive").unwrap();
+
+    // Plant symlink traps pointing outside the home directory.
+    let nested = root.dir.join("home/ada/sub");
+    fs::create_dir_all(&nested).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, root.dir.join("home/ada/escape_dir")).unwrap();
+    std::os::unix::fs::symlink(&outside_file, nested.join("escape_file")).unwrap();
+    std::os::unix::fs::symlink("../..", nested.join("escape_parent")).unwrap();
+
+    root.db
+        .remove_user(
+            "ada",
+            Removal {
+                home: true,
+                force: true,
+            },
+        )
+        .unwrap();
+
+    assert!(!root.dir.join("home/ada").exists());
+    assert_eq!(fs::read_to_string(&outside_nested).unwrap(), "must survive");
+    assert_eq!(fs::read_to_string(&outside_file).unwrap(), "also survive");
+
+    // If `/home` itself is replaced by a symlink, removal refuses with Insecure.
+    let root2 = Root::initialised("remove-symlink-parent");
+    let _bob = root2.add("bob");
+    let decoy = root2.dir.join("decoy_home");
+    fs::rename(root2.dir.join("home"), &decoy).unwrap();
+    std::os::unix::fs::symlink(&decoy, root2.dir.join("home")).unwrap();
+    assert_eq!(
+        root2.db.remove_user(
+            "bob",
+            Removal {
+                home: true,
+                force: true,
+            },
+        ),
+        Err(Error::Insecure)
+    );
+    assert!(decoy.join("bob").exists());
+}
