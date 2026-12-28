@@ -1,6 +1,6 @@
 # xtask, image builder, emulator runner and tests
 
-* State: **interface and CLI dispatcher complete, command implementations pending (Tracks 15 and 16)**
+* State: **Track 15 (build, image, flash, update, defaults) implemented, Track 16 (run, test) pending**
 * Paths: `xtask`, `assets`
 * Builds on: [fat](fat.md), [ext2](ext2.md), [vfs](vfs.md), [users](users.md)
 
@@ -103,11 +103,13 @@ Host build outputs live in `$CARGO_TARGET_DIR`: `kernel8.img`, `system.img`, and
 
 ## Remaining implementation tasks
 
-* Track 15 (`build.rs`, `image.rs`, `flash.rs`, `update.rs`, `assets/`):
-  * `build`: compile kernel and user programs in release mode, convert kernel ELF to `kernel8.img` with a small pure-Rust ELF reader, strip and validate user ELFs (entry point, no W^X segments, no Cortex-A72 crypto extension encodings), collect applet lists via `--list` (adding `--list` to `accounts`), and pack `system.img` with `fe-vfs::romfs::build`
-  * `image`: create sparse MBR `ferrite.img` via `fe-fat` and `fe-ext2`, populate firmware, `config.txt`, `kernel8.img`, `system.img` and optional `/boot/setup.conf` (prompting without echo and hashing with argon2id whenever `ImageConfig::prompt_password` is true (default with `--user` unless `--password-hash` or `--ssh-key --no-password` is given)), and verify with `fsck.vfat -n`, `e2fsck -fn`, `sfdisk -l` and `mdir`
-  * `flash`: inspect removable USB/MMC device model, serial, size and partitions, reject root/build disks and disks above 256 GB, require typing the serial number, write and verify by reading back, support `--dry-run`
-  * `update`: upload `kernel8.img` and `system.img` over SFTP to `/tmp`, verify checksums, move into `/boot` via `sudo` keeping `.prev` backups, and reboot
+* Track 15 (`build.rs`, `image.rs`, `flash.rs`, `update.rs`, `assets/`): **implemented**
+  * `assets/defaults`: populated default `/etc` (`ferrite.conf`, `profile`, `motd`, `hosts`) and `/home` (`.profile`, `.shrc`, `.config/appearance.conf`) templates packed into `/usr/share/defaults`
+  * `build`: compiles kernel (`aarch64-unknown-none-softfloat`, release) and non-placeholder `user/*` crates excluding `ktest` (`aarch64-unknown-none`, release), converts kernel ELF to flat `kernel8.img` via a pure-Rust ELF64 reader, validates entry point and W^X, scans executable segments for AArch64 Cryptographic Extension encodings (AES, 64-bit PMULL, SHA1/SHA256/SHA512/SHA3, SM3/SM4), strips user ELFs, queries applet lists via `--list` (with 11-applet fallback for `accounts` until Track 4 adds `--list`), sets `/bin/accounts` uid 0 mode `04755`, and packs `system.img` with `fe-vfs::romfs::build`
+  * `image`: creates sparse MBR disk images using `fe-fat` (256 MiB FAT32 `BOOT`) and `fe-ext2` (`ferrite-data`) with no external `mkfs`, writes commented `config.txt` matching `docs/real-board.md` and optional `/boot/setup.conf`, validates `--ssh-key` and required boot files before prompting without echo on `/dev/tty`, scrubs plaintext password buffers on drop, and hashes via `fe-users` (using host `accounts` when available or an atomically staged host helper using `fe_users::Zeroizing` linked to `libfe_users.rlib`), verified in `xtask/tests/image_build.rs` with `sfdisk -l`, `fsck.vfat -n`, `e2fsck -fn`, and `mdir`
+  * `flash`: canonicalizes the target directly under `/dev` and verifies `rdev` against `/sys/block/<name>/dev`, allows only whole USB or MMC disks up to 256 GB (rejecting `mmcblk*boot*`, `mmcblk*rpmb`, non-empty `slaves`, active `/proc/swaps`, holders, and serial-less USB sticks without climbing to root hubs), canonicalizes mount sources, confirms by typing the serial number, opens with `O_EXCL` and re-verifies identity/mounts/swaps before writing byte 0, verifies byte-for-byte read-back, and supports `--dry-run`
+  * `update`: computes local SHA-256 digests, creates a private remote `mktemp -d /tmp/ferrite-update.XXXXXX` staging directory, validates local SFTP paths, uploads `kernel8.img` and `system.img` over `sftp`, verifies remote SHA-256 digests both before and inside interactive `sudo` (with inherited terminal stdio), keeps `.prev` backups, stages `.new` files with `sync` and atomic `mv` into `/boot`, cleans up the staging directory, and runs `sudo reboot` only after install exits 0 unless `--no-reboot` is passed
+  * Integration notes for lead / Track 4: once `accounts` fixes its borrow error and adds `--list`, `build` automatically switches from the 11-name fallback to `accounts --list`, and `image` can optionally depend on `fe-users` directly in `xtask/Cargo.toml` for in-process Argon2id hashing
 * Track 16 (`run.rs`, `test.rs`):
   * `run`: launch `$FERRITE_QEMU` (`-M raspi4b`) with serial stdio, `-nic user,hostfwd=tcp:127.0.0.1:PORT-:22`, SD or xHCI USB devices (see `docs/kernel-open.md` section 3), headless mode, QMP `screendump`, QMP `input-send-event` and timeout handling
   * `test`: run named headless end to end tests (serial login prompt, SSH login with generated key, command execution, scp checksum check, reboot persistence and screenshots) with per-test timeouts and a concise summary

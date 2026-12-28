@@ -1,0 +1,5 @@
+# Interactive shell defaults
+HISTSIZE=1000
+PS1='\u@\h:\w\$ '
+alias ll='ls -la'
+alias la='ls -A'
