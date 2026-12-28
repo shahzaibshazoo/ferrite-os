@@ -391,24 +391,27 @@ pub fn timeout(args: &[String]) -> i32 {
         .positional("COMMAND", "Command and arguments", 1, usize::MAX);
     let matches = match options(&command, args) {
         Ok(m) => m,
-        Err(code) => return code,
+        Err(0) => return 0,
+        Err(_) => return 125,
     };
 
     let dur_str = &matches.named("DURATION")[0];
     let Some(dur) = parse_duration(dur_str) else {
-        return usage(
+        let _ = usage(
             "timeout",
             format_args!("invalid time interval {}", quote(dur_str)),
         );
+        return 125;
     };
     let kill_after = match matches.value("kill-after") {
         Some(k) => match parse_duration(k) {
             Some(d) => Some(d),
             None => {
-                return usage(
+                let _ = usage(
                     "timeout",
                     format_args!("invalid time interval {}", quote(k)),
                 );
+                return 125;
             }
         },
         None => None,
@@ -416,7 +419,10 @@ pub fn timeout(args: &[String]) -> i32 {
     let sig = match matches.value("signal") {
         Some(s) => match parse_signal(s) {
             Some(n) => n,
-            None => return usage("timeout", format_args!("invalid signal {}", quote(s))),
+            None => {
+                let _ = usage("timeout", format_args!("invalid signal {}", quote(s)));
+                return 125;
+            }
         },
         None => signal::SIGTERM,
     };

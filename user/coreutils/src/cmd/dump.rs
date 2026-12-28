@@ -982,6 +982,23 @@ fn od_addr_width(radix: AddrRadix) -> usize {
     }
 }
 
+fn od_alignment(formats: &[OdFormat]) -> (usize, usize) {
+    let lcm_bytes = formats
+        .iter()
+        .map(|f| od_field_width(f.kind).0)
+        .max()
+        .unwrap_or(1);
+    let block_cols = formats
+        .iter()
+        .map(|f| {
+            let (unit, cell) = od_field_width(f.kind);
+            (lcm_bytes / unit) * cell
+        })
+        .max()
+        .unwrap_or(1);
+    (lcm_bytes, block_cols)
+}
+
 fn format_od_line(
     out: &mut String,
     radix: AddrRadix,
@@ -991,6 +1008,7 @@ fn format_od_line(
     formats: &[OdFormat],
 ) {
     let aw = od_addr_width(radix);
+    let (lcm_bytes, block_cols) = od_alignment(formats);
     for (fi, fmt) in formats.iter().enumerate() {
         if fi == 0 {
             match radix {
@@ -1011,10 +1029,10 @@ fn format_od_line(
             }
         }
         let body_start = out.len();
-        format_od_fields(out, fmt.kind, data);
+        format_od_fields(out, fmt.kind, data, lcm_bytes, block_cols);
         if fmt.show_ascii {
-            // Align `>ascii<` to a full line's field width.
-            let full_len = od_full_fields_len(fmt.kind, line_width);
+            // Align `>ascii<` to a full line's aligned field width.
+            let full_len = line_width.div_ceil(lcm_bytes) * block_cols;
             let used = out.len() - body_start;
             for _ in used..full_len {
                 out.push(' ');
@@ -1057,21 +1075,29 @@ fn od_field_width(kind: OdKind) -> (usize, usize) {
     }
 }
 
-fn od_full_fields_len(kind: OdKind, line_width: usize) -> usize {
-    let (unit, cell) = od_field_width(kind);
-    line_width.div_ceil(unit) * cell
-}
-
 fn read_le_bytes(chunk: &[u8]) -> [u8; 8] {
     let mut b = [0u8; 8];
     b[..chunk.len().min(8)].copy_from_slice(&chunk[..chunk.len().min(8)]);
     b
 }
 
-fn format_od_fields(out: &mut String, kind: OdKind, data: &[u8]) {
+fn format_od_fields(
+    out: &mut String,
+    kind: OdKind,
+    data: &[u8],
+    lcm_bytes: usize,
+    block_cols: usize,
+) {
     let (unit, cell) = od_field_width(kind);
     let inner = cell - 1;
-    for chunk in data.chunks(unit) {
+    let items_per_block = (lcm_bytes / unit).max(1);
+    for (idx, chunk) in data.chunks(unit).enumerate() {
+        let pos = idx % items_per_block;
+        let slot =
+            ((pos + 1) * block_cols) / items_per_block - (pos * block_cols) / items_per_block;
+        for _ in 0..slot.saturating_sub(cell) {
+            out.push(' ');
+        }
         let b = read_le_bytes(chunk);
         match kind {
             OdKind::Named => {
