@@ -121,6 +121,11 @@ pub fn lock_stuck(address: usize) -> ! {
     panic!("spin lock at {address:x} is never released")
 }
 
+/// True once a core has entered the panic handler.
+pub fn is_panicking() -> bool {
+    PANICKING.load(Ordering::Relaxed) != 0
+}
+
 /// Changes the time between a panic and the restart.
 pub fn set_wait(seconds: u64) {
     SECONDS.store(seconds, Ordering::Relaxed);

@@ -17,7 +17,7 @@ const MS: u64 = 1_000_000;
 
 pub fn run() {
     crate::panic::set_wait(0);
-    let tests: [(&str, fn()); 26] = [
+    let tests: [(&str, fn()); 27] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),
         ("device memory is aligned and uncached", device_memory),
@@ -67,6 +67,10 @@ pub fn run() {
         (
             "clock governor tracks busiest core instead of sum",
             governor_load,
+        ),
+        (
+            "uart try_send serializes FIFO check and write across cores",
+            uart_tx_lock,
         ),
     ];
     let mut n = 0;
@@ -1355,4 +1359,8 @@ fn screen_mode_change() {
 
 fn governor_load() {
     crate::dev::board::selftest_governor_load();
+}
+
+fn uart_tx_lock() {
+    crate::uart::selftest_tx_lock();
 }
