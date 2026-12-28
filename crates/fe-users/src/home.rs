@@ -11,7 +11,7 @@ use fe_ulib::io::{Read, Write};
 use fe_ulib::prelude::*;
 use fe_ulib::{Errno, path, process, rand};
 
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 use crate::host_fs;
 use crate::{Database, Error, Result, User};
 
@@ -30,7 +30,7 @@ const SKELETON: &str = "/usr/share/defaults/home";
 /// Deeper trees in the skeleton are a mistake, for example a link loop.
 const MAX_DEPTH: usize = 16;
 /// Maximum directory depth when deleting a user home tree with pinned fds.
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 const MAX_REMOVE_DEPTH: usize = 256;
 
 /// What [`Database::add_user`] did about the home directory.
@@ -63,7 +63,7 @@ fn give(database: &Database, at: &str, user: &User) -> Result<()> {
     }
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 fn fchown_user(database: &Database, file: &fs::File, user: &User) -> Result<()> {
     match host_fs::fchown_fd(file, Some(user.uid), Some(user.gid)) {
         Err(Errno::EPERM) if !database.is_system() => Ok(()),
@@ -71,7 +71,7 @@ fn fchown_user(database: &Database, file: &fs::File, user: &User) -> Result<()> 
     }
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 fn fchown_root(is_system: bool, file: &fs::File) -> Result<()> {
     match host_fs::fchown_fd(file, Some(0), Some(0)) {
         Err(Errno::EPERM) if !is_system => Ok(()),
@@ -179,7 +179,7 @@ fn copy_tree(from: &str, to: &str, depth: usize, made: &mut Vec<String>) -> Resu
     Ok(())
 }
 
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 fn repair_owned_children_fd(
     database: &Database,
     home_fd: &fs::File,
@@ -200,7 +200,7 @@ fn repair_owned_children_fd(
         }
         let names = host_fs::read_dir_names(&dir_fd)?;
         for name in names {
-            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
                 continue;
             }
             let child_fd = match host_fs::openat_entry(&dir_fd, &name) {
@@ -315,7 +315,7 @@ fn repair_existing(
     parent_dev: u32,
     user: &User,
 ) -> Result<()> {
-    #[cfg(not(target_os = "none"))]
+    #[cfg(target_os = "linux")]
     {
         let parent_fd = open_dir_no_follow(home_parent)?;
         let parent_meta = parent_fd.metadata()?;
@@ -476,11 +476,11 @@ fn open_dir_no_follow(dir: &str) -> Result<fs::File> {
 
 /// Remove every entry inside `root_fd` using descriptor-pinned `openat` and
 /// `unlinkat` calls so a racing symlink swap can never escape the tree.
-#[cfg(not(target_os = "none"))]
+#[cfg(target_os = "linux")]
 fn remove_tree_fd(root_fd: fs::File, root_dev: u32, is_system: bool) -> Result<()> {
     struct Frame {
         dir: fs::File,
-        names: Vec<String>,
+        names: Vec<Vec<u8>>,
         idx: usize,
         depth: usize,
     }
@@ -513,7 +513,7 @@ fn remove_tree_fd(root_fd: fs::File, root_dev: u32, is_system: bool) -> Result<(
 
         let name = frame.names[frame.idx].clone();
         frame.idx += 1;
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
             return Err(Error::Insecure);
         }
 
@@ -654,7 +654,7 @@ pub(crate) fn discard(database: &Database, user: &User) {
     let Ok((home, home_name)) = location(database, user) else {
         return;
     };
-    #[cfg(not(target_os = "none"))]
+    #[cfg(target_os = "linux")]
     {
         let home_parent = database.path("/home");
         let Ok(parent_fd) = open_dir_no_follow(&home_parent) else {
@@ -692,15 +692,15 @@ pub(crate) fn discard(database: &Database, user: &User) {
 /// ready either to be restored on abort (`InUse`) or destroyed after database
 /// commit.
 pub(crate) struct StagedHome {
-    #[cfg(not(target_os = "none"))]
+    #[cfg(target_os = "linux")]
     parent_fd: fs::File,
-    #[cfg(not(target_os = "none"))]
+    #[cfg(target_os = "linux")]
     aside_fd: fs::File,
-    #[cfg(not(target_os = "none"))]
+    #[cfg(target_os = "linux")]
     home_fd: fs::File,
-    #[cfg(not(target_os = "none"))]
+    #[cfg(target_os = "linux")]
     aside_name: String,
-    #[cfg(not(target_os = "none"))]
+    #[cfg(target_os = "linux")]
     home_name: String,
     #[cfg(target_os = "none")]
     aside_path: String,
@@ -719,10 +719,12 @@ impl StagedHome {
     /// Put the staged home directory back in place with its original ownership
     /// and permissions if removal is aborted before committing database files.
     pub(crate) fn restore(self) {
-        #[cfg(not(target_os = "none"))]
+        #[cfg(target_os = "linux")]
         {
-            let _ = host_fs::fchmod_fd(&self.home_fd, self.orig_mode);
+            // Restore ownership before mode bits while still inside the root-only
+            // staging directory so `fchown` cannot clear special mode bits.
             let _ = host_fs::fchown_fd(&self.home_fd, Some(self.orig_uid), Some(self.orig_gid));
+            let _ = host_fs::fchmod_fd(&self.home_fd, self.orig_mode);
             let _ =
                 host_fs::renameat_child(&self.aside_fd, "home", &self.parent_fd, &self.home_name);
             drop(self.home_fd);
@@ -731,8 +733,8 @@ impl StagedHome {
         }
         #[cfg(target_os = "none")]
         {
-            let _ = fs::set_permissions(&self.staged_path, Permissions::from_mode(self.orig_mode));
             let _ = fs::chown(&self.staged_path, Some(self.orig_uid), Some(self.orig_gid));
+            let _ = fs::set_permissions(&self.staged_path, Permissions::from_mode(self.orig_mode));
             let _ = fs::rename(&self.staged_path, &self.home_path);
             let _ = fs::remove_dir(&self.aside_path);
         }
@@ -741,7 +743,7 @@ impl StagedHome {
     /// Permanently delete the staged home directory tree without following any
     /// symbolic link or crossing mount points.
     pub(crate) fn destroy(self) -> Result<()> {
-        #[cfg(not(target_os = "none"))]
+        #[cfg(target_os = "linux")]
         {
             remove_tree_fd(self.home_fd, self.root_dev, self.is_system)?;
             host_fs::unlinkat_child(&self.aside_fd, "home", true)?;
@@ -757,6 +759,35 @@ impl StagedHome {
     }
 }
 
+/// Return true if `/home` is safe to operate on during home removal.
+///
+/// On a live system (`is_system`), `/home` must be a real directory owned by
+/// root and writable only by root (`mode & 0o022 == 0`).
+fn trusted_home_parent(is_system: bool, is_dir: bool, uid: u32, mode: u32) -> bool {
+    is_dir && (!is_system || (uid == 0 && mode & 0o022 == 0))
+}
+
+#[cfg(target_os = "linux")]
+fn verify_staged_home_identity(
+    aside_fd: &fs::File,
+    expected_dev: u32,
+    expected_ino: u64,
+) -> Result<()> {
+    let staged_fd = match host_fs::openat_dir(aside_fd, "home") {
+        Ok(fd) => fd,
+        Err(Errno::ELOOP | Errno::ENOTDIR) => return Err(Error::Insecure),
+        Err(e) => return Err(e.into()),
+    };
+    let staged_meta = staged_fd.metadata()?;
+    if !staged_meta.is_dir()
+        || staged_meta.dev() != expected_dev
+        || staged_meta.ino() != expected_ino
+    {
+        return Err(Error::Insecure);
+    }
+    Ok(())
+}
+
 /// Validate and stage a user's home directory into a private `0700` root-only
 /// directory, locking down its ownership and mode via descriptor-pinned calls
 /// before any tree traversal or database deletion happens.
@@ -767,7 +798,7 @@ pub(crate) fn stage_for_removal(database: &Database, user: &User) -> Result<Opti
     let (home, home_name) = location(database, user)?;
     let home_parent = database.path("/home");
 
-    #[cfg(not(target_os = "none"))]
+    #[cfg(target_os = "linux")]
     {
         let parent_fd = match open_dir_no_follow(&home_parent) {
             Ok(fd) => fd,
@@ -775,7 +806,12 @@ pub(crate) fn stage_for_removal(database: &Database, user: &User) -> Result<Opti
             Err(e) => return Err(e),
         };
         let parent_meta = parent_fd.metadata()?;
-        if !parent_meta.is_dir() || (database.is_system() && parent_meta.uid() != 0) {
+        if !trusted_home_parent(
+            database.is_system(),
+            parent_meta.is_dir(),
+            parent_meta.uid(),
+            parent_meta.mode(),
+        ) {
             return Err(Error::Insecure);
         }
         let home_fd = match host_fs::openat_dir(&parent_fd, &home_name) {
@@ -805,9 +841,8 @@ pub(crate) fn stage_for_removal(database: &Database, user: &User) -> Result<Opti
                 return Err(e.into());
             }
         };
-        if let Err(e) = host_fs::fchmod_fd(&aside_fd, 0o700)
-            .map_err(Error::from)
-            .and_then(|()| fchown_root(database.is_system(), &aside_fd))
+        if let Err(e) = fchown_root(database.is_system(), &aside_fd)
+            .and_then(|()| host_fs::fchmod_fd(&aside_fd, 0o700).map_err(Error::from))
         {
             drop(aside_fd);
             let _ = host_fs::unlinkat_child(&parent_fd, &aside_name, true);
@@ -817,6 +852,11 @@ pub(crate) fn stage_for_removal(database: &Database, user: &User) -> Result<Opti
             drop(aside_fd);
             let _ = host_fs::unlinkat_child(&parent_fd, &aside_name, true);
             return Err(e.into());
+        }
+        if let Err(e) = verify_staged_home_identity(&aside_fd, meta.dev(), meta.ino()) {
+            drop(home_fd);
+            drop(aside_fd);
+            return Err(e);
         }
         let staged = StagedHome {
             parent_fd,
@@ -851,8 +891,12 @@ pub(crate) fn stage_for_removal(database: &Database, user: &User) -> Result<Opti
             Err(e) => return Err(e.into()),
         };
         if parent_meta.is_symlink()
-            || !parent_meta.is_dir()
-            || (database.is_system() && parent_meta.uid() != 0)
+            || !trusted_home_parent(
+                database.is_system(),
+                parent_meta.is_dir(),
+                parent_meta.uid(),
+                parent_meta.mode(),
+            )
         {
             return Err(Error::Insecure);
         }
@@ -936,5 +980,58 @@ mod tests {
         assert!(!crosses_mount(true, 16, 16));
         assert!(!crosses_mount(false, 9, 16));
         assert!(!crosses_mount(false, 16, 16));
+    }
+
+    #[test]
+    fn trusted_home_parent_checks_root_ownership_and_no_group_or_other_write() {
+        assert!(trusted_home_parent(true, true, 0, 0o755));
+        assert!(trusted_home_parent(true, true, 0, 0o700));
+        assert!(!trusted_home_parent(true, true, 0, 0o775));
+        assert!(!trusted_home_parent(true, true, 0, 0o757));
+        assert!(!trusted_home_parent(true, true, 0, 0o1777));
+        assert!(!trusted_home_parent(true, true, 1000, 0o755));
+        assert!(!trusted_home_parent(true, false, 0, 0o755));
+        // Non-system test roots under `/tmp` remain allowed as long as they are directories.
+        assert!(trusted_home_parent(false, true, 1000, 0o777));
+        assert!(!trusted_home_parent(false, false, 1000, 0o755));
+    }
+
+    #[test]
+    fn verify_staged_home_identity_rejects_mismatched_inode_and_restore_preserves_mode() {
+        let dir = crate::testdir::TestDir::new("home-stage-verify");
+        let aside = dir.path("aside");
+        let moved = path::join(&aside, "home");
+        fs::create_dir_all(&moved).unwrap();
+        let aside_fd = open_dir_no_follow(&aside).unwrap();
+        let moved_meta = fs::symlink_metadata(&moved).unwrap();
+
+        assert!(verify_staged_home_identity(&aside_fd, moved_meta.dev(), moved_meta.ino()).is_ok());
+        assert_eq!(
+            verify_staged_home_identity(
+                &aside_fd,
+                moved_meta.dev(),
+                moved_meta.ino().wrapping_add(1)
+            ),
+            Err(Error::Insecure)
+        );
+
+        // Verify StagedHome::restore preserves special mode bits (e.g. setgid 02700)
+        // by applying fchown before fchmod.
+        let root_path = dir.path("root");
+        let db = Database::at(&root_path);
+        db.init().unwrap();
+        let ada = db.add_user(&crate::NewUser::new("ada")).unwrap().user;
+        let ada_home = db.path("/home/ada");
+        fs::set_permissions(&ada_home, Permissions::from_mode(0o2700)).unwrap();
+        let before_meta = fs::symlink_metadata(&ada_home).unwrap();
+        assert_eq!(before_meta.mode() & 0o7777, 0o2700);
+
+        let staged = stage_for_removal(&db, &ada).unwrap().unwrap();
+        staged.restore();
+
+        let after_meta = fs::symlink_metadata(&ada_home).unwrap();
+        assert_eq!(after_meta.mode() & 0o7777, 0o2700);
+        assert_eq!(after_meta.uid(), before_meta.uid());
+        assert_eq!(after_meta.gid(), before_meta.gid());
     }
 }

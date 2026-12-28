@@ -1302,3 +1302,87 @@ fn reserved_usernames_are_rejected_before_init() {
     assert!(root.db.users().unwrap().is_empty());
     assert!(root.db.groups().unwrap().is_empty());
 }
+
+#[test]
+fn removing_home_with_non_utf8_entries_succeeds() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = Root::initialised("remove-non-utf8");
+    let _ada = root.add("ada");
+    let home = root.dir.join("home/ada");
+    let outside = root.dir.join("outside_keep.txt");
+    fs::write(&outside, "keep me").unwrap();
+
+    let bad_file = home.join(OsStr::from_bytes(b"bad\xff\xfe.txt"));
+    fs::write(&bad_file, "junk").unwrap();
+    let bad_dir = home.join(OsStr::from_bytes(b"dir\x80\xff"));
+    fs::create_dir(&bad_dir).unwrap();
+    fs::write(bad_dir.join(OsStr::from_bytes(b"inner\xc3\x28")), "junk").unwrap();
+    symlink(&outside, bad_dir.join(OsStr::from_bytes(b"escape\xff"))).unwrap();
+
+    root.db
+        .remove_user(
+            "ada",
+            Removal {
+                home: true,
+                force: true,
+            },
+        )
+        .unwrap();
+
+    assert!(!home.exists());
+    let left: Vec<_> = fs::read_dir(root.file("home")).unwrap().collect();
+    assert!(left.is_empty(), "leftover entries under /home: {left:?}");
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "keep me");
+}
+
+#[test]
+fn reserved_groups_and_uid_zero_are_rejected_before_init() {
+    let root = Root::new("reserved-groups-uid0-before-init");
+    fs::create_dir_all(root.file("etc")).unwrap();
+    fs::create_dir_all(root.file("home")).unwrap();
+    let reference =
+        "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+
+    for name in ["root", "admin", "video"] {
+        assert_eq!(
+            root.db.add_group(name, None).err(),
+            Some(Error::InvalidName),
+            "add_group({name}, None)"
+        );
+    }
+    for gid in [0, fe_users::GID_ADMIN, fe_users::GID_VIDEO] {
+        assert_eq!(
+            root.db.add_group("custom", Some(gid)).err(),
+            Some(Error::Exists),
+            "add_group(custom, Some({gid}))"
+        );
+    }
+    assert_eq!(
+        root.db
+            .add_user(&NewUser {
+                uid: Some(0),
+                ..NewUser::new("mallory")
+            })
+            .err(),
+        Some(Error::Exists),
+        "add_user with uid 0 before init"
+    );
+    assert_eq!(
+        root.db
+            .add_user_with_hash(
+                &NewUser {
+                    uid: Some(0),
+                    ..NewUser::new("mallory")
+                },
+                reference
+            )
+            .err(),
+        Some(Error::Exists),
+        "add_user_with_hash with uid 0 before init"
+    );
+
+    assert!(root.db.users().unwrap().is_empty());
+    assert!(root.db.groups().unwrap().is_empty());
+}

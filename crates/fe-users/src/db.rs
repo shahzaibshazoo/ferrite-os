@@ -458,7 +458,11 @@ impl Database {
         };
         let gid = match leftover {
             Some(gid) => gid,
-            None if !groups.numbers(2).any(|g| g == uid) => uid,
+            None if !RESERVED_SYSTEM_GIDS.contains(&uid)
+                && !groups.numbers(2).any(|g| g == uid) =>
+            {
+                uid
+            }
             None => free_id(&taken)?,
         };
 
@@ -746,8 +750,11 @@ impl Database {
 
     /// Create a group. `None` picks a free number from 1000.
     pub fn add_group(&self, name: &str, gid: Option<u32>) -> Result<Group> {
-        if !valid_name(name) {
+        if !valid_name(name) || RESERVED_USER_NAMES.contains(&name) {
             return Err(Error::InvalidName);
+        }
+        if gid.is_some_and(|id| RESERVED_SYSTEM_GIDS.contains(&id)) {
+            return Err(Error::Exists);
         }
         let lock = self.lock()?;
         let mut groups: Table<Group> = self.table(GROUP)?;
@@ -779,7 +786,7 @@ impl Database {
         let lock = self.lock()?;
         let mut groups: Table<Group> = self.table(GROUP)?;
         let group = groups.find(name).ok_or(Error::NoSuchGroup)?;
-        if [0, GID_ADMIN, GID_VIDEO].contains(&group.gid) {
+        if RESERVED_SYSTEM_GIDS.contains(&group.gid) {
             return Err(Error::Protected);
         }
         let gid = group.gid;
@@ -812,12 +819,17 @@ fn proc_status_matches_live_uid(status: &str, uid: u32) -> bool {
     matches_uid && !zombie
 }
 
-/// Account names reserved for system entries created by [`Database::init`].
+/// Account and group names reserved for system entries created by [`Database::init`].
 const RESERVED_USER_NAMES: [&str; 3] = ["root", "admin", "video"];
+/// Group numbers reserved for system entries created by [`Database::init`].
+const RESERVED_SYSTEM_GIDS: [u32; 3] = [0, GID_ADMIN, GID_VIDEO];
 
 fn validate_new_user(new: &NewUser) -> Result<()> {
     if !valid_name(new.name) || RESERVED_USER_NAMES.contains(&new.name) {
         return Err(Error::InvalidName);
+    }
+    if new.uid == Some(0) {
+        return Err(Error::Exists);
     }
     if !valid_full_name(new.full_name) {
         return Err(Error::InvalidField("full name"));
