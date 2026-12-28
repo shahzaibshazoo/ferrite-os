@@ -5,6 +5,8 @@
 //! `poweroff`, `reboot`, `halt`). Responses are zero or more data lines
 //! followed by `ok`, or a single `error REASON` line.
 
+#[cfg(test)]
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -27,6 +29,12 @@ pub const CONTROL_SOCKET: &str = "init";
 const MAX_CMD_BYTES: usize = 256;
 /// Maximum simultaneous client connections.
 const MAX_CLIENTS: usize = 32;
+/// Maximum simultaneous connections allowed for any single non-root UID.
+const MAX_CLIENTS_PER_UID: usize = 8;
+/// Maximum combined connections across all non-root UIDs (reserving 8 slots for root).
+const MAX_NON_ROOT_CLIENTS: usize = 24;
+/// Upper bound on rejected connections drained in one `serve` pass.
+const MAX_REJECTS_PER_SERVE: usize = 16;
 /// Maximum time a client may stay idle before being disconnected.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -82,6 +90,8 @@ struct ClientConn {
 pub struct ControlServer {
     listener: LocalListener,
     clients: Vec<ClientConn>,
+    #[cfg(test)]
+    peer_uid_override: VecDeque<u32>,
 }
 
 impl ControlServer {
@@ -92,12 +102,25 @@ impl ControlServer {
         Ok(Self {
             listener,
             clients: Vec::new(),
+            #[cfg(test)]
+            peer_uid_override: VecDeque::new(),
         })
     }
 
-    /// Appends `PollFd` entries for the listener and all active client streams.
+    /// Returns the shortest remaining deadline among active control clients, if any.
+    pub fn next_wakeup(&self, now: Duration) -> Option<Duration> {
+        self.clients
+            .iter()
+            .map(|c| c.deadline.saturating_sub(now))
+            .min()
+    }
+
+    /// Appends `PollFd` entries for active client streams and, while below capacity, the listener.
     pub fn collect_poll_fds(&self, out: &mut Vec<PollFd>) {
-        out.push(poll::pollfd(&self.listener, POLLIN));
+        // Pause listener polling at MAX_CLIENTS so queued connections never cause a poll spin.
+        if self.clients.len() < MAX_CLIENTS {
+            out.push(poll::pollfd(&self.listener, POLLIN));
+        }
         for client in &self.clients {
             match client.phase {
                 ClientPhase::Reading => out.push(poll::pollfd(&client.stream, POLLIN)),
@@ -105,6 +128,15 @@ impl ControlServer {
                 ClientPhase::WaitingStop { .. } => {}
             }
         }
+    }
+
+    fn allows_client_uid(&self, uid: u32) -> bool {
+        if uid == 0 {
+            return self.clients.len() < MAX_CLIENTS;
+        }
+        let same_uid = self.clients.iter().filter(|c| c.uid == uid).count();
+        let non_root = self.clients.iter().filter(|c| c.uid != 0).count();
+        same_uid < MAX_CLIENTS_PER_UID && non_root < MAX_NON_ROOT_CLIENTS
     }
 
     /// Accepts waiting clients, executes ready commands, and flushes pending replies.
@@ -116,29 +148,10 @@ impl ControlServer {
     ) -> ControlAction {
         let now = sys.now_monotonic();
 
-        // Accept newly queued connections.
-        while self.clients.len() < MAX_CLIENTS {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(true);
-                    let uid = stream.peer_uid().unwrap_or(u32::MAX);
-                    self.clients.push(ClientConn {
-                        stream,
-                        uid,
-                        read_buf: Vec::new(),
-                        phase: ClientPhase::Reading,
-                        deadline: now + CLIENT_TIMEOUT,
-                    });
-                }
-                Err(Errno::EAGAIN | Errno::EINTR) => break,
-                Err(e) => {
-                    log.warn(now, &format!("Control accept failed: {e}"));
-                    break;
-                }
-            }
-        }
+        self.accept_pending(now, log);
 
         let mut action = ControlAction::None;
+        let mut dropped_any = false;
         let mut idx = 0;
         while idx < self.clients.len() {
             let mut drop_client = false;
@@ -263,12 +276,53 @@ impl ControlServer {
 
             if drop_client {
                 self.clients.swap_remove(idx);
+                dropped_any = true;
             } else {
                 idx += 1;
             }
         }
 
+        if dropped_any {
+            self.accept_pending(now, log);
+        }
+
         action
+    }
+
+    fn accept_pending(&mut self, now: Duration, log: &mut InitLog) {
+        let mut rejected = 0usize;
+        while self.clients.len() < MAX_CLIENTS && rejected < MAX_REJECTS_PER_SERVE {
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(true);
+                    #[cfg(test)]
+                    let uid = self
+                        .peer_uid_override
+                        .pop_front()
+                        .unwrap_or_else(|| stream.peer_uid().unwrap_or(u32::MAX));
+                    #[cfg(not(test))]
+                    let uid = stream.peer_uid().unwrap_or(u32::MAX);
+
+                    if !self.allows_client_uid(uid) {
+                        let _ = stream.write(b"error too many connections\n");
+                        rejected += 1;
+                        continue;
+                    }
+                    self.clients.push(ClientConn {
+                        stream,
+                        uid,
+                        read_buf: Vec::new(),
+                        phase: ClientPhase::Reading,
+                        deadline: now + CLIENT_TIMEOUT,
+                    });
+                }
+                Err(Errno::EAGAIN | Errno::EINTR) => break,
+                Err(e) => {
+                    log.warn(now, &format!("Control accept failed: {e}"));
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -618,6 +672,117 @@ mod tests {
             "restart must return an error when respawn fails, got: {text:?}"
         );
         assert_eq!(sup.state("demo"), Some(ServiceState::Failed));
+    }
+
+    #[test]
+    fn pauses_listener_poll_at_max_clients_without_spinning() {
+        let mut sys = MockSystem::new("ctrl_max_clients");
+        let mut log = InitLog::new(false);
+        let mut sup = Supervisor::new(&SystemSettings::default());
+        let sock_name = format!("init-ctrl-max-{}", process::id());
+        let mut server = ControlServer::bind(&sock_name).unwrap();
+
+        // Fill all 32 slots (24 non-root across 3 UIDs + 8 root) and queue a 33rd connection.
+        for uid in [1000u32, 1001, 1002] {
+            for _ in 0..MAX_CLIENTS_PER_UID {
+                server.peer_uid_override.push_back(uid);
+            }
+        }
+        for _ in 0..=(MAX_CLIENTS - MAX_NON_ROOT_CLIENTS) {
+            server.peer_uid_override.push_back(0);
+        }
+
+        let mut conns = Vec::new();
+        for _ in 0..=MAX_CLIENTS {
+            let s = LocalStream::connect(&sock_name).unwrap();
+            s.set_nonblocking(true).unwrap();
+            conns.push(s);
+        }
+
+        let _ = server.serve(&mut sup, &mut sys, &mut log);
+        assert_eq!(server.clients.len(), MAX_CLIENTS);
+
+        // With 32 active clients and the 33rd queued on the listener, poll_fds must NOT
+        // include the listener, and polling must sleep rather than immediately returning POLLIN.
+        let mut fds = Vec::new();
+        server.collect_poll_fds(&mut fds);
+        let listener_fd = poll::pollfd(&server.listener, POLLIN).fd;
+        assert!(
+            !fds.iter().any(|p| p.fd == listener_fd),
+            "listener must be omitted from poll set when at MAX_CLIENTS"
+        );
+        let ready = poll::poll(&mut fds, Some(Duration::from_millis(25))).unwrap();
+        assert_eq!(
+            ready, 0,
+            "poll must not spin immediately while at MAX_CLIENTS with a 33rd connection pending"
+        );
+
+        // Closing one active client re-enables listener polling and serves the 33rd connection.
+        drop(conns.remove(0));
+        let _ = server.serve(&mut sup, &mut sys, &mut log);
+        assert_eq!(server.clients.len(), MAX_CLIENTS);
+        conns.last_mut().unwrap().write_all(b"list\n").unwrap();
+        let _ = server.serve(&mut sup, &mut sys, &mut log);
+        let mut buf = [0u8; 64];
+        let n = conns.last_mut().unwrap().read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ok\n");
+    }
+
+    #[test]
+    fn enforces_per_uid_connection_cap_and_reserves_slots_for_root() {
+        let mut sys = MockSystem::new("ctrl_uid_cap");
+        let mut log = InitLog::new(false);
+        let mut sup = Supervisor::new(&SystemSettings::default());
+        let sock_name = format!("init-ctrl-uidcap-{}", process::id());
+        let mut server = ControlServer::bind(&sock_name).unwrap();
+
+        // Single non-root UID 1000 can open up to MAX_CLIENTS_PER_UID (8) connections; 9th is rejected.
+        let mut u1000 = Vec::new();
+        for _ in 0..=MAX_CLIENTS_PER_UID {
+            server.peer_uid_override.push_back(1000);
+            let s = LocalStream::connect(&sock_name).unwrap();
+            s.set_nonblocking(true).unwrap();
+            u1000.push(s);
+        }
+        let _ = server.serve(&mut sup, &mut sys, &mut log);
+        assert_eq!(server.clients.len(), MAX_CLIENTS_PER_UID);
+
+        let mut buf = [0u8; 128];
+        let n = u1000.last_mut().unwrap().read(&mut buf).unwrap();
+        let rejected_msg = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            rejected_msg.contains("error too many connections"),
+            "9th connection from same non-root UID must be rejected, got: {rejected_msg:?}"
+        );
+
+        // Fill remaining non-root slots with UIDs 1001 and 1002 (total 24 = MAX_NON_ROOT_CLIENTS).
+        let mut others = Vec::new();
+        for uid in [1001u32, 1002] {
+            for _ in 0..MAX_CLIENTS_PER_UID {
+                server.peer_uid_override.push_back(uid);
+                let s = LocalStream::connect(&sock_name).unwrap();
+                s.set_nonblocking(true).unwrap();
+                others.push(s);
+            }
+        }
+        let _ = server.serve(&mut sup, &mut sys, &mut log);
+        assert_eq!(server.clients.len(), MAX_NON_ROOT_CLIENTS);
+
+        // Another non-root UID 1003 is rejected because the remaining 8 slots are reserved for root.
+        server.peer_uid_override.push_back(1003);
+        let mut u1003 = LocalStream::connect(&sock_name).unwrap();
+        u1003.set_nonblocking(true).unwrap();
+        let _ = server.serve(&mut sup, &mut sys, &mut log);
+        let n = u1003.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("error too many connections"));
+
+        // Root (UID 0) can still connect and execute commands without starvation.
+        server.peer_uid_override.push_back(0);
+        let mut root_conn = LocalStream::connect(&sock_name).unwrap();
+        root_conn.write_all(b"list\n").unwrap();
+        let _ = server.serve(&mut sup, &mut sys, &mut log);
+        let n = root_conn.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ok\n");
     }
 
     #[test]

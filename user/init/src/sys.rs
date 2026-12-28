@@ -120,6 +120,12 @@ pub trait System {
 
     /// Takes the lowest pending notified signal, if any.
     fn take_signal(&mut self) -> Option<i32>;
+
+    /// Lists live non-zombie user process PIDs other than pid 1 and `self`.
+    fn list_other_user_pids(&mut self) -> Vec<u32>;
+
+    /// Sends `sig` to every user process other than pid 1 and `self`.
+    fn kill_all_other_processes(&mut self, sig: i32) -> Result<()>;
 }
 
 /// Real operating system implementation backed by `fe-ulib`.
@@ -331,6 +337,46 @@ impl System for RealSystem {
     fn take_signal(&mut self) -> Option<i32> {
         signal::take()
     }
+
+    fn list_other_user_pids(&mut self) -> Vec<u32> {
+        #[cfg(target_os = "none")]
+        {
+            let self_pid = process::id();
+            let Ok(procs) = sys::processes() else {
+                return Vec::new();
+            };
+            procs
+                .into_iter()
+                .filter(|p| {
+                    p.pid > 1
+                        && (p.pid as u32) != self_pid
+                        && p.ppid != 0
+                        && p.name[0] != b'['
+                        && p.state != fe_ulib::abi::process::ProcState::Zombie
+                })
+                .map(|p| p.pid as u32)
+                .collect()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            Vec::new()
+        }
+    }
+
+    fn kill_all_other_processes(&mut self, sig: i32) -> Result<()> {
+        #[cfg(target_os = "none")]
+        {
+            match process::kill(-1, sig) {
+                Ok(()) | Err(Errno::ESRCH) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = sig;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -456,6 +502,8 @@ pub mod mock {
         pub mounts: Vec<MountCall>,
         /// Recorded unmount calls in execution order.
         pub umounts: Vec<String>,
+        /// Live mock PIDs still running at the moment each `umount` was called.
+        pub live_procs_at_umount: Vec<(String, Vec<u32>)>,
         /// Injected mount failures keyed by target or `"source->target"`.
         pub fail_mounts: BTreeMap<String, Errno>,
         /// Injected unmount failures keyed by target.
@@ -504,6 +552,7 @@ pub mod mock {
                 devices: BTreeMap::new(),
                 mounts: Vec::new(),
                 umounts: Vec::new(),
+                live_procs_at_umount: Vec::new(),
                 fail_mounts: BTreeMap::new(),
                 fail_umounts: BTreeMap::new(),
                 hostnames: Vec::new(),
@@ -532,6 +581,23 @@ pub mod mock {
         pub fn with_real_processes(mut self) -> Self {
             self.use_real_processes = true;
             self
+        }
+
+        /// Inserts a running unmanaged process (not owned by any service) for shutdown tests.
+        pub fn add_unmanaged_process(&mut self, program: &str, behavior: MockProcBehavior) -> u32 {
+            let pid = self.next_pid;
+            self.next_pid += 1;
+            self.procs.insert(
+                pid,
+                MockProc {
+                    pid,
+                    program: String::from(program),
+                    started_at: self.monotonic,
+                    behavior,
+                    terminated: None,
+                },
+            );
+            pid
         }
 
         /// Registers a virtual block device that becomes visible at `appear_at`.
@@ -672,6 +738,14 @@ pub mod mock {
             if let Some(&err) = self.fail_umounts.get(target) {
                 return Err(err);
             }
+            self.advance_mock_procs();
+            let live: Vec<u32> = self
+                .procs
+                .values()
+                .filter(|p| p.terminated.is_none())
+                .map(|p| p.pid)
+                .collect();
+            self.live_procs_at_umount.push((String::from(target), live));
             self.umounts.push(String::from(target));
             Ok(())
         }
@@ -813,6 +887,29 @@ pub mod mock {
 
         fn take_signal(&mut self) -> Option<i32> {
             self.pending_signals.pop_front()
+        }
+
+        fn list_other_user_pids(&mut self) -> Vec<u32> {
+            if self.use_real_processes {
+                return Vec::new();
+            }
+            self.advance_mock_procs();
+            self.procs
+                .values()
+                .filter(|p| p.pid > 1 && p.terminated.is_none())
+                .map(|p| p.pid)
+                .collect()
+        }
+
+        fn kill_all_other_processes(&mut self, sig: i32) -> Result<()> {
+            if self.use_real_processes {
+                return Ok(());
+            }
+            let pids = self.list_other_user_pids();
+            for pid in pids {
+                let _ = self.kill(pid, sig);
+            }
+            Ok(())
         }
     }
 }

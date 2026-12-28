@@ -26,6 +26,10 @@ const EMERGENCY_SHELL: &str = "/bin/sh";
 const EMERGENCY_RESPAWN_DELAY: Duration = Duration::from_secs(2);
 /// Poll step interval during clean shutdown.
 const SHUTDOWN_POLL_STEP: Duration = Duration::from_millis(50);
+/// Grace period after sending `SIGTERM` to remaining unmanaged user processes on shutdown.
+const OTHER_PROC_TERM_GRACE: Duration = Duration::from_secs(2);
+/// Reap wait after sending `SIGKILL` to stubborn unmanaged user processes on shutdown.
+const OTHER_PROC_KILL_GRACE: Duration = Duration::from_secs(1);
 
 /// Configuration knobs for [`run_init`].
 #[derive(Clone, Debug)]
@@ -293,6 +297,11 @@ pub fn run_init(sys: &mut dyn System, opts: BootOptions) -> BootSummary {
         if emergency_active && let Some(at) = emergency.next_spawn_at {
             wait = wait.min(at.saturating_sub(now));
         }
+        if let Some(server) = &control
+            && let Some(ctrl_wait) = server.next_wakeup(now)
+        {
+            wait = wait.min(ctrl_wait);
+        }
         match sys.poll_fds(&mut poll_buf, Some(wait)) {
             Ok(_) | Err(Errno::EINTR) => {}
             Err(e) => {
@@ -387,6 +396,10 @@ fn perform_shutdown(
     supervisor.drain_logs();
     let _ = supervisor.reap_children(sys, log);
 
+    // Signal all remaining unmanaged user processes (login shells, background jobs)
+    // before saving the clock and unmounting /data so filesystems are not busy.
+    stop_remaining_user_processes(sys, supervisor, log);
+
     setup::save_clock(sys, log);
     if let Err(e) = sys.sync() {
         log.warn(
@@ -406,6 +419,64 @@ fn perform_shutdown(
             sys.now_monotonic(),
             &format!("power({action:?}) failed: {e}"),
         );
+    }
+}
+
+fn stop_remaining_user_processes(
+    sys: &mut dyn System,
+    supervisor: &mut Supervisor,
+    log: &mut InitLog,
+) {
+    let remaining = sys.list_other_user_pids();
+    if let Err(e) = sys.kill_all_other_processes(SIGTERM) {
+        log.warn(
+            sys.now_monotonic(),
+            &format!("SIGTERM to remaining processes failed: {e}"),
+        );
+    }
+    if !remaining.is_empty() {
+        log.info(
+            sys.now_monotonic(),
+            &format!(
+                "Sent SIGTERM to {} remaining user process(es)",
+                remaining.len()
+            ),
+        );
+        let term_deadline = sys.now_monotonic() + OTHER_PROC_TERM_GRACE;
+        loop {
+            let _ = supervisor.reap_children(sys, log);
+            if sys.list_other_user_pids().is_empty() || sys.now_monotonic() >= term_deadline {
+                break;
+            }
+            sys.sleep(SHUTDOWN_POLL_STEP);
+        }
+    } else {
+        let _ = supervisor.reap_children(sys, log);
+    }
+
+    let stubborn = sys.list_other_user_pids();
+    if !stubborn.is_empty() {
+        log.warn(
+            sys.now_monotonic(),
+            &format!(
+                "Sending SIGKILL to {} remaining user process(es)",
+                stubborn.len()
+            ),
+        );
+        if let Err(e) = sys.kill_all_other_processes(SIGKILL) {
+            log.warn(
+                sys.now_monotonic(),
+                &format!("SIGKILL to remaining processes failed: {e}"),
+            );
+        }
+        let kill_deadline = sys.now_monotonic() + OTHER_PROC_KILL_GRACE;
+        loop {
+            let _ = supervisor.reap_children(sys, log);
+            if sys.list_other_user_pids().is_empty() || sys.now_monotonic() >= kill_deadline {
+                break;
+            }
+            sys.sleep(SHUTDOWN_POLL_STEP);
+        }
     }
 }
 
@@ -656,6 +727,71 @@ mod tests {
         assert!(
             !sys.spawn_log.iter().any(|r| r.program == "/bin/login"),
             "serial-login must not be spawned on /dev/console while emergency shell is active"
+        );
+    }
+
+    #[test]
+    fn shutdown_signals_and_kills_unmanaged_user_processes_before_unmount() {
+        let mut sys = MockSystem::new("boot_shutdown_all");
+        sys.realtime = SystemTime::from_unix_nanos(1_760_000_000 * 1_000_000_000);
+        sys.add_device(
+            "blk0p2",
+            Duration::ZERO,
+            MockSystem::make_ext2_image("FERRITE_DATA"),
+        );
+
+        let soft_pid = sys.add_unmanaged_process(
+            "/bin/user-session",
+            crate::sys::mock::MockProcBehavior {
+                exit_after: None,
+                exit_status: fe_ulib::abi::process::WaitStatus::Exited(0),
+                ignore_sigterm: false,
+            },
+        );
+        let stubborn_pid = sys.add_unmanaged_process(
+            "/bin/stubborn-bg",
+            crate::sys::mock::MockProcBehavior {
+                exit_after: None,
+                exit_status: fe_ulib::abi::process::WaitStatus::Exited(0),
+                ignore_sigterm: true,
+            },
+        );
+
+        sys.pending_signals.push_back(SIGTERM);
+        let opts = BootOptions {
+            mount: MountOptions {
+                wait_limit: Duration::from_secs(1),
+                poll_step: Duration::from_millis(10),
+            },
+            socket_name: format!("init-boot-shutall-{}", process::id()),
+            console_log: false,
+            run_forever: false,
+        };
+        let summary = run_init(&mut sys, opts);
+        assert_eq!(summary.power_action, Some(Power::Off));
+
+        assert!(
+            sys.kill_log.contains(&(soft_pid, SIGTERM)),
+            "unmanaged soft process must receive SIGTERM during shutdown"
+        );
+        assert!(
+            sys.kill_log.contains(&(stubborn_pid, SIGTERM)),
+            "unmanaged stubborn process must receive SIGTERM during shutdown"
+        );
+        assert!(
+            sys.kill_log.contains(&(stubborn_pid, SIGKILL)),
+            "unmanaged stubborn process must receive SIGKILL after grace period"
+        );
+
+        let data_umount_live = sys
+            .live_procs_at_umount
+            .iter()
+            .find(|(t, _)| t == "/data")
+            .map(|(_, pids)| pids.clone())
+            .expect("/data must be unmounted");
+        assert!(
+            data_umount_live.is_empty(),
+            "all user processes must be gone before unmounting /data, still live: {data_umount_live:?}"
         );
     }
 }
