@@ -238,7 +238,7 @@ impl Pipe {
                 let min_growth_cap = if buf.len() <= ATOMIC {
                     min_needed_cap
                 } else {
-                    (cap * 2).max(ATOMIC).min(CAPACITY)
+                    (cap * 2).clamp(ATOMIC, CAPACITY)
                 };
                 if max_quota_cap < min_growth_cap {
                     return (None, false);
