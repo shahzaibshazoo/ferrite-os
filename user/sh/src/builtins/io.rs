@@ -1,6 +1,7 @@
 //! Output and input builtins: `echo`, `printf`, and `read`.
 
 use alloc::collections::BTreeMap;
+use core::fmt::Write;
 use fe_ulib::abi::tty::{ECHO, ICANON, Termios};
 use fe_ulib::prelude::*;
 use fe_ulib::{Errno, term};
@@ -120,23 +121,29 @@ pub(super) fn printf_quote(s: &str) -> String {
     out
 }
 
-/// Parse an integer argument for `printf` (`%d`, `%i`, `%u`, `%o`, `%x`, `%X`).
+/// Parse the shared prefix and unsigned magnitude for `printf` integer
+/// conversions (`%d`, `%i`, `%u`, `%o`, `%x`, `%X`).
 ///
-/// Supports decimal, `0x` hex, leading-`0` octal, and `'c` / `"c` character
-/// constants.
-fn parse_printf_signed(shell: &Shell, s: &str, status: &mut i32) -> i64 {
+/// Supports decimal, `0x`/`0X` hex, leading-`0` octal, and `'c`/`"c` character
+/// constants. Clamps magnitude to `limit_for_sign(neg)` on overflow.
+fn parse_printf_int_core(
+    shell: &Shell,
+    s: &str,
+    status: &mut i32,
+    limit_for_sign: impl FnOnce(bool) -> u64,
+) -> Option<(bool, u64, bool)> {
     if s.is_empty() {
-        return 0;
+        return Some((false, 0, false));
     }
     if (s.starts_with('\'') || s.starts_with('"')) && s.len() > 1 {
         let mut chars = s[1..].chars();
         if let Some(ch) = chars.next() {
-            return ch as u32 as i64;
+            return Some((false, u64::from(ch as u32), false));
         }
     }
-    let trimmed = s.trim_start();
+    let trimmed = s.trim();
     if trimmed.is_empty() {
-        return 0;
+        return Some((false, 0, false));
     }
     let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
         (true, r)
@@ -156,47 +163,88 @@ fn parse_printf_signed(shell: &Shell, s: &str, status: &mut i32) -> i64 {
     if digits.is_empty() {
         shell.error(&format!("printf: {s}: invalid number"));
         *status = 1;
-        return 0;
+        return None;
     }
+    let limit = limit_for_sign(neg);
     let mut val: u64 = 0;
     let mut parsed_any = false;
     let mut had_junk = false;
     let mut overflow = false;
-    for ch in digits.chars() {
+    for (idx, ch) in digits.char_indices() {
         if let Some(d) = ch.to_digit(radix) {
             parsed_any = true;
-            if let Some(next) = val
-                .checked_mul(u64::from(radix))
-                .and_then(|v| v.checked_add(u64::from(d)))
-            {
-                val = next;
-            } else {
-                overflow = true;
-                val = u64::MAX;
+            if !overflow {
+                match val
+                    .checked_mul(u64::from(radix))
+                    .and_then(|v| v.checked_add(u64::from(d)))
+                {
+                    Some(next) if next <= limit => val = next,
+                    _ => {
+                        overflow = true;
+                        val = limit;
+                    }
+                }
             }
         } else {
-            if !ch.is_ascii_whitespace() {
+            if !digits[idx..].trim().is_empty() {
                 had_junk = true;
             }
             break;
         }
     }
-    if !parsed_any || had_junk || overflow {
+    if !parsed_any || had_junk {
         shell.error(&format!("printf: {s}: invalid number"));
         *status = 1;
         if !parsed_any {
-            return 0;
+            return None;
         }
+    } else if overflow {
+        shell.error(&format!("printf: {s}: numerical result out of range"));
+        *status = 1;
     }
+    Some((neg, val, overflow))
+}
+
+/// Parse a signed 64-bit integer argument for `printf` (`%d`, `%i`).
+///
+/// Enforces `i64::MIN..=i64::MAX`, reporting an overflow diagnostic and clamping
+/// to the boundary when out of range.
+fn parse_printf_signed(shell: &Shell, s: &str, status: &mut i32) -> i64 {
+    let Some((neg, val, _overflow)) = parse_printf_int_core(shell, s, status, |neg| {
+        if neg {
+            i64::MIN.unsigned_abs()
+        } else {
+            i64::MAX as u64
+        }
+    }) else {
+        return 0;
+    };
     if neg {
-        (val.wrapping_neg()) as i64
+        if val == i64::MIN.unsigned_abs() {
+            i64::MIN
+        } else {
+            -(val as i64)
+        }
     } else {
         val as i64
     }
 }
 
+/// Parse an unsigned 64-bit integer argument for `printf` (`%u`, `%o`, `%x`, `%X`).
+///
+/// Parses directly on `u64`, wrapping non-overflowing negative values like
+/// `strtoull` and clamping to `u64::MAX` with status 1 on overflow.
 fn parse_printf_unsigned(shell: &Shell, s: &str, status: &mut i32) -> u64 {
-    parse_printf_signed(shell, s, status) as u64
+    let Some((neg, val, overflow)) = parse_printf_int_core(shell, s, status, |_| u64::MAX) else {
+        return 0;
+    };
+    if overflow {
+        u64::MAX
+    } else if neg {
+        val.wrapping_neg()
+    } else {
+        val
+    }
 }
 
 fn parse_printf_float(shell: &Shell, s: &str, status: &mut i32) -> f64 {
@@ -216,6 +264,86 @@ fn parse_printf_float(shell: &Shell, s: &str, status: &mut i32) -> f64 {
             shell.error(&format!("printf: {s}: invalid number"));
             *status = 1;
             0.0
+        }
+    }
+}
+
+/// Format a finite non-negative float in C/POSIX scientific notation (`e+00`, `E-05`).
+fn format_printf_exp(mag: f64, prec: usize, upper: bool, alt: bool) -> String {
+    let raw = format!("{mag:.prec$e}");
+    let (mant, exp_str) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let mut out = String::from(mant);
+    if alt && !out.contains('.') {
+        out.push('.');
+    }
+    let e_ch = if upper { 'E' } else { 'e' };
+    let exp_sign = if exp < 0 { '-' } else { '+' };
+    let _ = write!(out, "{e_ch}{exp_sign}{:02}", exp.unsigned_abs());
+    out
+}
+
+/// Format a finite non-negative float for `%g` / `%G` per POSIX/ISO C rules.
+///
+/// Uses `p = prec.max(1)` significant digits, switching to `%e`/`%E` when the
+/// base-10 exponent `exp < -4` or `exp >= p`, and fixed-point with `p - 1 - exp`
+/// fractional digits otherwise. Strips trailing fractional zeros and a trailing
+/// decimal point unless the `#` (`alt`) flag is set.
+fn format_printf_g(mag: f64, prec: usize, upper: bool, alt: bool) -> String {
+    let p = prec.max(1);
+    let raw = format!("{mag:.*e}", p - 1);
+    let (mant, exp_str) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+
+    if exp < -4 || exp >= p as i32 {
+        let mut body = if alt {
+            let mut s = String::from(mant);
+            if !s.contains('.') {
+                s.push('.');
+            }
+            s
+        } else if mant.contains('.') {
+            mant.trim_end_matches('0').trim_end_matches('.').into()
+        } else {
+            String::from(mant)
+        };
+        let e_ch = if upper { 'E' } else { 'e' };
+        let exp_sign = if exp < 0 { '-' } else { '+' };
+        let _ = write!(body, "{e_ch}{exp_sign}{:02}", exp.unsigned_abs());
+        return body;
+    }
+
+    let digits: String = mant.chars().filter(|&c| c != '.').collect();
+    if exp >= 0 {
+        let int_len = ((exp as usize) + 1).min(digits.len());
+        let int_part = &digits[..int_len];
+        let frac_part = &digits[int_len..];
+        if alt {
+            format!("{int_part}.{frac_part}")
+        } else {
+            let trimmed = frac_part.trim_end_matches('0');
+            if trimmed.is_empty() {
+                String::from(int_part)
+            } else {
+                format!("{int_part}.{trimmed}")
+            }
+        }
+    } else {
+        let leading_zeros = (-exp - 1) as usize;
+        let mut frac = String::with_capacity(leading_zeros + digits.len());
+        for _ in 0..leading_zeros {
+            frac.push('0');
+        }
+        frac.push_str(&digits);
+        if alt {
+            format!("0.{frac}")
+        } else {
+            let trimmed = frac.trim_end_matches('0');
+            if trimmed.is_empty() {
+                String::from("0")
+            } else {
+                format!("0.{trimmed}")
+            }
         }
     }
 }
@@ -536,7 +664,7 @@ pub fn printf(shell: &mut Shell, args: &[String]) -> Exec<i32> {
                     let mut buf = [0u8; 4];
                     let slice: &[u8] = match raw_arg.chars().next() {
                         Some(ch) => ch.encode_utf8(&mut buf).as_bytes(),
-                        None => b"",
+                        None => &[0u8],
                     };
                     pad_bytes(&mut out, slice, spec.width, spec.left, b' ');
                 }
@@ -606,7 +734,8 @@ pub fn printf(shell: &mut Shell, args: &[String]) -> Exec<i32> {
                 b'f' | b'F' | b'e' | b'E' | b'g' | b'G' => {
                     let v = parse_printf_float(shell, raw_arg, &mut status);
                     let prec = spec.precision.unwrap_or(6);
-                    let sign = if v.is_sign_negative() {
+                    let upper = conv.is_ascii_uppercase();
+                    let sign = if v.is_sign_negative() && !v.is_nan() {
                         "-"
                     } else if spec.plus {
                         "+"
@@ -616,24 +745,31 @@ pub fn printf(shell: &mut Shell, args: &[String]) -> Exec<i32> {
                         ""
                     };
                     let mag = v.abs();
-                    let body = match conv {
-                        b'f' | b'F' => format!("{mag:.prec$}"),
-                        b'e' => format!("{mag:.prec$e}"),
-                        b'E' => format!("{mag:.prec$E}"),
-                        b'g' | b'G' => {
-                            let p = prec.max(1);
-                            let s = format!("{mag:.*}", p.saturating_sub(1));
-                            if spec.alt {
-                                s
-                            } else if s.contains('.') {
-                                s.trim_end_matches('0').trim_end_matches('.').into()
-                            } else {
+                    let body = if mag.is_nan() {
+                        String::from(if upper { "NAN" } else { "nan" })
+                    } else if mag.is_infinite() {
+                        String::from(if upper { "INF" } else { "inf" })
+                    } else {
+                        match conv {
+                            b'f' | b'F' => {
+                                let mut s = format!("{mag:.prec$}");
+                                if spec.alt && !s.contains('.') {
+                                    s.push('.');
+                                }
                                 s
                             }
+                            b'e' => format_printf_exp(mag, prec, false, spec.alt),
+                            b'E' => format_printf_exp(mag, prec, true, spec.alt),
+                            b'g' => format_printf_g(mag, prec, false, spec.alt),
+                            b'G' => format_printf_g(mag, prec, true, spec.alt),
+                            _ => unreachable!(),
                         }
-                        _ => unreachable!(),
                     };
-                    let pad = if spec.zero && !spec.left { b'0' } else { b' ' };
+                    let pad = if spec.zero && !spec.left && mag.is_finite() {
+                        b'0'
+                    } else {
+                        b' '
+                    };
                     if pad == b'0' {
                         let mut assembled = Vec::new();
                         assembled.extend_from_slice(sign.as_bytes());

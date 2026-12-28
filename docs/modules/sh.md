@@ -41,6 +41,7 @@ The shell crate compiles cleanly with a shared core and three non-overlapping im
   - `type`, `command -v/-V`, `which`, and `source`/`.` check `Shell::find_in_path` when looking up a single `PATH` match and fall back to scanning `PATH` directly so multi-match `-a` and standalone unit tests work before Track 5 lands
   - `umask` validates options (`-S`, `-p`) and octal/symbolic mode syntax, then returns exit status 1 with a clear error because `fe-abi` and `fe-ulib` do not yet expose a `umask` system call
   - `times` prints `fe_ulib::time::process_cpu_time()` for shell CPU time and `0m0.000s` for split system and child fields because the ABI exposes total process CPU time only
+  - Special builtin error policy: `shift` out-of-range counts, invalid identifiers passed to `export`/`readonly`/`declare`/`local`/`unset`, and `unset` on readonly variables follow bash-compatible non-aborting semantics by reporting an error and returning status 1 rather than aborting non-interactive scripts. `break` and `continue` outside any loop warn and return status 0, and `cd` returns status 1 without aborting when `PWD` or `OLDPWD` is readonly.
 
 ### Track 7: interactive editing and history
 

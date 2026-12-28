@@ -941,12 +941,26 @@ fn control_flow_and_trap_and_jobs_and_kill() {
         Err(Flow::Return(42))
     );
 
+    // Outside any loop, `break` and `continue` warn and return 0 without aborting.
+    assert_eq!(sh.loop_depth, 0);
+    assert_eq!(dispatch(&mut sh, "break", &[]).unwrap(), Ok(0));
+    assert_eq!(dispatch(&mut sh, "break", &s(&["3"])).unwrap(), Ok(0));
+    assert_eq!(dispatch(&mut sh, "break", &s(&["0"])).unwrap(), Ok(1));
+    assert_eq!(dispatch(&mut sh, "continue", &[]).unwrap(), Ok(0));
+    assert_eq!(dispatch(&mut sh, "continue", &s(&["2"])).unwrap(), Ok(0));
+
+    // Inside nested loops, `break` and `continue` emit `Flow` clamped to `loop_depth`.
+    sh.loop_depth = 3;
     assert_eq!(
         dispatch(&mut sh, "break", &[]).unwrap(),
         Err(Flow::Break(1))
     );
     assert_eq!(
         dispatch(&mut sh, "break", &s(&["3"])).unwrap(),
+        Err(Flow::Break(3))
+    );
+    assert_eq!(
+        dispatch(&mut sh, "break", &s(&["99"])).unwrap(),
         Err(Flow::Break(3))
     );
     assert_eq!(dispatch(&mut sh, "break", &s(&["0"])).unwrap(), Ok(1));
@@ -959,6 +973,11 @@ fn control_flow_and_trap_and_jobs_and_kill() {
         dispatch(&mut sh, "continue", &s(&["2"])).unwrap(),
         Err(Flow::Continue(2))
     );
+    assert_eq!(
+        dispatch(&mut sh, "continue", &s(&["99"])).unwrap(),
+        Err(Flow::Continue(3))
+    );
+    sh.loop_depth = 0;
 
     // `eval` with empty args succeeds without invoking `run_source`.
     assert_eq!(dispatch(&mut sh, "eval", &[]).unwrap(), Ok(0));
@@ -1078,11 +1097,11 @@ fn parsed_declaration_roundtrip_via_parser() {
 
 #[test]
 fn source_saves_and_restores_params_around_stub_exec() {
-    // Even while Track 5's `run_source` returns an error stub, `source` must
-    // still restore `params`, `script`, `line`, and `source_depth`.
+    // Works both standalone (Track 5 `run_source` stub returns `Err(Flow::Abort(1))`)
+    // and merged with Track 5 (where `run_source` executes the script and returns `Ok(0)`).
     let tmp = TempDir::new("source");
     let script_path = tmp.join("sub.sh");
-    fs::write(&script_path, b"echo hi\n").unwrap();
+    fs::write(&script_path, b"sourced_arg=$1\n").unwrap();
 
     let mut sh = new_shell();
     sh.params = s(&["orig1", "orig2"]);
@@ -1090,7 +1109,13 @@ fn source_saves_and_restores_params_around_stub_exec() {
     sh.line = 12;
 
     let res = dispatch(&mut sh, "source", &s(&[&script_path, "arg1"])).unwrap();
-    assert!(res.is_err());
+    assert!(
+        matches!(res, Ok(0) | Err(Flow::Abort(1))),
+        "unexpected source result: {res:?}"
+    );
+    if res == Ok(0) {
+        assert_eq!(sh.vars.value("sourced_arg"), Some("arg1"));
+    }
     assert_eq!(sh.params, s(&["orig1", "orig2"]));
     assert_eq!(sh.script.as_deref(), Some("main.sh"));
     assert_eq!(sh.line, 12);
@@ -1314,12 +1339,244 @@ fn edge_cases_cd_printf_read_test_vars_lookup_and_source() {
     {
         let tmp = TempDir::new("src-path");
         let helper = tmp.join("helper.sh");
-        fs::write(&helper, b"echo from-path\n").unwrap();
+        fs::write(&helper, b"from_path=yes\n").unwrap();
 
         let mut sh = new_shell();
         sh.set_var("PATH", tmp.path.clone()).unwrap();
-        // Hits Track 5 `run_source` stub (returns Err), proving PATH lookup located the file.
+        // Either hits Track 5 `run_source` stub (`Err(Flow::Abort(1))`) or executes
+        // (`Ok(0)`). Either proves PATH lookup located the file (missing returns `Ok(1)`).
         let res = dispatch(&mut sh, "source", &s(&["helper.sh"])).unwrap();
-        assert!(res.is_err());
+        assert!(
+            matches!(res, Ok(0) | Err(Flow::Abort(1))),
+            "unexpected source result: {res:?}"
+        );
+        if res == Ok(0) {
+            assert_eq!(sh.vars.value("from_path"), Some("yes"));
+        }
+        assert_eq!(sh.source_depth, 0);
     }
+}
+
+#[test]
+fn printf_integer_overflow_clamping_and_unsigned_range() {
+    let mut sh = new_shell();
+
+    // Exact i64 boundaries succeed with status 0.
+    let (res, out) = capture_stdout_str(
+        |sh| {
+            dispatch(
+                sh,
+                "printf",
+                &s(&["%d|%d", "9223372036854775807", "-9223372036854775808"]),
+            )
+            .unwrap()
+        },
+        &mut sh,
+    );
+    assert_eq!(res, Ok(0));
+    assert_eq!(out, "9223372036854775807|-9223372036854775808");
+
+    // Signed positive overflow (`i64::MAX + 1` and huge integer) clamps to `i64::MAX` with status 1.
+    let (res, out) = capture_stdout_str(
+        |sh| dispatch(sh, "printf", &s(&["%d", "9223372036854775808"])).unwrap(),
+        &mut sh,
+    );
+    assert_eq!(res, Ok(1));
+    assert_eq!(out, "9223372036854775807");
+
+    let (res, out) = capture_stdout_str(
+        |sh| dispatch(sh, "printf", &s(&["%d", "99999999999999999999999999"])).unwrap(),
+        &mut sh,
+    );
+    assert_eq!(res, Ok(1));
+    assert_eq!(out, "9223372036854775807");
+
+    // Signed negative overflow clamps to `i64::MIN` with status 1.
+    let (res, out) = capture_stdout_str(
+        |sh| dispatch(sh, "printf", &s(&["%d", "-9223372036854775809"])).unwrap(),
+        &mut sh,
+    );
+    assert_eq!(res, Ok(1));
+    assert_eq!(out, "-9223372036854775808");
+
+    let (res, out) = capture_stdout_str(
+        |sh| dispatch(sh, "printf", &s(&["%d", "-99999999999999999999999999"])).unwrap(),
+        &mut sh,
+    );
+    assert_eq!(res, Ok(1));
+    assert_eq!(out, "-9223372036854775808");
+
+    // Unsigned handles full `u64::MAX` with status 0 and clamps above `u64::MAX` with status 1.
+    let (res, out) = capture_stdout_str(
+        |sh| {
+            dispatch(
+                sh,
+                "printf",
+                &s(&["%u|%x", "18446744073709551615", "0xffffffffffffffff"]),
+            )
+            .unwrap()
+        },
+        &mut sh,
+    );
+    assert_eq!(res, Ok(0));
+    assert_eq!(out, "18446744073709551615|ffffffffffffffff");
+
+    let (res, out) = capture_stdout_str(
+        |sh| dispatch(sh, "printf", &s(&["%u", "18446744073709551616"])).unwrap(),
+        &mut sh,
+    );
+    assert_eq!(res, Ok(1));
+    assert_eq!(out, "18446744073709551615");
+
+    let (res, out) = capture_stdout_str(
+        |sh| dispatch(sh, "printf", &s(&["%u", "99999999999999999999999999"])).unwrap(),
+        &mut sh,
+    );
+    assert_eq!(res, Ok(1));
+    assert_eq!(out, "18446744073709551615");
+}
+
+#[test]
+fn printf_g_formatting_and_empty_char_nul() {
+    let mut sh = new_shell();
+
+    // Standard `%g` significant-digit and scientific-notation thresholds.
+    let (res, out) = capture_stdout_str(
+        |sh| {
+            dispatch(
+                sh,
+                "printf",
+                &s(&["%.3g %.3g %.3g", "12345", "0.0001234", "12.345"]),
+            )
+            .unwrap()
+        },
+        &mut sh,
+    );
+    assert_eq!(res, Ok(0));
+    assert_eq!(out, "1.23e+04 0.000123 12.3");
+
+    // Zero, `#` alternate form, `%G` uppercase exponent, and exponent boundary cases.
+    let (res, out) = capture_stdout_str(
+        |sh| {
+            dispatch(
+                sh,
+                "printf",
+                &s(&[
+                    "%.3g|%#.3g|%#.4g|%.3G|%.3g|%.3g|%#.3g",
+                    "0.0",
+                    "0.0",
+                    "12.3",
+                    "12345",
+                    "0.00001234",
+                    "999.9",
+                    "100",
+                ]),
+            )
+            .unwrap()
+        },
+        &mut sh,
+    );
+    assert_eq!(res, Ok(0));
+    assert_eq!(out, "0|0.00|12.30|1.23E+04|1.23e-05|1e+03|100.");
+
+    // `%c` on empty string emits a single NUL byte (`0x00`), respecting width padding.
+    let (res, bytes) = capture_stdout(
+        |sh| dispatch(sh, "printf", &s(&["%c", ""])).unwrap(),
+        &mut sh,
+    );
+    assert_eq!(res, Ok(0));
+    assert_eq!(bytes, vec![0u8]);
+
+    let (res, bytes) = capture_stdout(
+        |sh| dispatch(sh, "printf", &s(&["%3c|%-3c", "", ""])).unwrap(),
+        &mut sh,
+    );
+    assert_eq!(res, Ok(0));
+    assert_eq!(bytes, vec![b' ', b' ', 0u8, b'|', 0u8, b' ', b' ']);
+}
+
+#[test]
+fn cd_readonly_pwd_and_oldpwd_returns_one_without_aborting() {
+    let _guard = PROCESS_LOCK.lock().unwrap();
+    let _cwd = CwdGuard::new();
+    let tmp = TempDir::new("cd-ro");
+
+    // Readonly `PWD`: `cd` returns `Ok(1)` instead of `Err(Flow::Abort(_))`.
+    let mut sh = new_shell();
+    assert_eq!(dispatch(&mut sh, "readonly", &s(&["PWD"])).unwrap(), Ok(0));
+    let orig_pwd = sh.vars.value("PWD").unwrap().to_string();
+    assert_eq!(dispatch(&mut sh, "cd", &s(&[&tmp.path])).unwrap(), Ok(1));
+    assert_eq!(sh.vars.value("PWD"), Some(orig_pwd.as_str()));
+
+    // Readonly `OLDPWD`: `cd` returns `Ok(1)` without aborting and still updates `PWD`.
+    let mut sh2 = new_shell();
+    assert_eq!(
+        dispatch(&mut sh2, "readonly", &s(&["OLDPWD=locked"])).unwrap(),
+        Ok(0)
+    );
+    assert_eq!(dispatch(&mut sh2, "cd", &s(&[&tmp.path])).unwrap(), Ok(1));
+    assert_eq!(sh2.vars.value("OLDPWD"), Some("locked"));
+    assert_eq!(sh2.vars.value("PWD"), Some(tmp.path.as_str()));
+}
+
+#[test]
+fn special_builtin_errors_return_status_one_without_aborting() {
+    let mut sh = new_shell();
+
+    // Invalid identifier in `export` returns `Ok(1)` rather than aborting.
+    assert_eq!(
+        dispatch(&mut sh, "export", &s(&["1BAD=value"])).unwrap(),
+        Ok(1)
+    );
+    assert_eq!(dispatch(&mut sh, "export", &s(&["1BAD"])).unwrap(), Ok(1));
+
+    // `unset` on a readonly variable returns `Ok(1)` rather than aborting.
+    assert_eq!(
+        dispatch(&mut sh, "readonly", &s(&["KEEP_RO=1"])).unwrap(),
+        Ok(0)
+    );
+    assert_eq!(dispatch(&mut sh, "unset", &s(&["KEEP_RO"])).unwrap(), Ok(1));
+    assert_eq!(sh.vars.value("KEEP_RO"), Some("1"));
+
+    // `shift` past `$#` returns `Ok(1)` rather than aborting.
+    sh.params = s(&["only"]);
+    assert_eq!(dispatch(&mut sh, "shift", &s(&["2"])).unwrap(), Ok(1));
+    assert_eq!(sh.params, s(&["only"]));
+}
+
+#[test]
+fn exec_strips_leading_dashdash() {
+    assert_eq!(
+        control::exec_args(&s(&["--", "/bin/echo", "ok"])),
+        s(&["/bin/echo", "ok"])
+    );
+    assert_eq!(control::exec_args(&s(&["--"])), Vec::<String>::new());
+    assert_eq!(
+        control::exec_args(&s(&["--", "--", "arg"])),
+        s(&["--", "arg"])
+    );
+    assert_eq!(
+        control::exec_args(&s(&["/bin/echo", "ok"])),
+        s(&["/bin/echo", "ok"])
+    );
+
+    // End-to-end dispatch: passes standalone (`Err(Flow::Abort(1))` stub) and when
+    // merged with Track 5 (`Ok(0)` for empty `exec --`, `Err(Flow::Exit(0))` for script).
+    let mut sh = new_shell();
+    let res_empty = dispatch(&mut sh, "exec", &s(&["--"])).unwrap();
+    assert!(
+        matches!(res_empty, Ok(0) | Err(Flow::Abort(1))),
+        "unexpected exec -- result: {res_empty:?}"
+    );
+
+    let tmp = TempDir::new("exec-dd");
+    let script = tmp.join("ok.sh");
+    fs::write(&script, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let res_cmd = dispatch(&mut sh, "exec", &s(&["--", &script])).unwrap();
+    assert!(
+        matches!(res_cmd, Err(Flow::Exit(0)) | Err(Flow::Abort(1))),
+        "unexpected exec -- script result: {res_cmd:?}"
+    );
 }

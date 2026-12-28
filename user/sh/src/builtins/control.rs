@@ -99,9 +99,18 @@ pub fn source(shell: &mut Shell, name: &str, args: &[String]) -> Exec<i32> {
     }
 }
 
+/// Strip a single leading `--` option terminator for `exec`.
+pub(super) fn exec_args(args: &[String]) -> &[String] {
+    if args.first().map(String::as_str) == Some("--") {
+        &args[1..]
+    } else {
+        args
+    }
+}
+
 /// `exec [command [arguments ...]]`
 pub fn exec(shell: &mut Shell, args: &[String]) -> Exec<i32> {
-    shell.exec_replace(args)
+    shell.exec_replace(exec_args(args))
 }
 
 /// `exit [n]`
@@ -170,18 +179,28 @@ fn parse_loop_count(shell: &Shell, name: &str, args: &[String]) -> Result<u32, i
 
 /// `break [n]`
 pub fn break_cmd(shell: &mut Shell, args: &[String]) -> Exec<i32> {
-    match parse_loop_count(shell, "break", args) {
-        Ok(n) => Err(Flow::Break(n)),
-        Err(code) => Ok(code),
+    let n = match parse_loop_count(shell, "break", args) {
+        Ok(n) => n,
+        Err(code) => return Ok(code),
+    };
+    if shell.loop_depth == 0 {
+        shell.error("break: only meaningful in a `for', `while', or `until' loop");
+        return Ok(0);
     }
+    Err(Flow::Break(n.min(shell.loop_depth)))
 }
 
 /// `continue [n]`
 pub fn continue_cmd(shell: &mut Shell, args: &[String]) -> Exec<i32> {
-    match parse_loop_count(shell, "continue", args) {
-        Ok(n) => Err(Flow::Continue(n)),
-        Err(code) => Ok(code),
+    let n = match parse_loop_count(shell, "continue", args) {
+        Ok(n) => n,
+        Err(code) => return Ok(code),
+    };
+    if shell.loop_depth == 0 {
+        shell.error("continue: only meaningful in a `for', `while', or `until' loop");
+        return Ok(0);
     }
+    Err(Flow::Continue(n.min(shell.loop_depth)))
 }
 
 fn format_trap_line(sig: i32, action: &TrapAction) -> String {

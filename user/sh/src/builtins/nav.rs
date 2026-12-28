@@ -3,7 +3,7 @@
 use fe_ulib::prelude::*;
 use fe_ulib::{env, fs, path};
 
-use crate::shell::{Exec, Shell};
+use crate::shell::{Exec, Opt, Shell};
 
 use super::write_line;
 
@@ -173,13 +173,20 @@ pub fn cd(shell: &mut Shell, args: &[String]) -> Exec<i32> {
         logical
     };
 
-    shell.set_var("OLDPWD", old_pwd)?;
-    shell.set_var("PWD", new_pwd.clone())?;
+    let mut status = 0;
+    for (name, value) in [("OLDPWD", old_pwd), ("PWD", new_pwd.clone())] {
+        if let Err(msg) = shell.vars.set(name, value) {
+            shell.error(&format!("cd: {msg}"));
+            status = 1;
+        } else if shell.option(Opt::Allexport) {
+            shell.vars.set_exported(name, true);
+        }
+    }
 
     if print_dir && write_line(shell, "cd", &new_pwd).is_err() {
         return Ok(1);
     }
-    Ok(0)
+    Ok(status)
 }
 
 /// `pwd [-L | -P]`
