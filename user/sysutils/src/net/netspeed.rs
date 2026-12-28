@@ -571,4 +571,39 @@ mod tests {
             assert!(client_summary.mbit_per_sec() > 0.0);
         }
     }
+
+    #[test]
+    fn cli_upload_and_reverse_against_local_server() {
+        for extra in [Vec::<String>::new(), vec![String::from("-R")]] {
+            let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = thread::spawn(move || {
+                let (s, _) = listener.accept().unwrap();
+                handle_client(s, Duration::from_secs(5)).unwrap()
+            });
+            let mut argv = vec![
+                String::from("-p"),
+                port.to_string(),
+                String::from("-n"),
+                String::from("64K"),
+                String::from("-B"),
+                String::from("16K"),
+            ];
+            argv.extend(extra);
+            argv.push(String::from("127.0.0.1"));
+            let code = main(&argv);
+            let (_, stats) = srv.join().unwrap();
+            assert_eq!(code, 0);
+            assert_eq!(stats.bytes, 65_536);
+        }
+        assert_eq!(main(&[]), 2);
+        assert_eq!(
+            main(&[
+                String::from("-p"),
+                String::from("0"),
+                String::from("127.0.0.1")
+            ]),
+            2
+        );
+    }
 }

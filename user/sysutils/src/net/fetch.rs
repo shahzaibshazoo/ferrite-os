@@ -2090,4 +2090,150 @@ mod tests {
         let _ = srv.join();
         assert!(err.contains("timed out"));
     }
+
+    #[test]
+    fn gzip_optional_header_fields_decode_cleanly() {
+        let payload = b"gzip with FEXTRA, FNAME, FCOMMENT and FHCRC";
+        let mut gz = vec![0x1f, 0x8b, 8, 0x04 | 0x08 | 0x10 | 0x02, 0, 0, 0, 0, 0, 3];
+        // FEXTRA: 4 bytes
+        gz.extend_from_slice(&4u16.to_le_bytes());
+        gz.extend_from_slice(b"ABCD");
+        // FNAME
+        gz.extend_from_slice(b"sample.txt\0");
+        // FCOMMENT
+        gz.extend_from_slice(b"comment text\0");
+        // FHCRC (2 bytes)
+        gz.extend_from_slice(&[0x12, 0x34]);
+        gz.extend_from_slice(&compress_to_vec(payload, 6));
+        gz.extend_from_slice(&fe_util::text::crc::crc32(payload).to_le_bytes());
+        gz.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&gz);
+
+        let (port, srv) = spawn_one_shot(resp);
+        let cfg = base_cfg(format!("http://127.0.0.1:{port}/opt"));
+        let mut got = Vec::new();
+        assert_eq!(execute(&cfg, Some(&mut got)).unwrap(), 200);
+        let _ = srv.join();
+        assert_eq!(got, payload);
+    }
+
+    #[test]
+    fn redirect_loop_and_oversized_headers_fail_safely() {
+        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                if !fe_ulib::poll::wait_readable(&listener, Some(Duration::from_secs(3)))
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+        });
+        let mut cfg = base_cfg(format!("http://127.0.0.1:{port}/loop"));
+        cfg.max_redirects = 2;
+        let err = execute(&cfg, None).unwrap_err();
+        let _ = srv.join();
+        assert!(err.contains("too many redirects"), "got: {err}");
+
+        let huge = format!(
+            "HTTP/1.1 200 OK\r\nX-Huge: {}\r\n\r\n",
+            "z".repeat(MAX_HEADER_BYTES + 128)
+        )
+        .into_bytes();
+        let (p2, s2) = spawn_one_shot(huge);
+        let cfg2 = base_cfg(format!("http://127.0.0.1:{p2}/huge"));
+        let err2 = execute(&cfg2, None).unwrap_err();
+        let _ = s2.join();
+        assert!(err2.contains("64 KiB"), "got: {err2}");
+    }
+
+    #[test]
+    fn fetch_end_to_end_against_local_httpd() {
+        let dir = path::join(
+            &env::temp_dir(),
+            &format!(
+                "ferrite-e2e-{}-{}",
+                fe_ulib::process::id(),
+                fe_ulib::rand::u64()
+            ),
+        );
+        fs::create_dir_all(&dir).unwrap();
+        let root = fs::canonicalize(&dir).unwrap();
+        let data = b"0123456789abcdefghij";
+        fs::write(&path::join(&root, "payload.bin"), data).unwrap();
+        let sub = path::join(&root, "dir");
+        fs::create_dir(&sub).unwrap();
+        fs::write(&path::join(&sub, "index.html"), b"hello-index").unwrap();
+
+        let (port, srv) = crate::net::httpd::spawn_test_server(root.clone(), true, 5);
+
+        let code_head = fetch(&[
+            String::from("-q"),
+            String::from("-I"),
+            format!("http://127.0.0.1:{port}/payload.bin"),
+        ]);
+        assert_eq!(code_head, 0);
+
+        let dl = path::join(&root, "dl.bin");
+        fs::write(&dl, &data[..6]).unwrap();
+        let code_res = fetch(&[
+            String::from("-q"),
+            String::from("-c"),
+            String::from("-o"),
+            dl.clone(),
+            format!("http://127.0.0.1:{port}/payload.bin"),
+        ]);
+        assert_eq!(code_res, 0);
+        assert_eq!(fs::read(&dl).unwrap(), data);
+
+        let code_done = fetch(&[
+            String::from("-q"),
+            String::from("-c"),
+            String::from("-o"),
+            dl.clone(),
+            format!("http://127.0.0.1:{port}/payload.bin"),
+        ]);
+        assert_eq!(code_done, 0);
+        assert_eq!(fs::read(&dl).unwrap(), data);
+
+        let idx_out = path::join(&root, "idx.html");
+        let code_redir = curl(&[
+            String::from("-s"),
+            String::from("-L"),
+            String::from("-o"),
+            idx_out.clone(),
+            format!("http://127.0.0.1:{port}/dir"),
+        ]);
+        assert_eq!(code_redir, 0);
+        assert_eq!(fs::read(&idx_out).unwrap(), b"hello-index");
+
+        let _ = srv.join();
+
+        assert_eq!(fetch(&[String::from("https://127.0.0.1/")]), 1);
+        assert_eq!(
+            wget(&[String::from("-q"), String::from("https://127.0.0.1/")]),
+            1
+        );
+        assert_eq!(
+            curl(&[String::from("-s"), String::from("https://127.0.0.1/")]),
+            1
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

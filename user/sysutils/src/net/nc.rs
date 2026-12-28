@@ -755,4 +755,28 @@ mod tests {
         let _ = handle.join();
         assert_eq!(&reply[..n], b"ping-udp");
     }
+
+    #[test]
+    fn udp_zero_io_and_listen_timeout_cli() {
+        let srv = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = srv.local_addr().unwrap().port();
+        assert_eq!(
+            main(&args(&["-u", "-z", "127.0.0.1", &port.to_string()])),
+            0
+        );
+        // Listen with short timeout on an unused ephemeral port expires cleanly.
+        let probe = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let free_port = probe.local_addr().unwrap().port();
+        drop(probe);
+        assert_eq!(
+            main(&args(&[
+                "-l",
+                "-w",
+                "0.05",
+                "127.0.0.1",
+                &free_port.to_string(),
+            ])),
+            1
+        );
+    }
 }

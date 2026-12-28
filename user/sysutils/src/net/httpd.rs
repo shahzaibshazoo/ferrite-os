@@ -737,6 +737,31 @@ pub fn main(args: &[String]) -> i32 {
 }
 
 #[cfg(test)]
+pub(crate) fn spawn_test_server(
+    root: String,
+    allow_listing: bool,
+    requests: usize,
+) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let cfg = ServerConfig {
+        root,
+        allow_listing,
+        quiet: true,
+        timeout: Duration::from_secs(3),
+    };
+    let handle = thread::spawn(move || {
+        for _ in 0..requests {
+            let Ok((s, peer)) = listener.accept() else {
+                break;
+            };
+            handle_connection(s, peer, &cfg);
+        }
+    });
+    (port, handle)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use fe_ulib::env;
@@ -907,6 +932,33 @@ mod tests {
 
         let r_post = run_one("POST /hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n", cfg);
         assert!(r_post.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_oversized_headers_malformed_request_and_bad_cli() {
+        let root = make_temp_dir("edge");
+        let file = path::join(&root, "f.txt");
+        fs::write(&file, b"ok").unwrap();
+
+        let (port, srv) = spawn_test_server(root.clone(), true, 2);
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+
+        let bad_req = raw_exchange(addr, "BADLINE\r\n\r\n");
+        assert!(bad_req.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+
+        let huge_hdr = format!(
+            "GET /f.txt HTTP/1.1\r\nHost: localhost\r\nX-Big: {}\r\n\r\n",
+            "a".repeat(MAX_HEADER_BYTES + 64)
+        );
+        let big_resp = raw_exchange(addr, &huge_hdr);
+        assert!(big_resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+        let _ = srv.join();
+
+        assert_eq!(main(&[String::from("-p"), String::from("0")]), 2);
+        assert_eq!(main(core::slice::from_ref(&file)), 1);
+        assert_eq!(main(&[path::join(&root, "no-such-dir")]), 1);
 
         let _ = fs::remove_dir_all(&root);
     }
