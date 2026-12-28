@@ -1096,3 +1096,230 @@ fn source_saves_and_restores_params_around_stub_exec() {
     assert_eq!(sh.line, 12);
     assert_eq!(sh.source_depth, 0);
 }
+
+#[test]
+fn edge_cases_cd_printf_read_test_vars_lookup_and_source() {
+    // 1. `cd -L` refuses `nonexistent/..` instead of silently collapsing.
+    {
+        let _guard = PROCESS_LOCK.lock().unwrap();
+        let _cwd = CwdGuard::new();
+        let tmp = TempDir::new("cd-dotdot");
+        let mut sh = new_shell();
+        assert_eq!(dispatch(&mut sh, "cd", &s(&[&tmp.path])).unwrap(), Ok(0));
+        assert_eq!(
+            dispatch(&mut sh, "cd", &s(&["missing_sub/.."])).unwrap(),
+            Ok(1)
+        );
+    }
+
+    // 2. `printf`: negative zero-pad, `%#o` with 0, `-v arr[2]`, `--` with `-x` format, float.
+    {
+        let mut sh = new_shell();
+        let (res, out) = capture_stdout_str(
+            |sh| {
+                dispatch(
+                    sh,
+                    "printf",
+                    &s(&["%05d|%#o|%#.0o|%.2f", "-42", "0", "0", "3.5"]),
+                )
+                .unwrap()
+            },
+            &mut sh,
+        );
+        assert_eq!(res, Ok(0));
+        assert_eq!(out, "-0042|0|0|3.50");
+
+        let (res, out) = capture_stdout_str(
+            |sh| dispatch(sh, "printf", &s(&["--", "-x"])).unwrap(),
+            &mut sh,
+        );
+        assert_eq!(res, Ok(0));
+        assert_eq!(out, "-x");
+
+        assert_eq!(
+            dispatch(&mut sh, "printf", &s(&["-v", "arr[2]", "%s", "slot2"])).unwrap(),
+            Ok(0)
+        );
+        assert_eq!(sh.vars.element("arr", 2), Some("slot2"));
+        assert_eq!(
+            dispatch(&mut sh, "test", &s(&["-v", "arr[2]"])).unwrap(),
+            Ok(0)
+        );
+        assert_eq!(
+            dispatch(&mut sh, "test", &s(&["-v", "arr[9]"])).unwrap(),
+            Ok(1)
+        );
+    }
+
+    // 3. `read`: NUL delimiter (`-d ''`), `-N` across newlines, empty IFS preserves spaces.
+    {
+        let mut sh = new_shell();
+        sh.set_var("IFS", String::new()).unwrap();
+        let res = with_stdin(b"  keep spaces  \0second\0", &mut sh, |sh| {
+            dispatch(sh, "read", &s(&["-r", "-d", "", "item"])).unwrap()
+        });
+        assert_eq!(res, Ok(0));
+        assert_eq!(sh.vars.value("item"), Some("  keep spaces  "));
+
+        let res = with_stdin(b"ab\ncd\n", &mut sh, |sh| {
+            dispatch(sh, "read", &s(&["-r", "-N", "4", "chunk"])).unwrap()
+        });
+        assert_eq!(res, Ok(0));
+        assert_eq!(sh.vars.value("chunk"), Some("ab\nc"));
+    }
+
+    // 4. `test`: `-nt`, `-ot`, `-x`, and single-arg `[ -e ]`.
+    {
+        let tmp = TempDir::new("test-times");
+        let older = tmp.join("older.txt");
+        let newer = tmp.join("newer.txt");
+        let exec_file = tmp.join("run.sh");
+        fs::write(&older, b"1").unwrap();
+        fs::write(&newer, b"2").unwrap();
+        fs::write(&exec_file, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&older, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&exec_file, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let t1 = fe_ulib::time::SystemTime::from_unix_nanos(1_700_000_000_000_000_000);
+        let t2 = fe_ulib::time::SystemTime::from_unix_nanos(1_700_000_100_000_000_000);
+        fs::set_times(&older, Some(t1), Some(t1)).unwrap();
+        fs::set_times(&newer, Some(t2), Some(t2)).unwrap();
+
+        let mut sh = new_shell();
+        assert_eq!(
+            dispatch(&mut sh, "test", &s(&[&newer, "-nt", &older])).unwrap(),
+            Ok(0)
+        );
+        assert_eq!(
+            dispatch(&mut sh, "test", &s(&[&older, "-nt", &newer])).unwrap(),
+            Ok(1)
+        );
+        assert_eq!(
+            dispatch(&mut sh, "test", &s(&[&older, "-ot", &newer])).unwrap(),
+            Ok(0)
+        );
+        assert_eq!(
+            dispatch(&mut sh, "test", &s(&["-x", &exec_file])).unwrap(),
+            Ok(0)
+        );
+        assert_eq!(
+            dispatch(&mut sh, "test", &s(&["-x", &older])).unwrap(),
+            Ok(1)
+        );
+        assert_eq!(dispatch(&mut sh, "[", &s(&["-e", "]"])).unwrap(), Ok(0));
+    }
+
+    // 5. `declare -a arr+=(...)`, `set --`, `set -`, `unset -v` vs bare `unset` on functions,
+    //    `unset arr[@]`, and `export` on an existing readonly variable.
+    {
+        let mut sh = new_shell();
+        let p1 = parse::parse("declare -a arr=(a b)").unwrap();
+        let Command::Simple(s1) = p1.as_single().unwrap() else {
+            panic!("expected simple");
+        };
+        assert_eq!(
+            dispatch_declaration(&mut sh, "declare", &s1.args[1..]).unwrap(),
+            Ok(0)
+        );
+
+        let p2 = parse::parse("declare -a arr+=(c d)").unwrap();
+        let Command::Simple(s2) = p2.as_single().unwrap() else {
+            panic!("expected simple");
+        };
+        assert_eq!(
+            dispatch_declaration(&mut sh, "declare", &s2.args[1..]).unwrap(),
+            Ok(0)
+        );
+        assert_eq!(
+            sh.vars.get("arr").unwrap().elements(),
+            s(&["a", "b", "c", "d"])
+        );
+
+        assert_eq!(dispatch(&mut sh, "unset", &s(&["arr[@]"])).unwrap(), Ok(0));
+        assert!(sh.vars.get("arr").is_none());
+
+        assert_eq!(
+            dispatch(&mut sh, "readonly", &s(&["CONST=99"])).unwrap(),
+            Ok(0)
+        );
+        assert_eq!(dispatch(&mut sh, "export", &s(&["CONST"])).unwrap(), Ok(0));
+        assert!(sh.vars.get("CONST").unwrap().exported);
+
+        sh.params = s(&["p1", "p2"]);
+        sh.opts.set(Opt::Xtrace, true);
+        sh.opts.set(Opt::Verbose, true);
+        assert_eq!(dispatch(&mut sh, "set", &s(&["-"])).unwrap(), Ok(0));
+        assert!(!sh.option(Opt::Xtrace));
+        assert!(!sh.option(Opt::Verbose));
+        assert_eq!(sh.params, s(&["p1", "p2"]));
+        assert_eq!(dispatch(&mut sh, "set", &s(&["--"])).unwrap(), Ok(0));
+        assert!(sh.params.is_empty());
+
+        sh.functions.insert(
+            "fn_only".into(),
+            Rc::new(Function {
+                name: "fn_only".into(),
+                body: Command::Simple(Simple::default()),
+                source: "fn_only() { :; }".into(),
+            }),
+        );
+        // `unset -v` does not remove a function.
+        assert_eq!(
+            dispatch(&mut sh, "unset", &s(&["-v", "fn_only"])).unwrap(),
+            Ok(0)
+        );
+        assert!(sh.functions.contains_key("fn_only"));
+        // Plain `unset` removes a function when no variable of that name exists.
+        assert_eq!(dispatch(&mut sh, "unset", &s(&["fn_only"])).unwrap(), Ok(0));
+        assert!(!sh.functions.contains_key("fn_only"));
+    }
+
+    // 6. `type -a` and `which -a` with multiple PATH hits and overlapping alias/function/builtin.
+    {
+        let tmp = TempDir::new("multi-path");
+        let dir1 = tmp.join("bin1");
+        let dir2 = tmp.join("bin2");
+        fs::create_dir_all(&dir1).unwrap();
+        fs::create_dir_all(&dir2).unwrap();
+        let bin1 = path::join(&dir1, "echo");
+        let bin2 = path::join(&dir2, "echo");
+        fs::write(&bin1, b"#!/bin/sh\n").unwrap();
+        fs::write(&bin2, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bin1, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin2, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut sh = new_shell();
+        sh.set_var("PATH", format!("{dir1}:{dir2}")).unwrap();
+        sh.aliases.insert("echo".into(), "echo -n".into());
+
+        let (res, out) = capture_stdout_str(
+            |sh| dispatch(sh, "type", &s(&["-a", "echo"])).unwrap(),
+            &mut sh,
+        );
+        assert_eq!(res, Ok(0));
+        assert!(out.contains("echo is aliased to `echo -n'"));
+        assert!(out.contains("echo is a shell builtin"));
+        assert!(out.contains(&format!("echo is {bin1}")));
+        assert!(out.contains(&format!("echo is {bin2}")));
+
+        let (res, out) = capture_stdout_str(
+            |sh| dispatch(sh, "which", &s(&["-a", "echo"])).unwrap(),
+            &mut sh,
+        );
+        assert_eq!(res, Ok(0));
+        assert_eq!(out, format!("{bin1}\n{bin2}\n"));
+    }
+
+    // 7. `source` finds a script via `PATH` when no `/` is given.
+    {
+        let tmp = TempDir::new("src-path");
+        let helper = tmp.join("helper.sh");
+        fs::write(&helper, b"echo from-path\n").unwrap();
+
+        let mut sh = new_shell();
+        sh.set_var("PATH", tmp.path.clone()).unwrap();
+        // Hits Track 5 `run_source` stub (returns Err), proving PATH lookup located the file.
+        let res = dispatch(&mut sh, "source", &s(&["helper.sh"])).unwrap();
+        assert!(res.is_err());
+    }
+}

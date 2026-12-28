@@ -122,10 +122,19 @@ fn eval_unary(shell: &Shell, op: &str, arg: &str) -> Result<bool, String> {
             .iter()
             .find_map(|&(name, _, opt)| (name == arg).then_some(shell.option(opt)))
             .unwrap_or(false),
-        "-v" => shell
-            .vars
-            .get(arg)
-            .is_some_and(|v| !matches!(v.value, Value::Unset)),
+        "-v" => {
+            if let Some((base, rest)) = arg.split_once('[')
+                && let Some(idx_str) = rest.strip_suffix(']')
+                && let Some(idx) = parse_i64(idx_str)
+            {
+                shell.vars.element(base, idx).is_some()
+            } else {
+                shell
+                    .vars
+                    .get(arg)
+                    .is_some_and(|v| !matches!(v.value, Value::Unset))
+            }
+        }
         _ => return Err(format!("{op}: unary operator expected")),
     })
 }
