@@ -1,6 +1,6 @@
 # xtask, image builder, emulator runner and tests
 
-* State: **Track 15 (build, image, flash, update, defaults) implemented, Track 16 (run, test) pending**
+* State: **Track 15 (build, image, flash, update, defaults) implemented, Track 15 (build, image, flash, update) and Track 16 (run, test) implemented**
 * Paths: `xtask`, `assets`
 * Builds on: [fat](fat.md), [ext2](ext2.md), [vfs](vfs.md), [users](users.md)
 
@@ -113,6 +113,15 @@ Host build outputs live in `$CARGO_TARGET_DIR`: `kernel8.img`, `system.img`, and
 * Track 16 (`run.rs`, `test.rs`):
   * `run`: launch `$FERRITE_QEMU` (`-M raspi4b`) with serial stdio, `-nic user,hostfwd=tcp:127.0.0.1:PORT-:22`, SD or xHCI USB devices (see `docs/kernel-open.md` section 3), headless mode, QMP `screendump`, QMP `input-send-event` and timeout handling
   * `test`: run named headless end to end tests (serial login prompt, SSH login with generated key, command execution, scp checksum check, reboot persistence and screenshots) with per-test timeouts and a concise summary
+* Track 15 (`build.rs`, `image.rs`, `flash.rs`, `update.rs`, `assets/`):
+  * `build`: compile kernel and user programs in release mode, convert kernel ELF to `kernel8.img` with a small pure-Rust ELF reader, strip and validate user ELFs (entry point, no W^X segments, no Cortex-A72 crypto extension encodings), collect applet lists via `--list` (adding `--list` to `accounts`), and pack `system.img` with `fe-vfs::romfs::build`
+  * `image`: create sparse MBR `ferrite.img` via `fe-fat` and `fe-ext2`, populate firmware, `config.txt`, `kernel8.img`, `system.img` and optional `/boot/setup.conf` (prompting without echo and hashing with argon2id whenever `ImageConfig::prompt_password` is true (default with `--user` unless `--password-hash` or `--ssh-key --no-password` is given)), and verify with `fsck.vfat -n`, `e2fsck -fn`, `sfdisk -l` and `mdir`
+  * `flash`: inspect removable USB/MMC device model, serial, size and partitions, reject root/build disks and disks above 256 GB, require typing the serial number, write and verify by reading back, support `--dry-run`
+  * `update`: upload `kernel8.img` and `system.img` over SFTP to `/tmp`, verify checksums, move into `/boot` via `sudo` keeping `.prev` backups, and reboot
+* Track 16 (`run.rs`, `test.rs`, `tests/run_test.rs`): **implemented**:
+  * `run`: resolves `$FERRITE_QEMU` / `$FERRITE_BUILD/bin/qemu-pi4`, builds `-M raspi4b` arguments with strictly loopback `-nic user,hostfwd=tcp:127.0.0.1:PORT-:22`, SD drive or exact `docs/kernel-open.md` section 3 xHCI USB devices (`--usb`), `--headless`, `--qmp`, `--timeout` hard watchdog reporting configured timeout seconds, clean shutdown after `--headless --screenshot` even with `--timeout`, QMP `screendump` (pure-Rust P6 PPM to PNG conversion when writing `.png` because the bundled QEMU binary has no libpng), QMP `input-send-event` (`--keys`, `--click X,Y`), and reusable `QemuSession` / `QmpClient` helpers with early-exit detection during QMP connect.
+  * `test`: implements named tests (`boot`, `login`, `persist`, `ssh`, `screenshot`), `--list`, per-test `--timeout`, `--keep-artifacts`, pass/fail/skip summary table, temporary disk copies for all tests so the original image is never mutated, rejection of missing explicit `--image` paths, validation of test usernames and persistence marker tokens with `--` option terminators in `ssh`/`scp`, concurrent bounded stdout/stderr draining for timed child commands, panic checks during screenshot settle waits, prompt-based serial login waits with strict `pwd` and `uid=` checks, pure-Rust SHA-256 `scp` checksum verification, temporary FAT32 `/boot/setup.conf` SSH key provisioning on unconfigured disk copies with explicit config error when `FERRITE_TEST_SSH_KEY` is required on pre-configured images, and explicit failure when `sshd` or credentials are absent.
+  * Remaining after Track 15 (`build`/`image`) and `init`/`sshd` merge: run live `cargo xtask test boot`, `login`, `persist`, `screenshot`, and `ssh` against built `kernel8.img`, `system.img`, and `ferrite.img`.
 
 ## Task
 
