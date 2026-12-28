@@ -6,9 +6,8 @@
 
 1. **The kernel needs USB first**, see [kernel-open.md](kernel-open.md), section 3. The firmware loads the kernel from the stick, but without USB the kernel itself cannot
    read the stick, so there is no account to log in with and no `/data`. The other way is a spare SD card, which the kernel can read already.
-2. **The USB stick for the test still holds personal files.** It is a Kingston DataTraveler of 28.9 GB with the label LATEXSTUDIO. Copy the documents and the zip archive
-   of the application to a computer, compare every copy by checksum, and only then erase the stick. The unpacked copy of the application can be left out. This has not been
-   done. Find drives by label and model, never by letter, because the letters change.
+2. **Save what is on the USB stick first.** Copy the files to a computer, compare every copy by checksum, and only then erase the stick. Find drives by label and model,
+   never by letter, because the letters change.
 3. Remove the SD card from the Pi. It is tried before USB, and it holds the normal system of that Pi, which must stay as it is.
 4. Connect the Pi and the laptop directly with an Ethernet cable. Set the laptop port to "shared" in NetworkManager, then the Pi gets an address from it.
 

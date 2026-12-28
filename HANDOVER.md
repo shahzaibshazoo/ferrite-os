@@ -8,7 +8,7 @@ Nothing has run on a real Raspberry Pi.
 
 ## 1. Continue on another computer
 
-A 64 bit Linux with about 5 GB of free disk. The repository is private, so log in to GitHub first, for example with `gh auth login`.
+A 64 bit Linux with about 5 GB of free disk. To push changes, log in to GitHub first, for example with `gh auth login`.
 
 ```
 git clone https://github.com/shahzaibshazoo/ferrite-os.git
@@ -88,10 +88,9 @@ Results of 28 and 29 December on the laptop, on the code of this commit:
 1. Only Rust and AArch64 assembly. No C or C++, also not inside a dependency. `DESIGN.md` has the list of approved crates.
 2. It must work on a real Raspberry Pi 4, with screens, themes, applications and SSH.
 3. It should be the best system for work with pins and with AI models on this board.
-4. This repository stays private.
-5. No names of AI tools in commits, code or documents.
-6. Texts are short and plain. No emoji, no em dashes, no semicolons in prose.
-7. **Do not erase the USB stick for the board test before the files on it are saved and compared.** See [docs/real-board.md](docs/real-board.md).
+4. This repository is public. No passwords, keys, addresses or personal data in it.
+5. Texts are short and plain. No emoji, no em dashes, no semicolons in prose.
+6. **Erase no USB stick and no SD card before the files on it are saved and compared.** See [docs/real-board.md](docs/real-board.md).
 
 ## 6. Good to know
 

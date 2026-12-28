@@ -60,8 +60,7 @@ minute. Temporary files go to `$CARGO_TARGET_DIR/tmp`. When several people work 
 Edition 2024, `cargo fmt` clean, no compiler warnings, `cargo clippy` without errors. Every `unsafe` block has a
 `// SAFETY:` comment. No `unwrap` or `expect` on anything that depends on input, hardware or other processes. Panics
 are for broken internal invariants only. Comments explain why, in plain short sentences. Text that users see is
-plain English in sentence case, without emoji, without em dashes and without semicolons. Never mention tools or AI
-systems that helped to write the code.
+plain English in sentence case, without emoji, without em dashes and without semicolons.
 
 ## 3. Boot and storage
 
