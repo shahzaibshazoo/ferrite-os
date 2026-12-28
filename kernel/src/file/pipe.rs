@@ -1,24 +1,87 @@
 //! Pipes: bytes from one end to the other through a buffer.
 
 use super::File;
+use crate::mm::{PAGE_SIZE, frame};
 use crate::sync::{Sleep, SpinLock, WaitQueue};
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use fe_abi::fs::{FileType, POLLERR, POLLHUP, POLLIN, POLLOUT, Stat};
 use fe_abi::{Errno, Result};
 
 const CAPACITY: usize = 64 << 10;
 /// Writes up to this size arrive in one piece.
 const ATOMIC: usize = 4096;
+/// Matches the kernel frame reserve so pipe buffers cannot drain it.
+const RESERVE_PAGES: usize = 2048;
+/// Total pipe buffer bytes one user may hold across all pipes and local sockets.
+pub(crate) const MAX_USER_BYTES: usize = 4 << 20;
+
+/// Allocated pipe buffer bytes per real user id, sorted by uid.
+static USER_BYTES: SpinLock<Vec<(u32, usize)>> = SpinLock::new(Vec::new());
+
+fn has_reserve(need_bytes: usize) -> bool {
+    let need_pages = need_bytes.next_power_of_two().div_ceil(PAGE_SIZE);
+    !frame::is_short() && frame::stats().1 >= RESERVE_PAGES + need_pages
+}
+
+fn charge_user(owner: Option<u32>, delta: usize) -> Result<()> {
+    let Some(uid) = owner else { return Ok(()) };
+    if delta == 0 {
+        return Ok(());
+    }
+    let mut table = USER_BYTES.lock();
+    match table.binary_search_by_key(&uid, |&(u, _)| u) {
+        Ok(i) => {
+            let next = table[i].1.checked_add(delta).ok_or(Errno::ENOMEM)?;
+            if next > MAX_USER_BYTES {
+                return Err(Errno::ENOMEM);
+            }
+            table[i].1 = next;
+        }
+        Err(i) => {
+            if delta > MAX_USER_BYTES {
+                return Err(Errno::ENOMEM);
+            }
+            table.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+            table.insert(i, (uid, delta));
+        }
+    }
+    Ok(())
+}
+
+fn release_user(owner: Option<u32>, bytes: usize) {
+    let Some(uid) = owner else { return };
+    if bytes == 0 {
+        return;
+    }
+    let mut table = USER_BYTES.lock();
+    if let Ok(i) = table.binary_search_by_key(&uid, |&(u, _)| u) {
+        table[i].1 = table[i].1.saturating_sub(bytes);
+        if table[i].1 == 0 {
+            table.remove(i);
+        }
+    }
+}
+
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+pub(crate) fn user_bytes(uid: u32) -> usize {
+    let table = USER_BYTES.lock();
+    table
+        .binary_search_by_key(&uid, |&(u, _)| u)
+        .map_or(0, |i| table[i].1)
+}
 
 struct State {
     data: VecDeque<u8>,
+    charged: usize,
     reader: bool,
     writer: bool,
 }
 
 /// The buffer with its two sides. Also carries one direction of a local socket.
 pub struct Pipe {
+    owner: Option<u32>,
     state: SpinLock<State>,
     /// Woken when data arrives or the writer goes away.
     pub filled: WaitQueue,
@@ -28,9 +91,16 @@ pub struct Pipe {
 
 impl Pipe {
     pub fn new() -> Arc<Pipe> {
+        let owner = crate::user::current().map(|p| p.identity().real_uid);
+        Self::new_for(owner)
+    }
+
+    pub(crate) fn new_for(owner: Option<u32>) -> Arc<Pipe> {
         Arc::new(Pipe {
+            owner,
             state: SpinLock::new(State {
                 data: VecDeque::new(),
+                charged: 0,
                 reader: true,
                 writer: true,
             }),
@@ -81,10 +151,25 @@ impl Pipe {
             if s.data.capacity() - used < n {
                 let size = (s.data.capacity() * 2)
                     .clamp(ATOMIC, CAPACITY)
-                    .max(used + n);
+                    .max(used + n)
+                    .next_power_of_two()
+                    .min(CAPACITY);
+                let delta = size.saturating_sub(s.charged);
+                if delta > 0 {
+                    if !has_reserve(size) {
+                        return Some(Err(Errno::ENOMEM));
+                    }
+                    if charge_user(self.owner, delta).is_err() {
+                        return Some(Err(Errno::ENOMEM));
+                    }
+                }
                 if s.data.try_reserve_exact(size - used).is_err() {
+                    if delta > 0 {
+                        release_user(self.owner, delta);
+                    }
                     return Some(Err(Errno::ENOMEM));
                 }
+                s.charged += delta;
             }
             s.data.extend(&buf[..n]);
             Some(Ok(n))
@@ -94,12 +179,16 @@ impl Pipe {
     }
 
     pub fn close_reader(&self) {
-        let old = {
+        let (old, freed) = {
             let mut s = self.state.lock();
             s.reader = false;
-            core::mem::take(&mut s.data)
+            (
+                core::mem::take(&mut s.data),
+                core::mem::take(&mut s.charged),
+            )
         };
         drop(old);
+        release_user(self.owner, freed);
         self.drained.wake_all();
         self.filled.wake_all();
     }
@@ -130,6 +219,13 @@ impl Pipe {
             kind: FileType::Pipe,
             ..Stat::default()
         }
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        let freed = core::mem::take(&mut self.state.get_mut().charged);
+        release_user(self.owner, freed);
     }
 }
 
