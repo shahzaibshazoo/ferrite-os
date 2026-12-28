@@ -192,7 +192,10 @@ pub fn names(c: &Call) -> Result<usize> {
     set_text(&mut u.sysname, "Ferrite");
     set_text(&mut u.hostname, &host_name());
     set_text(&mut u.release, env!("CARGO_PKG_VERSION"));
-    set_text(&mut u.version, concat!("Ferrite ", env!("CARGO_PKG_VERSION")));
+    set_text(
+        &mut u.version,
+        concat!("Ferrite ", env!("CARGO_PKG_VERSION")),
+    );
     set_text(&mut u.machine, "aarch64");
     c.space().put(c.args[0], &u).map(|()| 0)
 }

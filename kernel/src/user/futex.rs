@@ -21,8 +21,7 @@ struct Waiter {
 unsafe impl Send for Waiter {}
 
 const BUCKETS: usize = 64;
-static WAITERS: [SpinLock<Vec<Waiter>>; BUCKETS] =
-    [const { SpinLock::new(Vec::new()) }; BUCKETS];
+static WAITERS: [SpinLock<Vec<Waiter>>; BUCKETS] = [const { SpinLock::new(Vec::new()) }; BUCKETS];
 
 fn bucket(key: u64) -> &'static SpinLock<Vec<Waiter>> {
     &WAITERS[((key >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize]
@@ -51,9 +50,7 @@ fn wait(c: &Call, address: usize, expected: u32, timeout_ns: u64) -> Result<()> 
         // Whoever changes the value wakes afterwards and needs this lock for it, so either we see
         // the new value here or the other side sees us in the list.
         let mut l = list.lock();
-        let now = c
-            .space()
-            .with_u32(address, |v| v.load(Ordering::SeqCst))?;
+        let now = c.space().with_u32(address, |v| v.load(Ordering::SeqCst))?;
         if now != expected {
             return Err(Errno::EAGAIN);
         }

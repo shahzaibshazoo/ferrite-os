@@ -62,11 +62,9 @@ fn in_threads(count: usize, f: impl Fn(usize) + Send + Sync + 'static) {
         })
         .expect("memory for a thread");
     }
-    let done = left
-        .1
-        .wait_until(Sleep::until(now_ns() + 30_000 * MS), || {
-            left.0.load(Ordering::SeqCst) == 0
-        });
+    let done = left.1.wait_until(Sleep::until(now_ns() + 30_000 * MS), || {
+        left.0.load(Ordering::SeqCst) == 0
+    });
     if done.is_err() {
         sched::dump();
         panic!("threads did not finish in 30 seconds");
@@ -92,7 +90,10 @@ fn frames() {
             let size = (PAGE_SIZE << order) as u64;
             assert!(p.is_multiple_of(size));
             for &(q, o) in &held {
-                assert!(p + size <= q || q + ((PAGE_SIZE as u64) << o) <= p, "overlap");
+                assert!(
+                    p + size <= q || q + ((PAGE_SIZE as u64) << o) <= p,
+                    "overlap"
+                );
             }
             held.push((p, order));
         } else if !held.is_empty() {
@@ -159,7 +160,10 @@ fn sleep_time() {
         let start = now_ns();
         sched::sleep_ns(ms * MS);
         let took = now_ns() - start;
-        assert!(took >= ms * MS, "woke up after {took} ns instead of {ms} ms");
+        assert!(
+            took >= ms * MS,
+            "woke up after {took} ns instead of {ms} ms"
+        );
         assert!(took < (ms + 50) * MS, "slept {took} ns instead of {ms} ms");
     }
     // Many deadlines at once, in mixed order.
@@ -308,7 +312,11 @@ fn fairness() {
         times[1..].iter().min().copied().unwrap_or(0),
         times[1..].iter().max().copied().unwrap_or(0),
     );
-    info!("selftest: {count} busy threads got {low} to {high} ms, a nice one {} ms, late by {} us at most", times[0], worst / 1000);
+    info!(
+        "selftest: {count} busy threads got {low} to {high} ms, a nice one {} ms, late by {} us at most",
+        times[0],
+        worst / 1000
+    );
     assert!(low * 2 > high, "unfair: {times:?}");
     assert!(times[0] * 3 < low, "nice has no effect: {times:?}");
 }

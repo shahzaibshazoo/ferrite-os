@@ -208,8 +208,20 @@ impl Strength {
 
 /// Beginnings of the passwords that are tried first.
 const COMMON: [&str; 14] = [
-    "password", "passwort", "qwerty", "asdfgh", "123456", "654321", "111111", "letmein",
-    "welcome", "iloveyou", "admin", "ferrite", "secret", "raspberry",
+    "password",
+    "passwort",
+    "qwerty",
+    "asdfgh",
+    "123456",
+    "654321",
+    "111111",
+    "letmein",
+    "welcome",
+    "iloveyou",
+    "admin",
+    "ferrite",
+    "secret",
+    "raspberry",
 ];
 
 /// A simple estimate from the length, the kinds of characters and obvious

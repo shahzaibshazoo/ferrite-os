@@ -1,7 +1,7 @@
 //! System calls on descriptors and paths.
 
-pub use super::tree::{mount, unmount};
 use super::tree::{Node, TreeFile, vfs};
+pub use super::tree::{mount, unmount};
 use super::{OpenFile, pipe as pipes};
 use crate::dev;
 use crate::sync::{PollSet, Sleep};
@@ -200,25 +200,21 @@ pub fn read_dir(c: &Call) -> Result<usize> {
 }
 
 /// A call that takes one path and answers nothing.
-fn on_path(
-    c: &Call,
-    f: impl FnOnce(&Cred, &Node, &str) -> Result<()>,
-) -> Result<usize> {
+fn on_path(c: &Call, f: impl FnOnce(&Cred, &Node, &str) -> Result<()>) -> Result<usize> {
     let path = c.path(0)?;
     with_place(c, |cred, cwd| f(cred, cwd, &path)).map(|()| 0)
 }
 
 /// A call that takes two paths and answers nothing.
-fn on_paths(
-    c: &Call,
-    f: impl FnOnce(&Cred, &Node, &str, &str) -> Result<()>,
-) -> Result<usize> {
+fn on_paths(c: &Call, f: impl FnOnce(&Cred, &Node, &str, &str) -> Result<()>) -> Result<usize> {
     let (a, b) = (c.path(0)?, c.path(2)?);
     with_place(c, |cred, cwd| f(cred, cwd, &a, &b)).map(|()| 0)
 }
 
 pub fn make_dir(c: &Call) -> Result<usize> {
-    on_path(c, |cred, cwd, p| vfs().mkdir(cred, cwd, p, c.args[2] as u32))
+    on_path(c, |cred, cwd, p| {
+        vfs().mkdir(cred, cwd, p, c.args[2] as u32)
+    })
 }
 
 pub fn unlink(c: &Call) -> Result<usize> {
@@ -242,7 +238,9 @@ pub fn symlink(c: &Call) -> Result<usize> {
 }
 
 pub fn change_mode(c: &Call) -> Result<usize> {
-    on_path(c, |cred, cwd, p| vfs().chmod(cred, cwd, p, c.args[2] as u32))
+    on_path(c, |cred, cwd, p| {
+        vfs().chmod(cred, cwd, p, c.args[2] as u32)
+    })
 }
 
 pub fn change_owner(c: &Call) -> Result<usize> {
@@ -312,7 +310,9 @@ pub fn add_pair(
             drop(files.remove(fd));
         }
     };
-    let b = files.add(second, close_on_exec).inspect_err(|_| undo(&[a]))?;
+    let b = files
+        .add(second, close_on_exec)
+        .inspect_err(|_| undo(&[a]))?;
     c.space()
         .put(address, &[a, b])
         .inspect_err(|_| undo(&[a, b]))?;
@@ -388,7 +388,11 @@ pub fn poll(c: &Call) -> Result<usize> {
     let mut list = Vec::with_capacity(count);
     for i in 0..count {
         let e: PollFd = c.space().get(c.args[0] + i * size_of::<PollFd>())?;
-        let file = if e.fd < 0 { None } else { c.process.files.get(e.fd).ok() };
+        let file = if e.fd < 0 {
+            None
+        } else {
+            c.process.files.get(e.fd).ok()
+        };
         list.push((e, file));
     }
     let queues = list

@@ -100,7 +100,9 @@ fn start_programs() -> fe_abi::Result<()> {
     dev::screen::init();
     let boot = boot_info();
     let Some(ramdisk) = boot.initrd else {
-        panic!("no ramdisk: system.img is missing on the boot partition or not named in config.txt");
+        panic!(
+            "no ramdisk: system.img is missing on the boot partition or not named in config.txt"
+        );
     };
     file::tree::init(ramdisk)?;
     let first = boot.arg("init").unwrap_or("/bin/init");

@@ -79,7 +79,9 @@ impl Pipe {
             }
             let n = room.min(buf.len());
             if s.data.capacity() - used < n {
-                let size = (s.data.capacity() * 2).clamp(ATOMIC, CAPACITY).max(used + n);
+                let size = (s.data.capacity() * 2)
+                    .clamp(ATOMIC, CAPACITY)
+                    .max(used + n);
                 if s.data.try_reserve_exact(size - used).is_err() {
                     return Some(Err(Errno::ENOMEM));
                 }

@@ -28,7 +28,11 @@ impl fmt::Display for TrapFrame {
             self.pc, self.sp, self.pstate, self.esr, self.far
         )?;
         for (i, x) in self.x.iter().enumerate() {
-            write!(f, "x{i:<2} {x:016x}{}", if i % 4 == 3 { "\n" } else { "  " })?;
+            write!(
+                f,
+                "x{i:<2} {x:016x}{}",
+                if i % 4 == 3 { "\n" } else { "  " }
+            )?;
         }
         Ok(())
     }

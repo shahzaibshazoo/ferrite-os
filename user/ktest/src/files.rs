@@ -8,7 +8,16 @@ use fe_ulib::process::{Command, Stdio};
 use fe_ulib::{fs, process};
 
 pub fn proc() -> Check {
-    for name in ["cmdline", "cpuinfo", "interrupts", "loadavg", "meminfo", "mounts", "uptime", "version"] {
+    for name in [
+        "cmdline",
+        "cpuinfo",
+        "interrupts",
+        "loadavg",
+        "meminfo",
+        "mounts",
+        "uptime",
+        "version",
+    ] {
         let text = ok!(fs::read_to_string(&format!("/proc/{name}")));
         check!(!text.is_empty() && text.ends_with('\n'), "{name}: {text:?}");
     }
@@ -48,7 +57,10 @@ pub fn devices() -> Check {
     check!(a != b);
     let ones: u32 = a.iter().map(|x| x.count_ones()).sum();
     // 32000 bits, the standard deviation is 89.
-    check!((15_300..16_700).contains(&ones), "{ones} of 32000 bits are set");
+    check!(
+        (15_300..16_700).contains(&ones),
+        "{ones} of 32000 bits are set"
+    );
     ok!(fs::write("/dev/kmsg", b"ktest: hello from a program\n"));
     check!(open("/dev/nothing").err() == Some(Errno::ENOENT));
     Ok(())
@@ -63,10 +75,24 @@ fn bytes(e: &InputEvent) -> [u8; 16] {
 }
 
 pub fn input() -> Check {
-    let both = || fs::OpenOptions::new().read(true).write(true).open("/dev/input");
+    let both = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/input")
+    };
     let (mut a, mut b) = (ok!(both()), ok!(both()));
-    let event = |kind, code, value| InputEvent { time_ns: 0, kind, code, value };
-    let sent = [event(EV_KEY, KEY_A, 1), event(EV_REL, REL_X, -5), event(EV_SYN, 0, 0)];
+    let event = |kind, code, value| InputEvent {
+        time_ns: 0,
+        kind,
+        code,
+        value,
+    };
+    let sent = [
+        event(EV_KEY, KEY_A, 1),
+        event(EV_REL, REL_X, -5),
+        event(EV_SYN, 0, 0),
+    ];
     let data: Vec<u8> = sent.iter().flat_map(bytes).collect();
     ok!(a.write_all(&data));
     for f in [&mut a, &mut b] {
@@ -86,7 +112,10 @@ pub fn input() -> Check {
     let n = ok!(b.read(&mut all));
     check!(n < 16 * 4000 && n % 16 == 0, "{n} bytes");
     let last = &all[n - 16..n];
-    check!(last[8..12] == bytes(&event(EV_KEY, KEY_A, 0))[8..12], "{last:?}");
+    check!(
+        last[8..12] == bytes(&event(EV_KEY, KEY_A, 0))[8..12],
+        "{last:?}"
+    );
     Ok(())
 }
 

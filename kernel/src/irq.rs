@@ -1,7 +1,7 @@
 //! Interrupt handlers.
 
-use crate::arch::{gic, timer};
 use crate::arch::trap::TrapFrame;
+use crate::arch::{gic, timer};
 use crate::{panic, profile, sched};
 use alloc::boxed::Box;
 use core::ptr::null_mut;

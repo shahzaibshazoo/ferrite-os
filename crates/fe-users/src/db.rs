@@ -12,8 +12,8 @@ use crate::home::{self, HomeStatus};
 use crate::lock::Lock;
 use crate::password;
 use crate::record::{Group, Record, Shadow, Table, User, parse_id};
-use crate::{Error, GID_ADMIN, GID_VIDEO, Result};
 use crate::{DEFAULT_SHELL, valid_full_name, valid_name, valid_shell};
+use crate::{Error, GID_ADMIN, GID_VIDEO, Result};
 
 const PASSWD: &str = "/etc/passwd";
 const GROUP: &str = "/etc/group";
@@ -619,9 +619,9 @@ impl Database {
             wanted != was
         });
         let is_admin = user.uid == 0
-            || groups
-                .records()
-                .any(|g| g.gid == GID_ADMIN && (user.gid == g.gid || g.members.contains(&user.name)));
+            || groups.records().any(|g| {
+                g.gid == GID_ADMIN && (user.gid == g.gid || g.members.contains(&user.name))
+            });
         if was_admin && !is_admin && !self.another_admin(name)? {
             return Err(Error::LastAdmin);
         }

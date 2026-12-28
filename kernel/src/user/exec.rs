@@ -332,8 +332,16 @@ pub fn spawn(c: &Call) -> Result<usize> {
 
     let mut identity = (*me.identity()).clone();
     if a.uid != KEEP_ID || a.gid != KEEP_ID {
-        let uid = if a.uid == KEEP_ID { identity.cred.uid } else { a.uid };
-        let gid = if a.gid == KEEP_ID { identity.cred.gid } else { a.gid };
+        let uid = if a.uid == KEEP_ID {
+            identity.cred.uid
+        } else {
+            a.uid
+        };
+        let gid = if a.gid == KEEP_ID {
+            identity.cred.gid
+        } else {
+            a.gid
+        };
         let same = uid == identity.cred.uid && gid == identity.cred.gid;
         if !identity.is_root() && !same {
             return Err(Errno::EPERM);

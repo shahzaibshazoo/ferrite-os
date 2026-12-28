@@ -438,7 +438,13 @@ impl AddressSpace {
                 let area = s.area(at).ok_or(Errno::ENOMEM)?.1;
                 // File data in the ramdisk is shared by all programs.
                 if prot.is_some_and(|p| p.write)
-                    && matches!(area.backing, Backing::Physical { uncached: false, .. })
+                    && matches!(
+                        area.backing,
+                        Backing::Physical {
+                            uncached: false,
+                            ..
+                        }
+                    )
                 {
                     return Err(Errno::EACCES);
                 }
@@ -535,11 +541,7 @@ impl AddressSpace {
             let mut s = self.inner.lock();
             let phys = s.page(at, access)?;
             // The lock keeps the page mapped while it is used.
-            each(
-                (phys_to_virt(phys) + at % PAGE_SIZE) as *mut u8,
-                done,
-                n,
-            );
+            each((phys_to_virt(phys) + at % PAGE_SIZE) as *mut u8, done, n);
             done += n;
         }
         Ok(())
@@ -568,8 +570,7 @@ impl AddressSpace {
         // SAFETY: the bytes of `v` are initialised with zeros and any bytes are written over them. Callers only
         // use structs from fe-abi without invalid bit patterns.
         unsafe {
-            let bytes =
-                core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, size_of::<T>());
+            let bytes = core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, size_of::<T>());
             self.read(va, bytes)?;
             Ok(v.assume_init())
         }
@@ -578,9 +579,8 @@ impl AddressSpace {
     /// Writes one plain struct of the interface.
     pub fn put<T: Copy>(&self, va: usize, value: &T) -> Result<()> {
         // SAFETY: structs of the interface have no hidden padding, so all bytes are initialised.
-        let bytes = unsafe {
-            core::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>())
-        };
+        let bytes =
+            unsafe { core::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) };
         self.write(va, bytes)
     }
 

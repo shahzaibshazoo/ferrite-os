@@ -51,7 +51,11 @@ pub fn rights() -> Check {
     store(a + PAGE, 42);
     ok!(protect(a, 4 * PAGE, 0));
     ok!(protect(a, 4 * PAGE, RW));
-    check!(load(a + PAGE) == 42, "the content is gone: {}", load(a + PAGE));
+    check!(
+        load(a + PAGE) == 42,
+        "the content is gone: {}",
+        load(a + PAGE)
+    );
     ok!(unmap(a, 4 * PAGE));
     check!(protect(a, PAGE, RW) == Err(Errno::ENOMEM));
     // Writing where that is not allowed ends the program, not the machine.
@@ -77,7 +81,10 @@ pub fn areas() -> Check {
     check!(status.code() == Some(0), "{status:?}");
     thread::sleep(Duration::from_millis(50));
     let after = free();
-    check!(after + (2 << 20) > before, "{before} bytes free before, {after} after");
+    check!(
+        after + (2 << 20) > before,
+        "{before} bytes free before, {after} after"
+    );
     Ok(())
 }
 
@@ -160,7 +167,10 @@ pub fn hungry() -> Check {
         println!("  {what}: {status:?} after {:?}", start.elapsed());
         // The one with the threads reaches the limit for areas first and ends by itself.
         let ended = status.code() == Some(0) && what == "child-threads";
-        check!(ended || status.signal() == Some(SIGKILL), "{what}: {status:?}");
+        check!(
+            ended || status.signal() == Some(SIGKILL),
+            "{what}: {status:?}"
+        );
         // This program still gets new memory.
         let a = ok!(map(1 << 20));
         (0..256).for_each(|i| store(a + i * PAGE, i as u64));
@@ -168,7 +178,10 @@ pub fn hungry() -> Check {
         ok!(unmap(a, 1 << 20));
         thread::sleep(Duration::from_millis(100));
         let after = free();
-        check!(after + (4 << 20) > before, "{what}: {before} bytes free before, {after} after");
+        check!(
+            after + (4 << 20) > before,
+            "{what}: {before} bytes free before, {after} after"
+        );
     }
     Ok(())
 }

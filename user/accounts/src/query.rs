@@ -154,7 +154,12 @@ pub fn id(context: &Context, args: &[String]) -> i32 {
 pub fn groups(context: &Context, args: &[String]) -> i32 {
     let spec = args::Command::new("groups")
         .about("Print the groups of users")
-        .positional("USER", "Whom to look up, yourself by default", 0, usize::MAX);
+        .positional(
+            "USER",
+            "Whom to look up, yourself by default",
+            0,
+            usize::MAX,
+        );
     let matches = match arguments(&spec, args) {
         Ok(m) => m,
         Err(code) => return code,
@@ -162,7 +167,11 @@ pub fn groups(context: &Context, args: &[String]) -> i32 {
     let asked: Vec<Option<&str>> = if matches.positionals().is_empty() {
         vec![None]
     } else {
-        matches.positionals().iter().map(|n| Some(n.as_str())).collect()
+        matches
+            .positionals()
+            .iter()
+            .map(|n| Some(n.as_str()))
+            .collect()
     };
     let mut code = 0;
     for name in asked {

@@ -255,11 +255,7 @@ fn hang_up(session: &Session) {
 }
 
 /// Finds a child with news. `which` as in `WAITPID`.
-pub(super) fn wait(
-    me: &Process,
-    which: i32,
-    flags: u32,
-) -> Result<Option<(i32, WaitStatus)>> {
+pub(super) fn wait(me: &Process, which: i32, flags: u32) -> Result<Option<(i32, WaitStatus)>> {
     if flags & !(WNOHANG | WUNTRACED) != 0 {
         return Err(Errno::EINVAL);
     }

@@ -44,8 +44,8 @@ impl Context {
     #[cfg(not(target_os = "none"))]
     fn from_environment(mut self) -> Context {
         use fe_ulib::env::var;
-        let plain = process::getuid() == process::getruid()
-            && process::getgid() == process::getrgid();
+        let plain =
+            process::getuid() == process::getruid() && process::getgid() == process::getrgid();
         if let Ok(root) = var("FERRITE_ACCOUNTS_ROOT")
             && plain
         {
@@ -81,9 +81,8 @@ pub fn drop_privileges() -> bool {
     if process::getuid() == uid && process::getgid() == gid {
         return true;
     }
-    let dropped = process::setuid(uid, gid).is_ok()
-        && process::getuid() == uid
-        && process::getgid() == gid;
+    let dropped =
+        process::setuid(uid, gid).is_ok() && process::getuid() == uid && process::getgid() == gid;
     if !dropped {
         eprintln!("accounts: cannot give up the rights of root");
     }

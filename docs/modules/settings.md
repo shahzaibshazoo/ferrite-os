@@ -1,0 +1,10 @@
+# settings, the control centre
+
+* State on 29 December 2026: **not started, only a placeholder**
+* Paths: `user/settings`
+* Builds on: [ui](ui.md), [users](users.md)
+
+## Task
+
+Pages with a sidebar and search: Appearance (theme cards with real miniature previews, accent, wallpaper gallery and own picture, scale, font size, reduced motion, changes apply at once to the whole desktop through SetAppearance), Network (state, addresses, automatic or fixed configuration with validation, computer name, SSH address to connect from another computer), Remote access (SSH on or off, password login on or off, list, add and remove authorised keys with fingerprint, remote desktop on or off with the exact command to connect), Users (own name and password, add and remove accounts, admin right), Date and time (time zone search, automatic time, 24 hour clock, set by hand), Keyboard and mouse (layout with test field, repeat rate, pointer speed), Storage (disks, usage bar, what uses space), Services (list with state, start, stop, log), About (logo, version, model, processor, memory, temperature, uptime, licences of fonts and libraries). "settings PAGE" opens a page directly. Changes that need rights run through sudo in a small helper mode of the same binary ("settings --apply KEY VALUE") that asks for the password in a dialog and checks every value again. Shows honestly when something is unavailable.
+The application uses fe-ui only (read its README.md and the gallery example first) and follows the visual language. Keyboard and mouse both work fully. It starts at once, remembers its window size and settings in ~/.config, never blocks the window while it works (threads for slow work), and explains errors in plain words. Try it at 1280 x 720 and 1024 x 600 and with scale 1.5. Write tests with the testing module of fe-ui: scripts of clicks and keys with assertions, and pictures in Core Light and Core Dark for each important state. Look at the pictures and refine them until the program looks finished: alignment, spacing, empty states, long texts, error states. Also build it for aarch64-unknown-none.

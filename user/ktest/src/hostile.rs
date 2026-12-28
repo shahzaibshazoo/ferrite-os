@@ -78,7 +78,10 @@ pub fn pointers() -> Check {
     for bad in BAD {
         for len in [1, 4096, 1 << 20, usize::MAX] {
             let r = call(nr::READ, [fd, bad, len, 0, 0, 0]);
-            check!(r == Err(Errno::EFAULT), "read of {len} bytes to {bad:x} gave {r:?}");
+            check!(
+                r == Err(Errno::EFAULT),
+                "read of {len} bytes to {bad:x} gave {r:?}"
+            );
         }
     }
     drop(zero);
@@ -95,12 +98,26 @@ pub fn numbers() -> Check {
         x ^= x << 17;
         x
     };
-    let interesting = [0, 1, 2, 3, 4, 0x1000, 0x40_0000, 0x7FFF_FFFF, u64::MAX, u64::MAX - 1];
+    let interesting = [
+        0,
+        1,
+        2,
+        3,
+        4,
+        0x1000,
+        0x40_0000,
+        0x7FFF_FFFF,
+        u64::MAX,
+        u64::MAX - 1,
+    ];
     for round in 0..20_000 {
         let number = (next() % 200) as usize;
         // Mappings would pile up, writing would fill the screen with rubbish.
         let skipped = [nr::MMAP, nr::WRITE];
-        if [DANGEROUS, WAITING, &skipped].iter().any(|l| l.contains(&number)) {
+        if [DANGEROUS, WAITING, &skipped]
+            .iter()
+            .any(|l| l.contains(&number))
+        {
             continue;
         }
         let mut args = [0usize; 6];

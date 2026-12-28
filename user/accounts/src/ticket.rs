@@ -192,7 +192,10 @@ mod tests {
         // Storing replaces the link and leaves its target alone.
         t.store(&PLACE, 200).unwrap();
         assert!(t.valid(&PLACE, 200));
-        assert_eq!(fs::read_to_string(&format!("{}/copy", dir.0)).unwrap(), good);
+        assert_eq!(
+            fs::read_to_string(&format!("{}/copy", dir.0)).unwrap(),
+            good
+        );
 
         for junk in ["", "x", "1000 77 5 9 11", "1000 77 5 9 11 100 100\n"] {
             fs::write(&file, junk).unwrap();

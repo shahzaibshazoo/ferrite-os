@@ -41,9 +41,8 @@ pub fn vfs() -> &'static Vfs {
 pub fn init(ramdisk: Region) -> Result<()> {
     let len = (ramdisk.end - ramdisk.start) as usize;
     // SAFETY: the memory was reserved at boot and is never written again.
-    let image: &'static [u8] = unsafe {
-        core::slice::from_raw_parts(phys_to_virt(ramdisk.start) as *const u8, len)
-    };
+    let image: &'static [u8] =
+        unsafe { core::slice::from_raw_parts(phys_to_virt(ramdisk.start) as *const u8, len) };
     let ramdisk = Arc::new(Romfs::new(image).map_err(|e| {
         error!("ramdisk: {e}");
         Errno::from(e)
@@ -59,7 +58,13 @@ pub fn init(ramdisk: Region) -> Result<()> {
     let vfs = self::vfs();
     let root = Cred::root();
     let top = vfs.root_dir()?;
-    vfs.mount_special(&root, &top, "/dev", dev::tree().clone(), MountOptions::new(""))?;
+    vfs.mount_special(
+        &root,
+        &top,
+        "/dev",
+        dev::tree().clone(),
+        MountOptions::new(""),
+    )?;
     let proc = Arc::new(NodeFs::new("proc", realtime()));
     super::proc::fill(&proc)?;
     vfs.mount_special(&root, &top, "/proc", proc, MountOptions::new(""))?;

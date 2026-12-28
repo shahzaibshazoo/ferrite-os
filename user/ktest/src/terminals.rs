@@ -21,7 +21,10 @@ fn shown(pty: &mut Pty, end: &str) -> Result<String, String> {
     while !text.ends_with(end.as_bytes()) {
         let left = (5 * SECOND).saturating_sub(start.elapsed());
         if !ok!(poll::wait_readable(&pty.master, Some(left))) {
-            return Err(format!("waited for {end:?}, got {:?}", String::from_utf8_lossy(&text)));
+            return Err(format!(
+                "waited for {end:?}, got {:?}",
+                String::from_utf8_lossy(&text)
+            ));
         }
         let mut b = [0; 100];
         let n = ok!(pty.master.read(&mut b));
@@ -37,11 +40,18 @@ pub fn lines() -> Check {
     check!(term::is_terminal(&pty.slave) && !term::is_terminal(&ok!(fs::File::open("/dev/null"))));
     // Typing with a correction. The program sees only the finished line.
     ok!(pty.master.write_all(b"helo\x7flo w"));
-    check!(!ok!(poll::wait_readable(&pty.slave, Some(Duration::ZERO))), "half a line is readable");
+    check!(
+        !ok!(poll::wait_readable(&pty.slave, Some(Duration::ZERO))),
+        "half a line is readable"
+    );
     ok!(pty.master.write_all(b"orld\r"));
     let mut buf = [0; 100];
     let n = ok!(pty.slave.read(&mut buf));
-    check!(&buf[..n] == b"hello world\n", "{:?}", String::from_utf8_lossy(&buf[..n]));
+    check!(
+        &buf[..n] == b"hello world\n",
+        "{:?}",
+        String::from_utf8_lossy(&buf[..n])
+    );
     let echo = shown(&mut pty, "orld\r\n")?;
     check!(echo == "helo\x08 \x08lo world\r\n", "{echo:?}");
     // Output gets a carriage return.
@@ -58,7 +68,12 @@ pub fn lines() -> Check {
         check!(&buf[..2] == b"\x03x");
     }
     check!(ok!(term::attributes(&pty.slave)) == Termios::default());
-    let size = WinSize { rows: 50, cols: 132, xpixel: 0, ypixel: 0 };
+    let size = WinSize {
+        rows: 50,
+        cols: 132,
+        xpixel: 0,
+        ypixel: 0,
+    };
     ok!(term::set_size(&pty.master, size));
     check!(ok!(term::size(&pty.slave)) == size);
     // A program that prints a lot waits for the reader, and nothing is lost.
@@ -106,10 +121,16 @@ fn leader(pty: &Pty, what: &str) -> Result<Child, Errno> {
 pub fn job_child() -> i32 {
     let run = || -> Check {
         let me = process::id() as i32;
-        let mut tty = ok!(fs::OpenOptions::new().read(true).write(true).open("/dev/tty"));
+        let mut tty = ok!(fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty"));
         check!(ok!(term::foreground(&tty)) == me);
         let program = env::args().next().unwrap_or_default();
-        let mut child = ok!(Command::new(&program).arg("child-reader").process_group(0).spawn());
+        let mut child = ok!(Command::new(&program)
+            .arg("child-reader")
+            .process_group(0)
+            .spawn());
         let pid = child.id() as i32;
         // It tries to read in the background and is stopped.
         let news = ok!(process::waitpid(pid, WUNTRACED));
@@ -200,7 +221,13 @@ pub fn hang_up() -> Check {
     let mut pty = ok!(Pty::open());
     let mut child = ok!(leader(&pty, "child-signals"));
     shown(&mut pty, "ready\r\n")?;
-    ok!(term::set_size(&pty.master, WinSize { rows: 10, ..WinSize::default() }));
+    ok!(term::set_size(
+        &pty.master,
+        WinSize {
+            rows: 10,
+            ..WinSize::default()
+        }
+    ));
     thread::sleep(Duration::from_millis(100));
     // The window is closed: everything that ran in it hears about it.
     drop(pty);

@@ -181,7 +181,11 @@ pub fn set_action(c: &Call) -> Result<usize> {
         SIG_NOTIFY => (false, true),
         _ => return Err(Errno::EINVAL),
     };
-    s.ignored = if ignored { s.ignored | bit } else { s.ignored & !bit };
+    s.ignored = if ignored {
+        s.ignored | bit
+    } else {
+        s.ignored & !bit
+    };
     s.noted = if noted { s.noted | bit } else { s.noted & !bit };
     if !noted {
         s.pending &= !bit;

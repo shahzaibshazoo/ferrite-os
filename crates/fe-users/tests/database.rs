@@ -134,17 +134,17 @@ fn a_new_user_gets_an_entry_a_group_and_a_private_home() {
         Some(user)
     );
     assert!(!root.text("etc/passwd").contains("argon"));
-    assert!(root.text("etc/shadow").contains("ada:$argon2id$v=19$m=19456,t=2,p=1$"));
+    assert!(
+        root.text("etc/shadow")
+            .contains("ada:$argon2id$v=19$m=19456,t=2,p=1$")
+    );
     assert_eq!(root.mode("etc/shadow"), 0o600);
 
     assert_eq!(root.mode("home/ada"), 0o700);
     for folder in STANDARD_FOLDERS {
         assert_eq!(root.mode(&format!("home/ada/{folder}")), 0o700, "{folder}");
     }
-    assert_eq!(
-        root.text("home/ada/.config/appearance.conf"),
-        "theme = x\n"
-    );
+    assert_eq!(root.text("home/ada/.config/appearance.conf"), "theme = x\n");
     assert_eq!(root.mode("home/ada/.config/appearance.conf"), 0o600);
     assert_eq!(root.mode("home/ada/run.sh"), 0o700);
     assert_eq!(
@@ -243,7 +243,12 @@ fn damaged_lines_survive_every_change_and_break_nothing() {
             },
         )
         .unwrap();
-    assert!(root.db.authenticate("ada", b"first password").unwrap().is_some());
+    assert!(
+        root.db
+            .authenticate("ada", b"first password")
+            .unwrap()
+            .is_some()
+    );
     let names: Vec<String> = root
         .db
         .users()
@@ -295,8 +300,18 @@ fn a_damaged_hash_locks_only_that_account() {
         .collect();
     fs::write(root.file("etc/shadow"), broken).unwrap();
     assert_eq!(root.db.password_state("ada").unwrap(), PasswordState::None);
-    assert!(root.db.authenticate("ada", b"first password").unwrap().is_none());
-    assert!(root.db.authenticate("bob", b"second password").unwrap().is_some());
+    assert!(
+        root.db
+            .authenticate("ada", b"first password")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        root.db
+            .authenticate("bob", b"second password")
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
@@ -304,7 +319,10 @@ fn passwords_can_be_set_locked_and_unlocked() {
     let root = Root::initialised("password");
     root.add("ada");
     let ok = |p: &[u8]| root.db.authenticate("ada", p).unwrap().is_some();
-    assert_eq!(root.db.password_state("ada").unwrap(), PasswordState::Locked);
+    assert_eq!(
+        root.db.password_state("ada").unwrap(),
+        PasswordState::Locked
+    );
     assert!(!ok(b""));
     assert!(!ok(b"!"));
     // Unlocking an account without a password must not open it.
@@ -318,7 +336,10 @@ fn passwords_can_be_set_locked_and_unlocked() {
     root.db.lock_password("ada").unwrap();
     root.db.lock_password("ada").unwrap();
     assert!(!ok(b"open sesame"));
-    assert_eq!(root.db.password_state("ada").unwrap(), PasswordState::Locked);
+    assert_eq!(
+        root.db.password_state("ada").unwrap(),
+        PasswordState::Locked
+    );
     root.db.unlock_password("ada").unwrap();
     assert!(ok(b"open sesame"));
     assert_eq!(
@@ -344,11 +365,21 @@ fn an_entry_without_a_passwd_line_cannot_log_in() {
         .map(|l| format!("{l}\n"))
         .collect();
     fs::write(root.file("etc/passwd"), without).unwrap();
-    assert!(root.db.authenticate("ada", b"open sesame").unwrap().is_none());
+    assert!(
+        root.db
+            .authenticate("ada", b"open sesame")
+            .unwrap()
+            .is_none()
+    );
     // The name can be used again and the old password is gone.
     fs::remove_dir_all(root.file("home/ada")).unwrap();
     root.add("ada");
-    assert!(root.db.authenticate("ada", b"open sesame").unwrap().is_none());
+    assert!(
+        root.db
+            .authenticate("ada", b"open sesame")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -365,7 +396,12 @@ fn wrong_unknown_and_locked_take_the_same_time() {
     for _ in 0..9 {
         for (name, times) in cases.iter().zip(&mut times) {
             let start = Instant::now();
-            assert!(root.db.authenticate(name, b"wrong guess").unwrap().is_none());
+            assert!(
+                root.db
+                    .authenticate(name, b"wrong guess")
+                    .unwrap()
+                    .is_none()
+            );
             times.push(start.elapsed());
         }
     }
@@ -492,10 +528,7 @@ fn the_last_administrator_stays() {
         remove_groups: &["admin"],
         ..UserChange::default()
     };
-    assert_eq!(
-        root.db.update_user("ada", &demote),
-        Err(Error::LastAdmin)
-    );
+    assert_eq!(root.db.update_user("ada", &demote), Err(Error::LastAdmin));
     // An administrator without a password does not count.
     root.db
         .add_user(&NewUser {
@@ -503,13 +536,15 @@ fn the_last_administrator_stays() {
             ..NewUser::new("ghost")
         })
         .unwrap();
-    assert_eq!(
-        root.db.update_user("ada", &demote),
-        Err(Error::LastAdmin)
-    );
+    assert_eq!(root.db.update_user("ada", &demote), Err(Error::LastAdmin));
     root.db.add_user(&admin("bob")).unwrap();
     root.db.update_user("ada", &demote).unwrap();
-    assert!(!root.db.is_admin(&root.db.user("ada").unwrap().unwrap()).unwrap());
+    assert!(
+        !root
+            .db
+            .is_admin(&root.db.user("ada").unwrap().unwrap())
+            .unwrap()
+    );
     assert_eq!(
         root.db.remove_user("bob", Removal::default()).err(),
         Some(Error::LastAdmin)
@@ -543,7 +578,10 @@ fn users_and_groups_can_be_changed() {
     })
     .unwrap();
     let ada = root.db.user("ada").unwrap().unwrap();
-    assert_eq!((ada.full_name.as_str(), ada.shell.as_str()), ("Ada", "/bin/other"));
+    assert_eq!(
+        (ada.full_name.as_str(), ada.shell.as_str()),
+        ("Ada", "/bin/other")
+    );
     assert_eq!(groups("ada"), [1000, 1001, 2000]);
     change(UserChange {
         set_groups: Some(&["video"]),
@@ -613,7 +651,11 @@ fn check_all_present(root: &Root, count: usize) {
     assert_eq!(ids.len(), count + 1, "a number was given out twice");
     assert_eq!(root.text("etc/shadow").lines().count(), count + 1);
     for user in &users {
-        assert!(root.db.group(&user.name).unwrap().is_some(), "{}", user.name);
+        assert!(
+            root.db.group(&user.name).unwrap().is_some(),
+            "{}",
+            user.name
+        );
     }
     let strays: Vec<_> = fs::read_dir(root.file("etc"))
         .unwrap()
@@ -634,7 +676,8 @@ fn helper_process() {
     };
     let db = Database::at(&root);
     for i in 0..5 {
-        db.add_user(&NewUser::new(&format!("{prefix}-{i}"))).unwrap();
+        db.add_user(&NewUser::new(&format!("{prefix}-{i}")))
+            .unwrap();
     }
 }
 
@@ -668,10 +711,7 @@ fn a_session_starts_clean() {
         ..NewUser::new("ada")
     };
     let user = root.db.add_user(&new).unwrap().user;
-    let session = root
-        .db
-        .session(&user, Some("bad term\n"))
-        .unwrap();
+    let session = root.db.session(&user, Some("bad term\n")).unwrap();
     assert_eq!(session.var("TERM"), Some("xterm-256color"));
     assert_eq!(session.shell(), "/bin/sh");
     assert_eq!(session.directory(), root.file("home/ada").to_str().unwrap());
@@ -718,12 +758,17 @@ fn a_session_starts_clean() {
 #[test]
 fn logs_and_last_logins() {
     let root = Root::initialised("journal");
-    root.db.log("sudo", "ada : COMMAND=ls\nforged line").unwrap();
+    root.db
+        .log("sudo", "ada : COMMAND=ls\nforged line")
+        .unwrap();
     root.db.log("login", "second").unwrap();
     let log = root.text("var/log/auth.log");
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines.len(), 2);
-    assert!(lines[0].ends_with(" UTC sudo: ada : COMMAND=ls?forged line"), "{log}");
+    assert!(
+        lines[0].ends_with(" UTC sudo: ada : COMMAND=ls?forged line"),
+        "{log}"
+    );
     assert_eq!(root.mode("var/log/auth.log"), 0o600);
     // Rotation keeps the log bounded.
     fs::write(root.file("var/log/auth.log"), vec![b'x'; 600 * 1024]).unwrap();

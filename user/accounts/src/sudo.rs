@@ -83,7 +83,10 @@ fn permit(context: &Context, caller: &User, reset: bool) -> Result<(), i32> {
     match context.db.is_admin(caller) {
         Ok(true) => {}
         Ok(false) => {
-            log(context, &format!("{} : NOT in the admin group", caller.name));
+            log(
+                context,
+                &format!("{} : NOT in the admin group", caller.name),
+            );
             eprintln!(
                 "sudo: {} is not in the admin group, this has been logged",
                 caller.name

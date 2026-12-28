@@ -41,9 +41,7 @@ pub fn bind(c: &Call) -> Result<usize> {
 
 pub fn listen(c: &Call) -> Result<usize> {
     let file = c.file(0)?;
-    file.socket()?
-        .listen(c.args[1].clamp(1, 128))
-        .map(|()| 0)
+    file.socket()?.listen(c.args[1].clamp(1, 128)).map(|()| 0)
 }
 
 pub fn accept(c: &Call) -> Result<usize> {
@@ -54,10 +52,7 @@ pub fn accept(c: &Call) -> Result<usize> {
     }
     let (object, peer) = file.socket()?.accept(file.how())?;
     put_address(c, 1, &peer)?;
-    let new = OpenFile::new(
-        object,
-        open::READ | open::WRITE | flags & open::NONBLOCK,
-    );
+    let new = OpenFile::new(object, open::READ | open::WRITE | flags & open::NONBLOCK);
     c.process
         .files
         .add(new, flags & open::CLOEXEC != 0)

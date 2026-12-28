@@ -35,7 +35,8 @@ system calls. Where this file and the code disagree, the code is right and this 
 ## Rules
 
 1. **Order of locks.** A sleeping lock may be held while taking a spin lock, never the reverse. Among spin locks: thread list, then process
-   table. Futex bucket, then address space. List of a wait queue, then scheduler. A new lock that is held while calling another part of the kernel needs a
+   table. Futex bucket, then `inner` of the address space. List of a wait queue, then scheduler. The frame buffer has its own order: `SCREEN`, then `layout` of the
+   address space (sleeping), then `inner` (spin). Page faults and `AddressSpace::page` never take `layout`. A new lock that is held while calling another part of the kernel needs a
    comment that says so.
 2. **Dropping can sleep.** The last `Arc` of a file, a process, an address space or shared memory closes things. Never drop one under a spin lock. Take it out of
    the structure, release the lock, then drop.
@@ -48,6 +49,20 @@ system calls. Where this file and the code disagree, the code is right and this 
 7. `unsafe` needs a `// SAFETY:` comment that says why it holds, not what it does.
 8. A panic is for a broken promise inside the kernel. Everything else returns an `Errno` or logs an error and goes on.
 9. No stubs that pretend. What is missing returns ENOSYS, ENODEV or EAFNOSUPPORT.
+
+## Memory
+
+- An address space has two locks. `layout` is a sleeping lock and held during the whole of `map`, `unmap` and `protect`. `inner` is a spin lock for one step of
+  at most 64 pages, so that interrupts are never off for long.
+- The last 2048 free pages belong to the kernel. Memory for programs comes from `frame::alloc_user` or `alloc_for_program`, which fail before that. The kernel heap uses
+  `frame::alloc`, which does not. So data whose size a program chooses must not sit in the heap without a limit.
+- When programs get no more memory, `user/memory.rs` ends the one that uses most. Pid 1 is never chosen, programs with a negative nice value come last.
+- A program can have 16384 areas, there can be 4096 threads, 1024 processes and 400 processes per user.
+
+## Scheduler
+
+Two classes: realtime, and fair with nice values. The tick is 4 ms. A thread that was idle gets at most 50 ms of credit, a new one starts 1 ms behind its creator.
+Both queues are heaps of fixed size, so a wake-up never allocates.
 
 ## Waiting and waking
 
@@ -88,12 +103,12 @@ network is interruptible. The system call layer restarts calls that ended with E
 ## Build and test
 
 ```
-source /home/zuu/ferrite/env.sh kernel
+source env.sh kernel
 kernel/tools/mk.sh                               # build kernel8.img
 kernel/tools/run.sh selftest 60                  # tests inside the kernel, ends by itself
 kernel/tools/img.sh                              # test.img with the example programs of fe-ulib
 kernel/tools/run.sh "init=/bin/selftest" 60 -initrd $CARGO_TARGET_DIR/test.img
 ```
 
-Kernel arguments: `init=/path` first program, `selftest`, `panic=<seconds>` until the restart after a panic, `video=1280x720`, `mem=256` uses only the first 256 MiB, `profile=1000` samples a second (see `tools/profile.py`). Words after `--` are arguments of the first program.
+Kernel arguments: `init=/path` first program, `selftest` for all tests inside the kernel or `selftest=<word>` for those with the word in their name, `panic=<seconds>` until the restart after a panic, `video=1280x720`, `mem=256` uses only the first 256 MiB (at least 192), `profile=1000` samples a second (see `tools/profile.py`). Words after `--` are arguments of the first program.
 The emulator has no caches and no real timing. What works there can still be wrong on the board, so barriers, cache maintenance and reset times need reading, not only testing.

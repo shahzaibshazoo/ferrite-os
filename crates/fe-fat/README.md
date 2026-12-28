@@ -74,4 +74,4 @@ of a disk, `detect` tells what one holds.
 `cargo test -p fe-fat` compares random operations with a model, cuts the power
 at every step (also with a write cache that reorders), damages images at random
 and checks the results with `fsck.vfat`, `mtools`, `sfdisk` and `blkid`. It
-needs the tools in `/usr/sbin` and in `$FERRITE_BUILD/bin`.
+needs the tools in `/usr/sbin`, and `mtools` in the path or in `$FERRITE_BUILD/bin`.

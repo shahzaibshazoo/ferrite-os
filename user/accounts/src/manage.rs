@@ -149,7 +149,11 @@ fn usermod_spec() -> args::Command {
         .option('c', "comment", "NAME", "A new full name")
         .option('s', "shell", "PATH", "A new login shell")
         .option('G', "groups", "LIST", "The groups besides the primary one")
-        .flag('a', "append", "With -G: add these groups and keep the others")
+        .flag(
+            'a',
+            "append",
+            "With -G: add these groups and keep the others",
+        )
         .option(None, "remove-groups", "LIST", "Leave these groups")
         .flag('L', "lock", "Stop the password from working")
         .flag('U', "unlock", "Let a locked password work again")

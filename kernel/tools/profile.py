@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Reads the log of a kernel started with profile=1000 and names the places.
 usage: profile.py <log> <kernel.elf> [program.elf]"""
-import bisect, collections, os, re, subprocess, sys, glob
+import bisect, collections, os, re, subprocess, sys
 
 def symbols(elf):
-    nm = glob.glob(os.environ["RUSTUP_HOME"] + "/toolchains/*/lib/rustlib/*/bin/llvm-nm")[0]
+    nm = os.environ["FERRITE_LLVM"] + "/llvm-nm"
     out = subprocess.run([nm, "-C", "--defined-only", "-n", elf], capture_output=True, text=True).stdout
     table = []
     for line in out.splitlines():

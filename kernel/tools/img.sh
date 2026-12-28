@@ -11,10 +11,10 @@ build() {
 build --manifest-path "$here/../../Cargo.toml" -p fe-ulib --target $T --examples
 build --manifest-path "$here/../../Cargo.toml" -p ktest --target $T
 build --manifest-path "$here/mkimg/Cargo.toml" --target-dir "$O/mkimg-build"
-strip=$(ls "$RUSTUP_HOME"/toolchains/*/lib/rustlib/*/bin/llvm-strip 2>/dev/null | head -1)
+strip="$FERRITE_LLVM/llvm-strip"
 for p in selftest hello ktest; do
   f="$O/$T/release/examples/$p"; [ -f "$f" ] || f="$O/$T/release/$p"
-  if [ -n "$strip" ]; then "$strip" --strip-debug -o "$O/$p.elf" "$f"; else cp "$f" "$O/$p.elf"; fi
+  if [ -x "$strip" ]; then "$strip" --strip-debug -o "$O/$p.elf" "$f"; else cp "$f" "$O/$p.elf"; fi
 done
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$O/passwd"
 "$O/mkimg-build/release/mkimg" "$O/test.img" /bin /dev /proc /tmp /run /etc /root /home /mnt \

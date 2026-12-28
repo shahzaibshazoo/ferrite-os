@@ -240,7 +240,11 @@ impl Thread {
         let base = self.stack.load(Ordering::Relaxed);
         // SAFETY: the stack exists as long as the thread.
         if base != 0 && unsafe { (base as *const u64).read_volatile() } != CANARY {
-            panic!("kernel stack of thread {} ({}) overflowed", self.id(), self.name());
+            panic!(
+                "kernel stack of thread {} ({}) overflowed",
+                self.id(),
+                self.name()
+            );
         }
     }
 

@@ -2,9 +2,7 @@
 //! it, wait, and end the way it ended.
 
 use fe_ulib::process::{self, Command, WUNTRACED};
-use fe_ulib::signal::{
-    self, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGSTOP, SIGTERM, SIGTSTP,
-};
+use fe_ulib::signal::{self, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGSTOP, SIGTERM, SIGTSTP};
 use fe_ulib::{Errno, Result};
 
 /// What to do when the program is stopped.

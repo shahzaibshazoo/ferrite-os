@@ -111,7 +111,9 @@ impl Write for Log {
 /// Copies text from a position on. Older text than the bank holds is skipped. Returns the position
 /// of the first byte copied and the number of bytes.
 fn copy_from(l: &Log, from: u64, buf: &mut [u8]) -> (u64, usize) {
-    let start = from.max(l.written.saturating_sub(SIZE as u64)).min(l.written);
+    let start = from
+        .max(l.written.saturating_sub(SIZE as u64))
+        .min(l.written);
     let n = ((l.written - start) as usize).min(buf.len());
     for (i, b) in buf[..n].iter_mut().enumerate() {
         // SAFETY: the offset is below SIZE.

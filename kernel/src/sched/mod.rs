@@ -20,8 +20,8 @@ use crate::mm::paging;
 use crate::sync::SpinLock;
 use core::ptr::null;
 use core::sync::atomic::{AtomicBool, Ordering};
-pub use thread::{Class, Thread, discard, for_each, new_id, new_user, spawn};
 use queue::{List, Sorted};
+pub use thread::{Class, Thread, discard, for_each, new_id, new_user, spawn};
 use thread::{state, unregister};
 
 /// Kernel stacks are 32 KiB.
@@ -677,7 +677,11 @@ pub fn running_on(cpu: usize) -> Option<i32> {
 /// Writes the state of all threads to the log, for the search for hangs.
 pub fn dump() {
     let floor = SCHED.lock().floor;
-    warn!("switches {:?}, threads ready {}", [0, 1, 2, 3].map(|c| cpu_load(c).switches), ready_count());
+    warn!(
+        "switches {:?}, threads ready {}",
+        [0, 1, 2, 3].map(|c| cpu_load(c).switches),
+        ready_count()
+    );
     warn!("threads, run times relative to {floor}:");
     thread::for_each(|t| {
         let (class, nice, lead, queued, on_cpu, deadline) = {

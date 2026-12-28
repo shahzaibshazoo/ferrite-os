@@ -52,7 +52,9 @@ impl Counted {
         let start = now_ns();
         let done = work();
         count.fetch_add(1, Ordering::Relaxed);
-        self.traffic.busy_us.fetch_add((now_ns() - start) / 1000, Ordering::Relaxed);
+        self.traffic
+            .busy_us
+            .fetch_add((now_ns() - start) / 1000, Ordering::Relaxed);
         done
     }
 }
@@ -65,11 +67,15 @@ impl BlockDevice for Counted {
         self.device.block_count()
     }
     fn read_blocks(&self, lba: u64, buf: &mut [u8]) -> Done {
-        self.traffic.read_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        self.traffic
+            .read_bytes
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
         self.timed(&self.traffic.reads, || self.device.read_blocks(lba, buf))
     }
     fn write_blocks(&self, lba: u64, buf: &[u8]) -> Done {
-        self.traffic.written_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        self.traffic
+            .written_bytes
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
         self.timed(&self.traffic.writes, || self.device.write_blocks(lba, buf))
     }
     fn flush(&self) -> Done {
@@ -285,14 +291,22 @@ pub fn add_disk(prefix: &str, device: Arc<dyn BlockDevice>, description: &str) -
                     Arc::new(part),
                     Some(whole.clone()),
                 );
-                info!("disk: {} is {}, {}", v.name, size_text(v.bytes()), e.kind.describe());
+                info!(
+                    "disk: {} is {}, {}",
+                    v.name,
+                    size_text(v.bytes()),
+                    e.kind.describe()
+                );
                 volumes.push(v);
             }
             if t.scheme == Scheme::None {
                 debug!("disk: {name} has no partitions");
             }
         }
-        Err(e) => warn!("disk: {name}: the partition table cannot be read: {}", e.message()),
+        Err(e) => warn!(
+            "disk: {name}: the partition table cannot be read: {}",
+            e.message()
+        ),
     }
     volumes.iter().for_each(publish);
     disks.push(Disk {
@@ -375,7 +389,10 @@ pub fn open_file_system(
                 gid: owner.1,
                 ..Default::default()
             };
-            Ok(Arc::new(Fat::<RawSleep>::mount(Claim::new(&volume)?, options)?))
+            Ok(Arc::new(Fat::<RawSleep>::mount(
+                Claim::new(&volume)?,
+                options,
+            )?))
         }
         _ => Err(Errno::ENODEV),
     }

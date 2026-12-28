@@ -116,7 +116,11 @@ pub fn init() {
                 "screen: {} x {}{}",
                 s.info.width,
                 s.info.height,
-                if s.info.flags & 1 != 0 { ", no monitor" } else { "" }
+                if s.info.flags & 1 != 0 {
+                    ", no monitor"
+                } else {
+                    ""
+                }
             );
             *SCREEN.lock() = Some(s);
         }
@@ -156,7 +160,8 @@ pub fn map(c: &Call) -> Result<usize> {
         write: true,
         exec: false,
     };
-    c.space().map(None, s.info.size as usize, Some(prot), backing)
+    c.space()
+        .map(None, s.info.size as usize, Some(prot), backing)
 }
 
 /// FB_SETMODE. Mappings of the old buffer are useless afterwards, the caller removes them.

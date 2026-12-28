@@ -39,22 +39,21 @@ You own only the files named in your task. Never edit another module, the root `
 or this file. If you need a change there, describe it in your report. Public interfaces that other modules use are
 documented with `///` comments and a short `README.md` in the crate (what it is, a usage example, limits).
 
-**Work that exists already.** If your paths contain code when you start, an earlier session of yours was interrupted.
+**Work that exists already.** If your paths contain code when you start, somebody was interrupted there.
 Read all of it first, run its tests, keep what is good and continue from there. Do not start over, and do not trust
 that something works only because it is there.
 
 ### Build and test
 
 ```
-source /home/zuu/ferrite/env.sh <your-task-name>     # sets toolchain paths and your own target directory
+source env.sh <module>                                # sets toolchain paths and your own target directory
 cargo test -p fe-xyz                                  # tests run on the laptop
 cargo build --release -p fe-xyz --target aarch64-unknown-none            # user side libraries and programs
 cargo build --release -p fe-xyz --target aarch64-unknown-none-softfloat  # everything the kernel uses
 ```
 
-The laptop has 8 cores and little free memory and disk. Keep `CARGO_BUILD_JOBS` as it is, run one build at a time, and never
-run `cargo clean` or `cargo update`. The tests of one crate finish within about a minute. Temporary files go to
-`$CARGO_TARGET_DIR/tmp`. Do not run git commands, the integrator commits.
+`HANDOVER.md` says how to set up a computer and how to run all checks. Do not run `cargo update`. The tests of one crate finish within about a
+minute. Temporary files go to `$CARGO_TARGET_DIR/tmp`. When several people work in the same folder, only one of them uses git.
 
 ### Code style
 
@@ -68,21 +67,26 @@ systems that helped to write the code.
 
 The Pi firmware reads the FAT32 boot partition of a USB stick or SD card and loads into memory:
 
-- `kernel8.img`, loaded at physical 0x80000
-- `system.img`, the initial ramdisk: a read-only "romfs" with all programs, fonts and defaults
+- `kernel8.img` at physical 0x200000, set with `kernel_address=0x200000` in `config.txt`. An image that was loaded at 0x80000 moves itself there
+- `system.img`, the initial ramdisk: a read-only "romfs" with all programs, fonts and defaults. It must be at 0x02000000 or above
+  (`initramfs system.img 0x02000000`), because the kernel keeps its log at 0x01E00000 to 0x01E40000
 - the device tree, address in x0
 
 ```
 /          romfs from system.img, read-only
 /bin       programs. coreutils and sysutils are single binaries with symbolic links
-/usr/share fonts, wallpapers, icons, help pages, default configuration (/usr/share/defaults)
+/usr/share fonts (/usr/share/fonts/plex, original file names), help pages, default configuration (/usr/share/defaults)
 /data      ext2 partition of the boot medium, or tmpfs when there is none
 /etc /home /var   bind mounts of /data/etc, /data/home, /data/var
 /boot      FAT32 boot partition
 /tmp /run  tmpfs      /dev  devfs      /proc  procfs
 ```
 
-Pid 1 is `/bin/init`. It mounts everything, fills `/data` on the first boot, then starts the services.
+`system.img` contains the empty directories that others are mounted on: dev, proc, tmp, run, data, etc, home, var, boot. Wallpapers and icons are computed
+by `fe-theme` and need no files.
+
+Pid 1 is `/bin/init`. It mounts everything, fills `/data` on the first boot, then starts the services. The compositor and the SSH server get a negative nice
+value, sessions of users get 0. When memory runs out, the kernel ends the program that uses most, and those with a negative nice value last.
 
 Devices: `/dev/null zero full random urandom tty console ptmx pts/N kmsg input fb0`, disks as `/dev/sd0`, `/dev/usb0`
 with partitions `/dev/usb0p1`.
@@ -91,14 +95,14 @@ with partitions `/dev/usb0p1`.
 
 - Peripherals at 0xFC000000 to 0xFF7FFFFF, GIC-400 at 0xFF841000 and 0xFF842000, PCIe window at 0x6_0000_0000 which
   maps to PCI address 0xC000_0000. `third_party/firmware/bcm2711-rpi-4-b.dtb` has every address and interrupt number.
-  Readable form: `/run/media/zuu/backup2/ferrite_build/ref/pi4.dts`. SPI n in the device tree is GIC interrupt n + 32.
+  Readable form: `dtc -I dtb -O dts third_party/firmware/bcm2711-rpi-4-b.dtb`. SPI n in the device tree is GIC interrupt n + 32.
 - **Bus masters do not see the CPU caches.** All memory a device reads or writes comes from `Env::dma_alloc`, which is
   uncached and below 1 GiB. Never hand a device the address of a normal buffer. Call `dma_wmb` before the register
   write that starts a transfer and `dma_rmb` after the register read that shows it finished.
 - Every wait on hardware has a timeout and an error path. A missing or broken device never stops the boot.
 - Respect reset and power-up times from the specifications, even though QEMU answers at once.
-- The emulated board is QEMU 11.2 `raspi4b` with its real GENET, PCIe, EMMC, mailbox and RNG200 models. The model sources are in
-  `/run/media/zuu/backup2/ferrite_build/ref/qemu` as a description of behaviour. Handle both QEMU and hardware with the same code path
+- The emulated board is QEMU 11.2 `raspi4b` with its real GENET, PCIe, EMMC, mailbox and RNG200 models. The model sources
+  (`hw/arm/bcm2838*.c`, `hw/net/bcm2838_genet.c`, `hw/misc/bcm2835_*.c` of QEMU) are a description of behaviour, never a source to copy from. Handle both QEMU and hardware with the same code path
   where possible. In QEMU the SD card sits on the older EMMC controller at 0xFE300000, on the real board on EMMC2 at 0xFE340000.
 
 ## 5. Kernel
@@ -118,7 +122,8 @@ have a word after the bracket: `[    1.234567] error: ...`, `warn: ...` or `debu
 Programs use `fe-ulib`, a small standard library in the spirit of Rust's `std`:
 
 ```rust
-#![cfg_attr(target_os = "none", no_std, no_main)]
+#![no_std]
+#![cfg_attr(not(test), no_main)]
 use fe_ulib::prelude::*;
 fe_ulib::entry!(main);
 fn main() -> i32 {
@@ -148,7 +153,7 @@ on bad input, and bound memory use.
 ## 8. Graphics
 
 `compositor` owns the frame buffer and the input devices. It draws window frames, shadows and the pointer, and combines
-the windows. Clients connect to the local socket `display`, draw into shared memory with `fe-ui` and send which area changed.
+the windows. Coordinates in the protocol (`fe-display`) are screen pixels. Clients connect to the local socket `display`, draw into shared memory with `fe-ui` and send which area changed.
 The compositor copies the area, shows it and answers `FrameDone`. A client waits for that before it draws again.
 `desktop` is an ordinary client with extra rights: wallpaper, bar, launcher, notifications, login and lock screen.
 `remoted` serves the screen over the RFB (VNC) protocol, by default only on 127.0.0.1 so that it is reached through an SSH tunnel.
@@ -199,4 +204,4 @@ Motion is short and purposeful, 120 to 160 ms, ease out, and off when `reduce_mo
 ## 9. Evidence
 
 Your report lists the exact commands you ran and what they printed at the end, the interface other modules need to know, and everything that is
-missing or uncertain. Visual work is checked by looking: render to PNG in a test or example, open the image with the Read tool, and fix what looks wrong before you report.
+missing or uncertain. Visual work is checked by looking: render to PNG in a test or example, open the image, and fix what looks wrong before you report.

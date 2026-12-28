@@ -386,11 +386,14 @@ impl File for MasterEnd {
     }
     fn read(&self, _at: &mut u64, buf: &mut [u8], how: Sleep) -> Result<usize> {
         let n = buf.len().min(4 * PIECE);
-        self.0.retry(&self.0.master, how, |pty| Ok(pty.master_read(&mut buf[..n])?))
+        self.0.retry(&self.0.master, how, |pty| {
+            Ok(pty.master_read(&mut buf[..n])?)
+        })
     }
     fn write(&self, _at: &mut u64, buf: &[u8], how: Sleep) -> Result<usize> {
         let piece = &buf[..buf.len().min(PIECE)];
-        self.0.retry(&self.0.master, how, |pty| Ok(pty.master_write(piece)?))
+        self.0
+            .retry(&self.0.master, how, |pty| Ok(pty.master_write(piece)?))
     }
     fn ioctl(&self, request: usize, argument: usize, space: &AddressSpace) -> Result<usize> {
         self.0.ioctl(request, argument, space, true)
@@ -522,7 +525,11 @@ pub fn init() -> Result<()> {
     CONSOLE.set(line.clone());
     serial::init();
     let input = line.clone();
-    sched::spawn("[serial-in]", sched::Class::Fair, move || take_input(&input))?;
-    sched::spawn("[serial-out]", sched::Class::Fair, move || send_output(&line))?;
+    sched::spawn("[serial-in]", sched::Class::Fair, move || {
+        take_input(&input)
+    })?;
+    sched::spawn("[serial-out]", sched::Class::Fair, move || {
+        send_output(&line)
+    })?;
     Ok(())
 }

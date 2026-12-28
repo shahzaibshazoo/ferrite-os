@@ -17,9 +17,7 @@ pub fn valid_full_name(text: &str) -> bool {
 /// True if the path can be the shell of a user: absolute, at most 255 bytes,
 /// without colons and control characters.
 pub fn valid_shell(path: &str) -> bool {
-    path.starts_with('/')
-        && path.len() <= 255
-        && !path.chars().any(|c| c == ':' || c.is_control())
+    path.starts_with('/') && path.len() <= 255 && !path.chars().any(|c| c == ':' || c.is_control())
 }
 
 /// True if the text is a plausible terminal type for `TERM`. It comes from

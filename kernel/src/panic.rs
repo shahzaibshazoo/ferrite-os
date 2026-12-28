@@ -30,9 +30,7 @@ fn panic(info: &PanicInfo) -> ! {
     use fmt::Write;
     irq_mask();
     let me = cpu_id() + 1;
-    if let Err(other) =
-        PANICKING.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
-    {
+    if let Err(other) = PANICKING.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
         if other == me {
             // The report itself failed. Perhaps the memory of the log cannot be written, so only the
             // serial port gets this.
@@ -78,7 +76,8 @@ fn panic(info: &PanicInfo) -> ! {
 pub fn backtrace(mut fp: u64, stack: (usize, usize), mut each: impl FnMut(u64)) {
     for _ in 0..32 {
         let at = fp as usize;
-        if !at.is_multiple_of(16) || at < stack.0.max(crate::mm::KERNEL_BASE) || at >= stack.1 - 16 {
+        if !at.is_multiple_of(16) || at < stack.0.max(crate::mm::KERNEL_BASE) || at >= stack.1 - 16
+        {
             break;
         }
         // SAFETY: inside the stack of the current thread.
@@ -144,7 +143,10 @@ pub fn reset() -> ! {
     // SAFETY: the power management block is mapped as device memory.
     let pm = unsafe { RawMmio::new(phys_to_virt(0xFE10_0000)) };
     pm.write32(0x24, PASSWORD | 10);
-    pm.write32(0x1C, PASSWORD | (pm.read32(0x1C) & !0x30 & 0x00FF_FFFF) | 0x20);
+    pm.write32(
+        0x1C,
+        PASSWORD | (pm.read32(0x1C) & !0x30 & 0x00FF_FFFF) | 0x20,
+    );
     loop {
         arch::wait_for_interrupt();
     }

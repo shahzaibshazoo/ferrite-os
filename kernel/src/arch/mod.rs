@@ -106,7 +106,13 @@ pub fn dmb_ishst() {
 pub fn flush_own_tlb() {
     // SAFETY: translations are found again in the tables.
     unsafe {
-        asm!("dsb nshst", "tlbi vmalle1", "dsb nsh", "isb", options(nostack, preserves_flags))
+        asm!(
+            "dsb nshst",
+            "tlbi vmalle1",
+            "dsb nsh",
+            "isb",
+            options(nostack, preserves_flags)
+        )
     };
 }
 

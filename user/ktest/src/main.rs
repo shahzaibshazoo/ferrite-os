@@ -46,7 +46,11 @@ macro_rules! ok {
         match $result {
             Ok(v) => v,
             Err(e) => {
-                return Err(fe_ulib::prelude::format!("line {}: {}: {e}", line!(), stringify!($result)))
+                return Err(fe_ulib::prelude::format!(
+                    "line {}: {}: {e}",
+                    line!(),
+                    stringify!($result)
+                ))
             }
         }
     };

@@ -55,8 +55,7 @@ fn open_standard_descriptors() {
     }
 }
 
-const PROGRAMS: &str =
-    "login passwd sudo su useradd userdel usermod groups id whoami checkpass";
+const PROGRAMS: &str = "login passwd sudo su useradd userdel usermod groups id whoami checkpass";
 
 fn main() -> i32 {
     open_standard_descriptors();

@@ -144,8 +144,8 @@ pub(crate) fn remove(database: &Database, user: &User) -> Result<()> {
         Err(Errno::ENOENT) => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let owned = meta.uid() == user.uid
-        || (!database.is_system() && meta.uid() == process::getuid());
+    let owned =
+        meta.uid() == user.uid || (!database.is_system() && meta.uid() == process::getuid());
     if !meta.is_dir() || !owned {
         // A link, or somebody else's directory: not ours to delete.
         return Err(Error::Insecure);

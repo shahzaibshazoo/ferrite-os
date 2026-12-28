@@ -33,7 +33,10 @@ pub fn start_others() {
         };
         let top = phys_to_virt(stack) + (mm::PAGE_SIZE << sched::STACK_ORDER);
         SECONDARY_STACKS[cpu].store(top as u64, Ordering::Release);
-        clean_dcache(&raw const SECONDARY_STACKS as usize, size_of_val(&SECONDARY_STACKS));
+        clean_dcache(
+            &raw const SECONDARY_STACKS as usize,
+            size_of_val(&SECONDARY_STACKS),
+        );
         let slot = phys_to_virt(SPIN_TABLE + 8 * cpu as u64) as *mut u64;
         // SAFETY: the table is in the first page of memory, which nothing else uses.
         unsafe { slot.write_volatile(entry) };

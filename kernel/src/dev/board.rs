@@ -7,7 +7,9 @@ use crate::time::now_ns;
 use crate::{irq, random, sched};
 use core::sync::atomic::{AtomicU32, Ordering};
 use fe_abi::sys::SysInfo;
-use fe_bcm::{BoardRevision, ClockId, CpuClock, Firmware, Governor, Mailbox, Rng, Thermal, Watchdog};
+use fe_bcm::{
+    BoardRevision, ClockId, CpuClock, Firmware, Governor, Mailbox, Rng, Thermal, Watchdog,
+};
 use fe_hal::{Env, Level, RawMmio};
 
 /// Interrupt of the mailbox, SPI 33.
@@ -56,7 +58,12 @@ pub fn init() {
     };
     let number = |r: Option<u64>| r.unwrap_or(0);
     BOARD.set(Board {
-        revision: number(firmware.as_ref().and_then(|m| m.board_revision().ok()).map(u64::from)) as u32,
+        revision: number(
+            firmware
+                .as_ref()
+                .and_then(|m| m.board_revision().ok())
+                .map(u64::from),
+        ) as u32,
         serial: number(firmware.as_ref().and_then(|m| m.board_serial().ok())),
         mailbox: firmware,
         rng: Rng::new(window(0xFE10_4000), &ENV),
@@ -137,13 +144,19 @@ fn start_governor(b: &'static Board) {
             let wanted = governor.update(load, b.thermal.read_milli_c().ok());
             if wanted != set && clock.set(m, wanted).is_ok() {
                 set = wanted;
-                CLOCK_HZ.store(m.clock_rate(ClockId::Arm).unwrap_or(wanted), Ordering::Relaxed);
+                CLOCK_HZ.store(
+                    m.clock_rate(ClockId::Arm).unwrap_or(wanted),
+                    Ordering::Relaxed,
+                );
             }
             if round.is_multiple_of(50) {
                 if let Ok(t) = m.throttled(false) {
                     let old = THROTTLED.swap(t.0, Ordering::Relaxed);
                     if t.under_voltage() && old & 1 == 0 {
-                        ENV.log(Level::Warn, format_args!("board: supply voltage is too low"));
+                        ENV.log(
+                            Level::Warn,
+                            format_args!("board: supply voltage is too low"),
+                        );
                     }
                 }
                 crate::user::info::update_load();

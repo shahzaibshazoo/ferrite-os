@@ -1,0 +1,11 @@
+# games and help
+
+* State on 29 December 2026: **not started, only a placeholder**
+* Paths: `user/games`, `user/help`
+* Builds on: [ui](ui.md)
+
+## Task
+
+games: one binary, "games mines", "games snake", "games blocks". Mines: three sizes and custom, first click is always safe, chording, flags and question marks, timer, best times, boards solvable without guessing as an option. Snake: smooth movement, growing speed, walls or wrap around, obstacles as levels, high scores. Blocks: falling pieces with the modern standard rules (seven piece bag, rotation with wall kicks, ghost piece, hold, next three, soft and hard drop, lock delay, levels, scoring with combos), high scores. Shared look that fits the system: flat, precise, theme colours, clear at a glance, pause when focus is lost, only changed cells are drawn, steady timing.
+help: the welcome tour for the first login (five short pages with real miniature drawings of the desktop: launcher, windows and snapping, files and saving, connecting with SSH, remote desktop and themes) and a help browser with search over pages in a small Markdown subset in user/help/share/help: getting started, desktop, keyboard shortcuts, files and disks, terminal and shell, command reference (one page per command group), SSH and file transfer, remote desktop, network, users and sudo, settings, updating, troubleshooting (no network, no picture, forgotten password), about the system and its limits (no Wi-Fi, Bluetooth, sound or HTTPS in this version). Write these pages well: short sentences, correct commands. Check the facts against DESIGN.md and the programs that already exist in user/.
+The application uses fe-ui only (read its README.md and the gallery example first) and follows the visual language. Keyboard and mouse both work fully. It starts at once, remembers its window size and settings in ~/.config, never blocks the window while it works (threads for slow work), and explains errors in plain words. Try it at 1280 x 720 and 1024 x 600 and with scale 1.5. Write tests with the testing module of fe-ui: scripts of clicks and keys with assertions, and pictures in Core Light and Core Dark for each important state. Look at the pictures and refine them until the program looks finished: alignment, spacing, empty states, long texts, error states. Also build it for aarch64-unknown-none.

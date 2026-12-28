@@ -61,12 +61,18 @@ pub fn errors() -> Check {
     check!(r == Some(Errno::EADDRINUSE), "{r:?}");
     // Low ports are for root. The child gives up root first.
     let program = env::args().next().unwrap_or_default();
-    let status = ok!(Command::new(&program).arg("child-port").uid(1000).stdout(Stdio::Inherit).status());
+    let status = ok!(Command::new(&program)
+        .arg("child-port")
+        .uid(1000)
+        .stdout(Stdio::Inherit)
+        .status());
     check!(status.code() == Some(0), "{status:?}");
     // The list shows who owns the socket.
     let port = ok!(l.local_addr()).port();
     let list = ok!(socket_list());
-    let mine = list.iter().any(|s| s.local.port == port && s.pid == id() as i32);
+    let mine = list
+        .iter()
+        .any(|s| s.local.port == port && s.pid == id() as i32);
     check!(mine, "the own socket is missing among {}", list.len());
     Ok(())
 }
@@ -113,7 +119,8 @@ pub fn load() -> Check {
                 s.read_exact(&mut n)?;
                 let mut data = Vec::new();
                 s.read_to_end(&mut data)?;
-                let right = |(i, b): (usize, &u8)| *b == ((i % 60_000) * 7 + usize::from(n[0])) as u8;
+                let right =
+                    |(i, b): (usize, &u8)| *b == ((i % 60_000) * 7 + usize::from(n[0])) as u8;
                 Ok(data.len() == each && data.iter().enumerate().all(right))
             }));
         }
@@ -121,7 +128,10 @@ pub fn load() -> Check {
             ok!(ok!(t.join().map_err(|_| "a sender panicked")));
         }
         for t in readers {
-            check!(ok!(ok!(t.join().map_err(|_| "a reader panicked"))), "wrong data");
+            check!(
+                ok!(ok!(t.join().map_err(|_| "a reader panicked"))),
+                "wrong data"
+            );
         }
         let mbit = 8.0 * 8.388_608 / start.elapsed().as_secs_f64();
         println!("  {connections} connections: {mbit:.0} Mbit/s");

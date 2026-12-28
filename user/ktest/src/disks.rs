@@ -60,7 +60,10 @@ fn exercise(device: &str, kind: &str, place: &str) -> Check {
     // One mount at a time, and nobody writes behind its back.
     let second = fs::mount(device, place, kind, 0);
     check!(second == Err(Errno::EBUSY), "second mount: {second:?}");
-    let raw = fs::OpenOptions::new().write(true).open(device).and_then(|mut f| f.write(&[0; 512]));
+    let raw = fs::OpenOptions::new()
+        .write(true)
+        .open(device)
+        .and_then(|mut f| f.write(&[0; 512]));
     check!(raw == Err(Errno::EBUSY), "raw write: {raw:?}");
 
     let dir = format!("{place}/ktest directory");
@@ -68,17 +71,29 @@ fn exercise(device: &str, kind: &str, place: &str) -> Check {
     ok!(fs::create_dir(&dir));
     let big = pattern(1_300_001, 1);
     let small = pattern(77, 2);
-    ok!(fs::write(&format!("{dir}/A big file with a long name.bin"), &big));
+    ok!(fs::write(
+        &format!("{dir}/A big file with a long name.bin"),
+        &big
+    ));
     ok!(fs::write(&format!("{dir}/small"), &small));
     for i in 0..60 {
-        ok!(fs::write(&format!("{dir}/file {i}"), format!("contents {i}\n")));
+        ok!(fs::write(
+            &format!("{dir}/file {i}"),
+            format!("contents {i}\n")
+        ));
     }
     for i in (0..60).step_by(2) {
         ok!(fs::remove_file(&format!("{dir}/file {i}")));
     }
-    ok!(fs::rename(&format!("{dir}/small"), &format!("{dir}/renamed")));
+    ok!(fs::rename(
+        &format!("{dir}/small"),
+        &format!("{dir}/renamed")
+    ));
     // Changes in the middle and at the end.
-    let mut f = ok!(fs::OpenOptions::new().read(true).write(true).open(&format!("{dir}/file 1")));
+    let mut f = ok!(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&format!("{dir}/file 1")));
     ok!(f.write_at(b"CONT", 0));
     ok!(f.set_len(5));
     ok!(f.write_at(b"!", 9000));
@@ -92,12 +107,21 @@ fn exercise(device: &str, kind: &str, place: &str) -> Check {
     let mut text = String::new();
     ok!(gone.read_to_string(&mut text));
     check!(text == "contents 3\n");
-    check!(fs::umount(place) == Err(Errno::EBUSY), "unmounted with an open file");
+    check!(
+        fs::umount(place) == Err(Errno::EBUSY),
+        "unmounted with an open file"
+    );
     drop(gone);
     if kind == "ext2" {
         ok!(fs::symlink("renamed", &format!("{dir}/link")));
-        ok!(fs::hard_link(&format!("{dir}/renamed"), &format!("{dir}/hard")));
-        ok!(fs::set_permissions(&format!("{dir}/hard"), fs::Permissions::from_mode(0o640)));
+        ok!(fs::hard_link(
+            &format!("{dir}/renamed"),
+            &format!("{dir}/hard")
+        ));
+        ok!(fs::set_permissions(
+            &format!("{dir}/hard"),
+            fs::Permissions::from_mode(0o640)
+        ));
         ok!(fs::chown(&format!("{dir}/hard"), Some(1000), Some(1001)));
     }
     ok!(fs::umount(place));

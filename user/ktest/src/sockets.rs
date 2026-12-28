@@ -107,7 +107,11 @@ pub fn names() -> Check {
             .status()
     };
     let r = ok!(as_user("ktest-root"));
-    check!(r.code() == Some(100 + Errno::EACCES as i32), "{:?}", r.status());
+    check!(
+        r.code() == Some(100 + Errno::EACCES as i32),
+        "{:?}",
+        r.status()
+    );
     let r = ok!(as_user("ktest-user"));
     check!(r.code() == Some(0), "{:?}", r.status());
     Ok(())
@@ -131,7 +135,11 @@ pub fn load() -> Check {
                 }
                 let mut answer = [0];
                 s.read_exact(&mut answer)?;
-                if answer[0] == i as u8 { Ok(()) } else { Err(Errno::EPROTO) }
+                if answer[0] == i as u8 {
+                    Ok(())
+                } else {
+                    Err(Errno::EPROTO)
+                }
             })
         })
         .collect();

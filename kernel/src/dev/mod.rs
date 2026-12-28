@@ -45,12 +45,7 @@ pub fn tree() -> &'static Arc<NodeFs<RawSleep>> {
     }
 }
 
-fn register(
-    path: &str,
-    perm: Perm,
-    open: Opener,
-    entry: impl FnOnce(u64) -> Entry,
-) -> Result<()> {
+fn register(path: &str, perm: Perm, open: Opener, entry: impl FnOnce(u64) -> Entry) -> Result<()> {
     let number = {
         let mut d = DEVICES.lock();
         d.push(Some(Device {

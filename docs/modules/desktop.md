@@ -1,0 +1,17 @@
+# desktop, everything around the windows
+
+* State on 29 December 2026: **not started, only a placeholder**
+* Paths: `user/desktop`
+* Builds on: [compositor](compositor.md), [users](users.md)
+
+## Task
+
+One program with several roles, started as "desktop greeter" by init and "desktop session" for the user after login. It is the first thing people see, so it has to look excellent and feel fast.
+- Greeter: shown after boot, full screen with wallpaper, clock and date, list of users with initials in a circle, password field, clear message for a wrong password with increasing delay, buttons for restart and power off, network status. Verifies through fe-users, then starts the session as that user with HOME, USER, SHELL and PATH set, waits for its end, and returns.
+- First boot assistant when no account exists: welcome with the logo, keyboard layout, time zone (searchable list), computer name, user name and password with strength hint and confirmation, appearance (theme and accent with live preview), summary, finish. It creates the account in the admin group. Can go back, checks every input.
+- Session: wallpaper (computed by fe-theme once and cached as QOI in ~/.cache, or a picture of the user scaled to fill), bar of 44 pixels at the bottom with launcher button (logo), pinned and running applications with title, indicator and context menu (pin, unpin, close, new window), and on the right network, temperature warning, notifications and clock with date. Launcher: opens at once, search field with fuzzy matching over applications, settings pages and recent files, grid of applications with icons, power and lock buttons, full keyboard control. Quick settings panel: network address and state, theme, accent, night light if simple, do not disturb, power. Calendar panel under the clock. Notification pop-ups and a list of recent ones. Desktop icons are not needed, a context menu on the desktop offers wallpaper, terminal, settings.
+- Power dialog: lock, log out, restart, power off with the consequences explained in one line. Asks init through its local socket "init" (text protocol, one line per command: "poweroff", "reboot", answer "ok" or "error reason").
+- Lock screen: same design as the greeter, password checked with the helper program "/bin/checkpass" (password on standard input, exit code 0 when right).
+- Applications come from /usr/share/applications/*.conf (keys name, exec, icon, category, keywords), plus the same directory in ~/.local/share. Write these files for terminal, files, textedit, settings, monitor, calculator, clock, viewer, paint, mines, snake, blocks (exec "games mines" and so on) and help into user/desktop/share/applications, xtask copies them into the image. Handler table for file types in user/desktop/share/handlers.conf and a small library function or program "open FILE" (src/bin/open.rs) that starts the right application.
+- Settings are read from ~/.config/appearance.conf and followed when they change.
+Test on the laptop with the headless compositor and uictl as real processes with a temporary home directory and a temporary account database (fe-users can use another root directory). Go through first boot, login, wrong password, launcher search, opening an application, notifications, lock and unlock, power dialog, in Core Light and Core Dark at 1280 x 720, 1920 x 1080 and 1024 x 600. Open every picture and refine spacing, alignment and hierarchy until it looks like a finished product.

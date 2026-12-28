@@ -168,7 +168,10 @@ fn matches<T: PartialEq>(a: &[T], b: &[T], limit: isize, out: &mut Vec<(usize, u
             let (x, y) = middle(a, b, limit);
             // A cut at a corner would not make the problem smaller.
             if (x, y) != (0, 0) && (x, y) != (a.len(), b.len()) {
-                work.push(Work::Compare(at_a + x..at_a + a.len(), at_b + y..at_b + b.len()));
+                work.push(Work::Compare(
+                    at_a + x..at_a + a.len(),
+                    at_b + y..at_b + b.len(),
+                ));
                 work.push(Work::Compare(at_a..at_a + x, at_b..at_b + y));
             }
         }
@@ -413,9 +416,7 @@ mod tests {
     fn long_shuffled_input_needs_little_stack() {
         let mut state = 99;
         let mut side = |len: usize| -> Vec<u8> {
-            (0..len)
-                .map(|_| (random(&mut state) % 200) as u8)
-                .collect()
+            (0..len).map(|_| (random(&mut state) % 200) as u8).collect()
         };
         let (a, b) = (side(150_000), side(150_000));
         let small = std::thread::Builder::new().stack_size(64 * 1024);

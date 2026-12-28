@@ -20,7 +20,11 @@ pub fn system_call(c: &Call) -> Result<usize> {
     }
     info!(
         "power: {}",
-        if mode == POWER_REBOOT { "restarting" } else { "switching off" }
+        if mode == POWER_REBOOT {
+            "restarting"
+        } else {
+            "switching off"
+        }
     );
     // Time for the last messages to get out.
     super::tty::drain();

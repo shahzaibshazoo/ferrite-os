@@ -174,10 +174,13 @@ impl Drop for TempFile {
     }
 }
 
+/// The private copy next to the toolchain if there is one, else the tool of the system.
 fn mtools_path(tool: &str) -> PathBuf {
-    let build = std::env::var("FERRITE_BUILD")
-        .unwrap_or_else(|_| "/run/media/zuu/backup2/ferrite_build".into());
-    Path::new(&build).join("bin").join(tool)
+    std::env::var("FERRITE_BUILD")
+        .map(|build| Path::new(&build).join("bin").join(tool))
+        .ok()
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| tool.into())
 }
 
 /// Runs a tool and returns its status and everything it printed.

@@ -67,7 +67,15 @@ fn gives_back(number: usize) -> bool {
     use nr::*;
     matches!(
         number,
-        EXIT | THREAD_EXIT | MUNMAP | SHM_CLOSE | CLOSE | KILL | GETPID | GETTID | YIELD | CLOCK_GET
+        EXIT | THREAD_EXIT
+            | MUNMAP
+            | SHM_CLOSE
+            | CLOSE
+            | KILL
+            | GETPID
+            | GETTID
+            | YIELD
+            | CLOCK_GET
     )
 }
 
@@ -118,10 +126,12 @@ fn dispatch(number: usize, c: &Call) -> Result<usize> {
         nr::GETPPID => Ok(table::parent_of(c.process.pid) as usize),
         nr::SETPGID => table::set_group(c.process.pid, c.int(0), c.int(1)).map(done),
         nr::GETPGID => {
-            let pid = if c.int(0) == 0 { c.process.pid } else { c.int(0) };
-            table::group_of(pid)
-                .map(|g| g as usize)
-                .ok_or(Errno::ESRCH)
+            let pid = if c.int(0) == 0 {
+                c.process.pid
+            } else {
+                c.int(0)
+            };
+            table::group_of(pid).map(|g| g as usize).ok_or(Errno::ESRCH)
         }
         nr::SETSID => table::new_session(c.process.pid).map(|s| s as usize),
         nr::GETUID => {
@@ -281,7 +291,11 @@ fn set_ids(c: &Call) -> Result<usize> {
 }
 
 fn set_priority(c: &Call) -> Result<usize> {
-    let pid = if c.int(0) == 0 { c.process.pid } else { c.int(0) };
+    let pid = if c.int(0) == 0 {
+        c.process.pid
+    } else {
+        c.int(0)
+    };
     let nice = c.int(1);
     if !(-10..=10).contains(&nice) {
         return Err(Errno::EINVAL);

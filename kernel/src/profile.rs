@@ -89,7 +89,9 @@ pub fn report() -> String {
     let used = USED.load(Ordering::Relaxed).min(NOTES);
     let mut found: BTreeMap<[u64; DEPTH], u32> = BTreeMap::new();
     for note in &places[..used] {
-        *found.entry(note.each_ref().map(|a| a.load(Ordering::Relaxed))).or_default() += 1;
+        *found
+            .entry(note.each_ref().map(|a| a.load(Ordering::Relaxed)))
+            .or_default() += 1;
     }
     USED.store(0, Ordering::Relaxed);
     let mut list: Vec<_> = found.into_iter().collect();

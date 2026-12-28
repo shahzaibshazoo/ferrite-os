@@ -54,8 +54,8 @@ fn interactive(context: &Context, name: &str) -> Result<Secret, String> {
     }
     let new = line(terminal.ask_secret("New password: ", None))?;
     fe_users::check_new_password(&new).map_err(|e| e.to_string())?;
-    let weak = core::str::from_utf8(&new)
-        .is_ok_and(|p| fe_users::strength(p, name) == Strength::Weak);
+    let weak =
+        core::str::from_utf8(&new).is_ok_and(|p| fe_users::strength(p, name) == Strength::Weak);
     if weak {
         let _ = terminal.say("This password is easy to guess. A few unrelated words are better.\n");
     }

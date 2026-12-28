@@ -50,9 +50,7 @@ fn abandoned(path: &str, token: &str) -> bool {
         .and_then(|m| m.modified())
         .is_ok_and(|then| {
             let now = SystemTime::now();
-            let age = now
-                .duration_since(then)
-                .unwrap_or_else(|e| e.duration());
+            let age = now.duration_since(then).unwrap_or_else(|e| e.duration());
             age > STALE
         })
 }
