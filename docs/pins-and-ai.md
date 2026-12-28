@@ -7,14 +7,16 @@ Wanted: the best system for work close to the hardware on a Raspberry Pi 4. Pins
 
 | Part | What is needed |
 |---|---|
-| Kernel | GPIO with levels, functions, pulls and edge interrupts. PWM in hardware. I2C, SPI, more serial ports. Later 1-Wire and exact waveforms through DMA |
+| Kernel | GPIO with levels, functions, pulls and edge interrupts. PWM in hardware. I2C, SPI, more serial ports. Later 1-Wire and exact waveforms through DMA. A realtime class for programs with a limit on their time, today only threads of the kernel can have it |
 | Interface | One device per controller (`/dev/gpio`, `/dev/i2c1`, `/dev/spi0`, `/dev/pwm0`, `/dev/ttyS1`), a group `gpio` for the rights, one owner per pin at a time |
 | Library | A crate for programs with pins by number of the header and by GPIO number, waits for edges, transfers on the buses |
 | Commands | `gpio`, `i2c`, `spi`, `pwm` |
 | Desktop | An application that shows the 40 pin header live: function, level and owner of each pin, with switches |
 
-There is a start: `crates/fe-bcm/src/gpio.rs` sets functions, pulls and levels of all 58 pins. It has no interrupts and no PWM. **Pins 48 to 53 belong to the SD card and must never be offered.**
-Pin 42 is the green light.
+There is a start: `crates/fe-bcm/src/gpio.rs` sets functions, pulls and levels of all 58 pins. It has no interrupts and no PWM.
+
+**Offer only GPIO 0 to 27, the pins of the header.** All others are wired on the board: Ethernet (28, 29, 46 to 57), Bluetooth and Wi-Fi (30 to 39), sound (40, 41),
+the green light (42), the boot flash (43), camera and display (44, 45). In the emulator, switching 48 to 53 also moves the SD card to another controller.
 
 Addresses as the processor sees them, from `third_party/firmware/bcm2711-rpi-4-b.dtb`:
 

@@ -2,10 +2,10 @@
 # Runs all checks of the project and prints one line for each. Logs are in $FERRITE_BUILD/logs.
 # usage: tools/check.sh [part ...]
 #   format   the source is formatted
-#   lint     clippy finds no errors
+#   lint     clippy finds no errors, warnings are in the logs
 #   builds   every library and program builds for the Raspberry Pi
 #   tests    the tests of all libraries and programs, on this computer
-#   kernel   the tests of the kernel in the emulator
+#   kernel   the tests of the kernel and of the USB driver in the emulator
 # The name of a package, such as fe-ulib, runs only its tests. Without a name everything runs.
 # Parts can run at the same time in several terminals. The exit code is 1 when something failed.
 cd "$(dirname "$0")/.." || exit 1
@@ -54,6 +54,13 @@ one_test() {
 }
 export -f one_test is_empty
 
+# One test that needs its own command
+separate() { # title, name of the log, command ...
+  local title="$1" log="$logs/$2.txt"; shift 2
+  if "$@" > "$log" 2>&1 && grep -qE "^test result: ok. [1-9]" "$log"; then echo "passed  $title"
+  else echo "FAILED  $title, see $log"; failed=1; fi
+}
+
 run_tests() { printf '%s\n' "$@" | xargs -P 4 -I{} bash -c 'one_test {}' || failed=1; }
 
 part() {
@@ -67,7 +74,11 @@ part() {
       fi ;;
     lint)
       CARGO_TARGET_DIR="$CARGO_TARGET_DIR-lint" cargo clippy --keep-going --all-targets $(packages $host) > "$logs/lint.txt" 2>&1
-      result "$logs/lint.txt" $host ;;
+      result "$logs/lint.txt" $host
+      CARGO_TARGET_DIR="$CARGO_TARGET_DIR-lint" cargo clippy --release --target aarch64-unknown-none-softfloat -p kernel > "$logs/lint-kernel.txt" 2>&1
+      result "$logs/lint-kernel.txt" kernel
+      CARGO_TARGET_DIR="$CARGO_TARGET_DIR-lint" cargo clippy --release --target aarch64-unknown-none -p ktest > "$logs/lint-ktest.txt" 2>&1
+      result "$logs/lint-ktest.txt" ktest ;;
     builds)
       cargo build --release --keep-going --target aarch64-unknown-none-softfloat $(packages $kernel_side) > "$logs/build-kernel.txt" 2>&1
       result "$logs/build-kernel.txt" $kernel_side
@@ -76,8 +87,13 @@ part() {
       result "$logs/build-user.txt" $user ;;
     tests)
       cargo build --tests --keep-going $(packages $host) > "$logs/build-tests.txt" 2>&1
-      run_tests $host ;;
-    kernel) kernel/tools/test.sh || failed=1 ;;
+      run_tests $host
+      # Needs a release build, because the kernel has small stacks
+      separate "fe-net on a small stack" test-fe-net-release cargo test --release -p fe-net small_stack ;;
+    kernel)
+      kernel/tools/test.sh || failed=1
+      FE_QEMU="$FERRITE_QEMU" separate "fe-xhci with the emulated USB controller" test-fe-xhci-emulator \
+        cargo test -p fe-xhci --test qemu -- --ignored ;;
     *) run_tests "$1" ;;
   esac
 }

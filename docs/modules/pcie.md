@@ -21,7 +21,7 @@ MMIO: phys 0xFD50_0000 (REGISTERS_PHYS), 0x9310 bytes, device memory.
 Closure: `|at| firmware.notify_xhci_reset(at.bus, at.device, at.function).is_ok()` (fe_bcm::Firmware). Called only for 1106:3483 at 01:00.0, with no lock held.
 PcieError: BadWindow, LinkDown, NotRootComplex, NoRootPort. All are non-fatal for boot.
 
-Use: `devices() -> &[PciDevice]`, `find_class(CLASS_XHCI) -> Option<&PciDevice>`, `device(Bdf)`, `PciDevice::mem_bar(index) -> Option<(phys, size)>`, fields `irq: Option<u32>`, `vendor_id`, `device_id`, `enabled`, `firmware_version`. `capability(id)`. Also `link()`, `link_up()`, `lspci() -> String` (allocates).
+Use: `devices() -> &[PciDevice]`, `find_class(CLASS_XHCI) -> Option<&PciDevice>`, `device(Bdf)`, `PciDevice::mem_bar(index) -> Option<(phys, size)>`, fields `irq: Option<u32>`, `vendor_id`, `device_id`, `enabled`, `firmware_version`; `capability(id)`. Also `link()`, `link_up()`, `lspci() -> String` (allocates).
 Config: `config_read8/16/32(Bdf, u16)`, `config_write8/16/32(Bdf, u16, value)` -> Result<_, ConfigError>. Writes to bridges and to BARs or ROM are refused.
 
 Pitfalls:

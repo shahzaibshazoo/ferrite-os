@@ -1,7 +1,9 @@
 #!/bin/bash
 # Builds test.img with the example programs of the user library in /bin.
 set -e
-here="$(cd "$(dirname "$0")" && pwd)"; O="$CARGO_TARGET_DIR"; T=aarch64-unknown-none
+here="$(cd "$(dirname "$0")" && pwd)"
+[ -n "$FERRITE_LLVM" ] || . "$here/../../env.sh" kernel
+O="$CARGO_TARGET_DIR"; T=aarch64-unknown-none
 # An old program must never be tested by mistake, so a failed build ends the script.
 build() {
   if ! cargo build -q --offline --release "$@" 2> "$O/img-build.txt"; then

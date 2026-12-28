@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reads the log of a kernel started with profile=1000 and names the places.
+"""Reads the log of a kernel started with profile=1000 and names the places. Source env.sh first.
 usage: profile.py <log> <kernel.elf> [program.elf]"""
 import bisect, collections, os, re, subprocess, sys
 

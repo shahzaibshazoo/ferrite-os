@@ -15,15 +15,15 @@ Tests for each rule, sequences typed by a person, compared where useful with a r
 
 ## Notes for users of this module
 
-`Tty::new()`/`Pty::new() -> Result` reserve all buffers (~38 KiB). `Outcome<T>{value, effects}`. `Effects{terminal_readable, terminal_writable, master_readable, master_writable, signals() -> &[Signal{group,signo}]}`. Act on effects after unlocking.
+`Tty::new()`/`Pty::new() -> Result` reserve all buffers (~38 KiB). `Outcome<T>{value, effects}`; `Effects{terminal_readable, terminal_writable, master_readable, master_writable, signals() -> &[Signal{group,signo}]}`. Act on effects after unlocking.
 
 Pty: `open_terminal()` for every open of the terminal end, INCLUDING OPENPTY's own. `close_terminal()` when that open drops. `close_master()` once. `is_closed()`. `master_read/master_write/terminal_write` return `Result<Outcome<usize>>`, EAGAIN = wait. `master_poll()`, `terminal_poll()`, `master_bytes_ready()`, `tty().bytes_ready()`.
 
 Read: one `ReadOp::new(nonblocking)` per syscall. `terminal_read(&mut op, buf, now_ns)` gives `ReadStep::Done(n)` or `Wait{deadline: Option<u64>}`. Sleep on terminal_readable until the deadline, call again. The deadline is only known after an attempt. On a signal try `terminal_read_interrupted(buf)` before returning EINTR.
 
-Jobs: `check_read/check_write/check_change(&Caller{session,group,ignores_ttin,ignores_ttou,orphaned}) -> Access::{Allowed, Stop(Signal), Refused(Errno)}`. Ignored includes blocked. Call before every attempt. Stop: signal the group, return EINTR. `acquire/release/foreground/set_foreground` match `file::Terminal`. Kernel must validate that a new foreground group is in the session.
+Jobs: `check_read/check_write/check_change(&Caller{session,group,ignores_ttin,ignores_ttou,orphaned}) -> Access::{Allowed, Stop(Signal), Refused(Errno)}`; ignored includes blocked. Call before every attempt. Stop: signal the group, return EINTR. `acquire/release/foreground/set_foreground` match `file::Terminal`. Kernel must validate that a new foreground group is in the session.
 
-Serial console: a bare `Tty`: `input(bytes).value` = accepted count (drop or keep the rest), `output(buf)` drains, hold while `is_stopped()`. `read`, `write`, `poll`, `output_len`, `input_room`.
+Serial console: a bare `Tty`: `input(bytes).value` = accepted count (drop or keep the rest), `output(buf)` drains, hold while `is_stopped()`; `read`, `write`, `poll`, `output_len`, `input_room`.
 
 `set_termios`, `set_winsize` return `Effects`.
 

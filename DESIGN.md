@@ -95,14 +95,14 @@ with partitions `/dev/usb0p1`.
 
 - Peripherals at 0xFC000000 to 0xFF7FFFFF, GIC-400 at 0xFF841000 and 0xFF842000, PCIe window at 0x6_0000_0000 which
   maps to PCI address 0xC000_0000. `third_party/firmware/bcm2711-rpi-4-b.dtb` has every address and interrupt number.
-  Readable form: `dtc -I dtb -O dts third_party/firmware/bcm2711-rpi-4-b.dtb`. SPI n in the device tree is GIC interrupt n + 32.
+  Readable form, with the package `device-tree-compiler`: `dtc -I dtb -O dts third_party/firmware/bcm2711-rpi-4-b.dtb`. SPI n in the device tree is GIC interrupt n + 32.
 - **Bus masters do not see the CPU caches.** All memory a device reads or writes comes from `Env::dma_alloc`, which is
   uncached and below 1 GiB. Never hand a device the address of a normal buffer. Call `dma_wmb` before the register
   write that starts a transfer and `dma_rmb` after the register read that shows it finished.
 - Every wait on hardware has a timeout and an error path. A missing or broken device never stops the boot.
 - Respect reset and power-up times from the specifications, even though QEMU answers at once.
 - The emulated board is QEMU 11.2 `raspi4b` with its real GENET, PCIe, EMMC, mailbox and RNG200 models. The model sources
-  (`hw/arm/bcm2838*.c`, `hw/net/bcm2838_genet.c`, `hw/misc/bcm2835_*.c` of QEMU) are a description of behaviour, never a source to copy from. Handle both QEMU and hardware with the same code path
+  (`hw/arm/bcm2838*.c`, `hw/net/bcm2838_genet.c`, `hw/misc/bcm283*.c` of QEMU) are a description of behaviour, never a source to copy from. Handle both QEMU and hardware with the same code path
   where possible. In QEMU the SD card sits on the older EMMC controller at 0xFE300000, on the real board on EMMC2 at 0xFE340000.
 
 ## 5. Kernel

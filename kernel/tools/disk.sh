@@ -3,6 +3,7 @@
 # disk.sh check [file]: lets the usual Linux tools check both partitions.
 set -e
 PATH="$PATH:/usr/sbin:/sbin"
+[ -n "$FERRITE_LLVM" ] || . "$(dirname "$0")/../../env.sh" kernel
 [ "$1" = check ] && { check=1; shift; }
 f="${1:-$CARGO_TARGET_DIR/disk.img}"
 fat_start=8192 fat_blocks=131072   # 4 MiB, 64 MiB

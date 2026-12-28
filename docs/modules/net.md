@@ -19,7 +19,7 @@ Tests on the laptop with two or three stacks joined by a simulated wire with del
 
 `NetStack<L: RawMutex>` (Send+Sync):
 - `new(Arc<dyn NetDevice>, Config, RandomSource, Arc<dyn NetEvents>)`, `loopback_only(Config, RandomSource, events)` when there is no card
-- `RandomSource = Box<dyn FnMut() -> u64 + Send>`. Feed it from the hardware RNG
+- `RandomSource = Box<dyn FnMut() -> u64 + Send>`; feed it from the hardware RNG
 - `interrupt() -> bool`, `poll(now_us) -> u64` (next wake time. <= now means run again)
 - `socket(kind) -> SocketId`, `set_owner(id, pid)`, `bind`, `listen(id, backlog)`, `accept -> (SocketId, SockAddr)`, `connect`, `connect_status`
 - `send`, `send_to(id, data, Option<&SockAddr>)`, `recv`, `recv_from -> (usize, SockAddr)`
@@ -33,7 +33,7 @@ Pitfalls:
 - `wake()` must wake the network thread, or queued output waits up to 500 ms.
 - Register the waiter before trying an operation. `ready` may name an already closed socket.
 - `connect` returns EINPROGRESS: wait POLLOUT, then read SO_ERROR.
-- `poll` calls `NetDevice::poll`. Nothing else should.
+- `poll` calls `NetDevice::poll`; nothing else should.
 - Only `interrupt` is safe from interrupt context (no lock).
 - Before the first poll the link counts as down (ENETDOWN).
 - Call `set_owner` after `accept`.

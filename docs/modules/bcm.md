@@ -31,9 +31,9 @@ Interrupt: GIC INTID 65, level, optional. Register a handler calling `mailbox.on
 
 `use fe_bcm::Firmware` for calls on `mailbox` (sleeps) or `mailbox.spin()` (spins): `board_revision`, `board_serial`, `mac_address`, `arm_memory`, `clock_rate(ClockId)`, `temperature`, `expander_set(FwGpio, bool)`, `notify_reboot`, `notify_xhci_reset(1,0,0)` after PCIe reset, `exchange(&mut [Tag])`.
 
-`Display::new(&mailbox)`: `native_size()`, `set_mode(&ModeRequest::new(w,h)) -> FrameBuffer{base,size,width,height,pitch,buffers,red_blue_swapped}`, `flip(&fb,i)`, `blank`, `release`, `edid`. `fb.info() -> FbInfo`. `Error::NotPresent` means no screen: draw into normal memory.
+`Display::new(&mailbox)`: `native_size()`, `set_mode(&ModeRequest::new(w,h)) -> FrameBuffer{base,size,width,height,pitch,buffers,red_blue_swapped}`, `flip(&fb,i)`, `blank`, `release`, `edid`; `fb.info() -> FbInfo`. `Error::NotPresent` means no screen: draw into normal memory.
 
-`CpuClock::probe(&mailbox)?.set_max(&mailbox)`. `Governor::new(clock).update(load_permille, Option<temp>) -> hz`, about 10 times a second.
+`CpuClock::probe(&mailbox)?.set_max(&mailbox)`; `Governor::new(clock).update(load_permille, Option<temp>) -> hz`, about 10 times a second.
 
 Pitfalls:
 - Never call sleeping mailbox methods in interrupts or under spin locks. Use `spin()` before the scheduler and in panics.

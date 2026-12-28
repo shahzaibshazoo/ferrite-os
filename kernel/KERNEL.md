@@ -36,7 +36,7 @@ system calls. Where this file and the code disagree, the code is right and this 
 
 1. **Order of locks.** A sleeping lock may be held while taking a spin lock, never the reverse. Among spin locks: thread list, then process
    table. Futex bucket, then `inner` of the address space. List of a wait queue, then scheduler. The frame buffer has its own order: `SCREEN`, then `layout` of the
-   address space (sleeping), then `inner` (spin). Page faults and `AddressSpace::page` never take `layout`. A new lock that is held while calling another part of the kernel needs a
+   address space (sleeping), then `inner` (spin). Page faults and copies to and from programs never take `layout`. A new lock that is held while calling another part of the kernel needs a
    comment that says so.
 2. **Dropping can sleep.** The last `Arc` of a file, a process, an address space or shared memory closes things. Never drop one under a spin lock. Take it out of
    the structure, release the lock, then drop.
@@ -61,8 +61,8 @@ system calls. Where this file and the code disagree, the code is right and this 
 
 ## Scheduler
 
-Two classes: realtime, and fair with nice values. The tick is 4 ms. A thread that was idle gets at most 50 ms of credit, a new one starts 1 ms behind its creator.
-Both queues are heaps of fixed size, so a wake-up never allocates.
+Two classes: realtime, and fair with nice values. The tick is 4 ms. A thread that slept gets at most 6 ms of credit, one that ran alone owes the others at most 50 ms,
+and a new one starts 1 ms behind its creator. The fair queue and the timers are heaps of fixed size, the realtime queue is a linked list, so a wake-up never allocates.
 
 ## Waiting and waking
 
@@ -102,13 +102,18 @@ network is interruptible. The system call layer restarts calls that ended with E
 
 ## Build and test
 
+The short way is `kernel/tools/test.sh`, which builds everything and runs all groups, or `kernel/tools/test.sh <group>`. By hand:
+
 ```
 source env.sh kernel
 kernel/tools/mk.sh                               # build kernel8.img
 kernel/tools/run.sh selftest 60                  # tests inside the kernel, ends by itself
 kernel/tools/img.sh                              # test.img with the example programs of fe-ulib
 kernel/tools/run.sh "init=/bin/selftest" 60 -initrd $CARGO_TARGET_DIR/test.img
+kernel/tools/run.sh "panic=0 mem=384 init=/bin/ktest -- tcp" 60 -initrd $CARGO_TARGET_DIR/test.img -nic user
 ```
+
+The last line runs one check from a program. These checks are in `user/ktest`, `kernel/tools/test.sh` has the names of all of them in its groups. A new one runs only when its name is added there.
 
 Kernel arguments: `init=/path` first program, `selftest` for all tests inside the kernel or `selftest=<word>` for those with the word in their name, `panic=<seconds>` until the restart after a panic, `video=1280x720`, `mem=256` uses only the first 256 MiB (at least 192), `profile=1000` samples a second (see `tools/profile.py`). Words after `--` are arguments of the first program.
 The emulator has no caches and no real timing. What works there can still be wrong on the board, so barriers, cache maintenance and reset times need reading, not only testing.

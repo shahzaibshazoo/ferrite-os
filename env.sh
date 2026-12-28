@@ -5,7 +5,7 @@
 # when setup.sh has installed them. The default is ~/ferrite_build. Settings for one computer go into
 # the file local.env next to this one, for example:   FERRITE_BUILD=/path/on/a/large/disk
 FERRITE_SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]:-${(%):-%x}}")" && pwd)"
-_ferrite_given="$FERRITE_BUILD"
+_ferrite_given="${FERRITE_BUILD:-}"
 if [ -f "$FERRITE_SOURCE/local.env" ]; then set -a; . "$FERRITE_SOURCE/local.env"; set +a; fi
 export FERRITE_BUILD="${_ferrite_given:-${FERRITE_BUILD:-$HOME/ferrite_build}}"; unset _ferrite_given
 if [ ! -d "$FERRITE_BUILD" ]; then

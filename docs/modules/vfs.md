@@ -24,7 +24,7 @@ Types: `Vfs<L>`, `Node<L>`, `Cred`, `Access`, `MountOptions::new(src).read_only(
 
 `NodeFs::<L>::new("devfs", now)`, `add("pts/0", Perm, Entry::{Dir, CharDevice(n), BlockDevice(n), Symlink, link_with(f), file(f)})`, `remove(path)`, `set_numbered(path, Arc<dyn Numbered>)`. Mount with mount_special or devices are inert. link_with and Numbered callbacks must not change names or mounts.
 
-`romfs::build(&[Entry::{dir,file,symlink}(..).mode().owner().mtime()])`. `Romfs::new(&'static [u8])`, file_data(ino). The image needs empty dirs for every mount point.
+`romfs::build(&[Entry::{dir,file,symlink}(..).mode().owner().mtime()])`; `Romfs::new(&'static [u8])`, file_data(ino). The image needs empty dirs for every mount point.
 
 `BlockCache::<L>::new(disk, env, CacheConfig::default())`: call flush_old(age_us) from a thread. One cache per disk, `Partition::new(cache, start, count)` on top.
 

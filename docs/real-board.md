@@ -4,10 +4,13 @@
 
 ## Before the first start
 
-1. **The USB stick for the first test still holds personal documents.** It is a Kingston DataTraveler of 28.9 GB with the label LATEXSTUDIO. Copy the documents to the
-   laptop, compare every copy by checksum, and only then erase the stick. This has not been done. Find drives by label and model, never by letter, because the letters change.
-2. Remove the SD card from the Pi. It is tried before USB, and it holds the normal system of that Pi, which must stay as it is.
-3. Connect the Pi and the laptop directly with an Ethernet cable. Set the laptop port to "shared" in NetworkManager, then the Pi gets an address from it.
+1. **The kernel needs USB first**, see [kernel-open.md](kernel-open.md), section 3. The firmware loads the kernel from the stick, but without USB the kernel itself cannot
+   read the stick, so there is no account to log in with and no `/data`. The other way is a spare SD card, which the kernel can read already.
+2. **The USB stick for the test still holds personal files.** It is a Kingston DataTraveler of 28.9 GB with the label LATEXSTUDIO. Copy the documents and the zip archive
+   of the application to a computer, compare every copy by checksum, and only then erase the stick. The unpacked copy of the application can be left out. This has not been
+   done. Find drives by label and model, never by letter, because the letters change.
+3. Remove the SD card from the Pi. It is tried before USB, and it holds the normal system of that Pi, which must stay as it is.
+4. Connect the Pi and the laptop directly with an Ethernet cable. Set the laptop port to "shared" in NetworkManager, then the Pi gets an address from it.
 
 There is no monitor and no USB keyboard for the test. So the first start has to bring up Ethernet and SSH, and the desktop is reached through `remoted`.
 
@@ -24,7 +27,9 @@ enable_uart=1
 ```
 
 The kernel works at 0x200000 and keeps its log at 0x01E00000 to 0x01E40000, so the ramdisk has to be above that. If it is not, the kernel stops and prints the line that is needed.
-The second partition is ext2 and becomes `/data`.
+The second partition is ext2 with the label `ferrite-data` and becomes `/data`.
+
+The boot partition also needs `setup.conf` with a user and a password hash or an SSH key, because there is no default account. [init](modules/init.md) reads it, [xtask](modules/xtask.md) writes it.
 
 ## If nothing happens
 

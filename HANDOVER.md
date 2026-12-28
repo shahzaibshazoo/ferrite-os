@@ -1,9 +1,10 @@
 # Handover, 29 December 2026
 
-Ferrite is a complete operating system for the Raspberry Pi 4 in Rust and assembly, with its own kernel, desktop and SSH server.
+Ferrite is meant to become a complete operating system for the Raspberry Pi 4, only in Rust and assembly, with its own kernel, desktop and SSH server.
 
-**The kernel, the drivers and 23 of 24 libraries are written and pass their tests in the emulator. It is not a usable system yet:** the first process, the
-image builder, the SSH server, the desktop and the applications are missing. Nothing has run on a real Raspberry Pi.
+**The kernel, the drivers and 23 of 24 libraries are written and pass their tests, the kernel in the emulator and the others on the laptop.
+It is not a usable system yet:** the first process, the image builder, the SSH server, the desktop and the applications are missing.
+Nothing has run on a real Raspberry Pi.
 
 ## 1. Continue on another computer
 
@@ -16,7 +17,8 @@ cd ferrite-os
 tools/check.sh        # runs every check
 ```
 
-Then read `DESIGN.md`, the contract between all modules. `kernel/KERNEL.md` explains the kernel, and each crate has a `README.md`.
+Then read `DESIGN.md`, the contract between all modules. `kernel/KERNEL.md` explains the kernel. Most crates have a `README.md`,
+for `fe-abi`, `fe-hal` and `fe-users` read the comments in `src/`.
 
 ## 2. What is done
 
@@ -30,17 +32,22 @@ Then read `DESIGN.md`, the contract between all modules. `kernel/KERNEL.md` expl
 
 ## 3. What is to be done, in this order
 
-Every module has a page in [docs/modules](docs/modules) with its task, the notes of its author and its open points.
+In numbers: of 39 modules 20 are written, 4 are started and 15 are not started. 10 of the 20 still need their review. A bit more than half of all work is left.
 
-1. **Kernel problems.** One critical (any user can bring the kernel down through `/tmp`), four major, ten minor. All with place and fix in [docs/kernel-open.md](docs/kernel-open.md).
+Every module has a page in [docs/modules](docs/modules) with its task, the notes of its author and its open points. The notes are from the
+day the module was written. Where they say that something never ran, sections 2 and 4 here count.
+
+1. **Kernel problems.** One critical (any user can bring the kernel down through `/tmp`), five major, nine minor. All with place and fix in [docs/kernel-open.md](docs/kernel-open.md).
 2. **Finish four programs that do not compile yet.**
    * [accounts](docs/modules/users.md): all files are there, a few compile errors. The library `fe-users` below it passes its tests, but has no README and no final check.
-   * [sh](docs/modules/sh.md): parser, expansion and arithmetic are there. `lib.rs`, the built-in commands and the interactive part are missing.
+   * [sh](docs/modules/sh.md): parser, expansion and arithmetic are written, but were never compiled. Missing are `lib.rs`, running commands
+     (pipelines, redirections, subshells), jobs, traps, the built-in commands, the interactive part and the tests of the parser.
    * [coreutils](docs/modules/coreutils.md): 6 of 33 command files are there. `user/coreutils/src/cmd/mod.rs` lists all of them.
    * [sysutils](docs/modules/sysutils.md): process and system commands are there, the network commands are missing.
 3. **[init and netd](docs/modules/init.md), then [xtask](docs/modules/xtask.md)**, which builds the image. Result: the first start to a login prompt in the emulator.
-4. **[sshd](docs/modules/sshd.md).** Result: login from another computer. This is enough for the first test on the real board, see [docs/real-board.md](docs/real-board.md).
-5. **USB in the kernel**, the driver crates are ready. Steps in [docs/kernel-open.md](docs/kernel-open.md).
+4. **[sshd](docs/modules/sshd.md).** Result: login from another computer, in the emulator.
+5. **USB in the kernel**, the driver crates are ready. Steps in [docs/kernel-open.md](docs/kernel-open.md). Then the first test on the real board, which starts from a
+   USB stick, see [docs/real-board.md](docs/real-board.md). With a spare SD card it is possible right after step 4.
 6. **Desktop:** [fe-ui](docs/modules/ui.md), [compositor](docs/modules/compositor.md), [desktop](docs/modules/desktop.md), [remoted](docs/modules/remoted.md).
 7. **Programs:** [edit](docs/modules/edit.md), [terminal](docs/modules/terminal.md), [files](docs/modules/files.md), [textedit](docs/modules/textedit.md),
    [viewer and paint](docs/modules/viewer.md), [settings](docs/modules/settings.md), [monitor, clock and calculator](docs/modules/monitor.md), [games and help](docs/modules/games.md).
@@ -56,13 +63,13 @@ Two small changes in `.cargo/config.toml` are worth trying early. Both were meas
 ## 4. Tests
 
 `tools/check.sh` runs everything. One part at a time: `format`, `lint`, `builds`, `tests`, `kernel`, or the name of a package such as `fe-ulib`.
-`kernel/tools/test.sh <group>` runs one group of kernel tests.
+`kernel/tools/test.sh <group>` runs one group of kernel tests, the groups are listed at the top of the script.
 
 Results of 28 and 29 December on the laptop, on the code of this commit:
 
 | Check | Result |
 |---|---|
-| Tests of the 23 libraries | 1396 passed, 0 failed, 6 skipped (4 are examples in comments, one needs a release build, one the emulator) |
+| Tests of the 23 libraries | 1396 passed, 0 failed, 6 skipped (4 are examples in comments, the other two run separately and passed) |
 | USB controller driver against the emulated controller | passed: disk, keyboard, mouse behind a hub, unplugging |
 | Tests inside the kernel | 16 of 16 on a quiet laptop |
 | Checks from programs: basics, memory, terminals, network, FAT, ext2 | 11, 4, 3, 4, 1 and 1, all passed |
@@ -74,7 +81,6 @@ Results of 28 and 29 December on the laptop, on the code of this commit:
 
 * The kernel test "sleeping locks exclude across cores" runs into its time limit when the computer is busy. It is explained in [docs/kernel-open.md](docs/kernel-open.md).
 * `empty_refinement_scans_stay_cheap` in `fe-image` has a limit of 4 s and can fail for the same reason. It passes alone.
-* The USB test is not part of `check.sh`: `FE_QEMU=$FERRITE_QEMU cargo test -p fe-xhci --test qemu -- --ignored`
 
 ## 5. Rules of the owner
 
@@ -84,7 +90,7 @@ Results of 28 and 29 December on the laptop, on the code of this commit:
 4. This repository stays private.
 5. No names of AI tools in commits, code or documents.
 6. Texts are short and plain. No emoji, no em dashes, no semicolons in prose.
-7. **Do not erase the USB stick for the board test before its documents are saved and compared.** See [docs/real-board.md](docs/real-board.md).
+7. **Do not erase the USB stick for the board test before the files on it are saved and compared.** See [docs/real-board.md](docs/real-board.md).
 
 ## 6. Good to know
 
