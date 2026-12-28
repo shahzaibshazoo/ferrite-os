@@ -1076,3 +1076,90 @@ fn review2_finding_6_wait_and_notify_evict_pid_statuses() {
         "wait after notify_jobs removed finished job must return 127"
     );
 }
+
+#[test]
+fn review2_finding_7_xtrace_fast_pipeline_and_declaration_args() {
+    let dir = make_temp_dir("xtrace_fix");
+
+    // Fast-path pipeline stages must still emit xtrace lines when `-x` is enabled.
+    let (rc, out, err) = run_shell(sh_bin(), &["-xc", "/bin/echo a | /bin/cat"], &dir);
+    assert_eq!(rc, 0, "stderr={err:?}");
+    assert_eq!(out, "a\n");
+    assert!(
+        err.contains("+ /bin/echo a"),
+        "expected xtrace for first pipeline stage, got stderr={err:?}"
+    );
+    assert!(
+        err.contains("+ /bin/cat"),
+        "expected xtrace for second pipeline stage, got stderr={err:?}"
+    );
+
+    // Declaration builtin arguments must appear expanded in xtrace output.
+    let (_, _, err) = run_shell(sh_bin(), &["-xc", "export FOO=bar"], &dir);
+    assert!(
+        err.contains("+ export FOO=bar"),
+        "expected full declaration xtrace `+ export FOO=bar`, got stderr={err:?}"
+    );
+
+    let (_, _, err) = run_shell(sh_bin(), &["-xc", "x='a b'; export FOO=$x"], &dir);
+    assert!(
+        err.contains("+ export FOO='a b'"),
+        "expected expanded declaration xtrace `+ export FOO='a b'`, got stderr={err:?}"
+    );
+
+    let (_, _, err) = run_shell(sh_bin(), &["-xc", "declare -a arr=(one 'two three')"], &dir);
+    assert!(
+        err.contains("+ declare -a arr=(one 'two three')"),
+        "expected array declaration xtrace, got stderr={err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review2_finding_8_partial_pipeline_spawn_failure_cleans_up_children() {
+    let mut shell = Shell::new("sh".into());
+    // Stage 0 (`/bin/sleep 297`) uses the fast external path and succeeds;
+    // Stage 1 (`{ /bin/true; }`) requires a subshell and fails to spawn.
+    shell.self_path = "/no/such/ferrite/sh/binary".into();
+    let res = shell.run_source("/bin/sleep 297 | { /bin/true; }", None);
+    assert!(res.is_err(), "expected mid-pipeline spawn failure");
+
+    // Verify no live or zombie `/bin/sleep 297` child of this process was leaked.
+    let my_pid = std::process::id().to_string();
+    let mut leaked = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(pid_str) = fname.to_str() else {
+                continue;
+            };
+            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some(after_comm) = stat.rsplit_once(") ").map(|(_, rest)| rest) else {
+                continue;
+            };
+            let fields: Vec<&str> = after_comm.split_whitespace().collect();
+            if fields.get(1) != Some(&my_pid.as_str()) {
+                continue;
+            }
+            let cmdline = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+            let cmd_text = String::from_utf8_lossy(&cmdline);
+            if cmd_text.contains("297")
+                && let Ok(pid) = pid_str.parse::<i32>()
+            {
+                leaked.push(pid);
+                let _ = fe_ulib::process::kill(pid, fe_ulib::signal::SIGKILL);
+                let _ = fe_ulib::process::waitpid(pid, 0);
+            }
+        }
+    }
+    assert!(
+        leaked.is_empty(),
+        "mid-pipeline spawn failure leaked earlier child stages: {leaked:?}"
+    );
+}

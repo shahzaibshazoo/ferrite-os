@@ -7,6 +7,7 @@ use fe_ulib::io::{self, Read, Write};
 use fe_ulib::poll::AsFd;
 use fe_ulib::prelude::*;
 use fe_ulib::process::{self, Child, Command as ProcCommand, Stdio};
+use fe_ulib::signal::SIGKILL;
 use fe_ulib::time::{self, Instant};
 use fe_ulib::{Errno, path};
 use fe_util::regex::{Flags, Regex};
@@ -187,6 +188,14 @@ fn exec_has_command_operand(args: &[String]) -> bool {
         return true;
     }
     false
+}
+
+/// Build an already-expanded word protected from splitting, globbing, and
+/// further parameter or tilde expansion.
+fn quoted_word(text: String) -> Word {
+    Word {
+        parts: vec![Part::Quoted(text)],
+    }
 }
 
 /// Result of attempting to spawn a pipeline stage directly without a subshell.
@@ -796,11 +805,11 @@ impl Shell {
             };
             let foreground = monitor && i == 0;
 
-            let child = match self
-                .try_spawn_fast_external_stage(command, stdin, stdout, stage_pgid, foreground)?
+            let spawn_res = match self
+                .try_spawn_fast_external_stage(command, stdin, stdout, stage_pgid, foreground)
             {
-                Ok(child) => child,
-                Err((stdin_back, stdout_back)) => {
+                Ok(Ok(child)) => Ok(child),
+                Ok(Err((stdin_back, stdout_back))) => {
                     let stage_prog = Program::single(command.clone());
                     self.spawn_subshell_program(
                         &stage_prog,
@@ -809,7 +818,17 @@ impl Shell {
                         None,
                         stage_pgid,
                         foreground,
-                    )?
+                    )
+                }
+                Err(flow) => Err(flow),
+            };
+
+            let child = match spawn_res {
+                Ok(child) => child,
+                Err(flow) => {
+                    drop(pipes);
+                    self.cleanup_partial_pipeline(pgid, &pids, monitor);
+                    return Err(flow);
                 }
             };
 
@@ -826,6 +845,31 @@ impl Shell {
         self.wait_foreground_pipeline(pgid, &pids, &pipeline.text)
     }
 
+    /// Terminate and reap any already-spawned pipeline stages after a later
+    /// stage fails to spawn, and restore terminal ownership if taken.
+    fn cleanup_partial_pipeline(&mut self, pgid: i32, pids: &[i32], monitor: bool) {
+        if !pids.is_empty() {
+            if monitor && pgid > 0 {
+                let _ = process::kill(-pgid, SIGKILL);
+            }
+            for &pid in pids {
+                let _ = process::kill(pid, SIGKILL);
+            }
+            for &pid in pids {
+                loop {
+                    match process::waitpid(pid, 0) {
+                        Ok(Some(_)) | Err(Errno::ECHILD) => break,
+                        Ok(None) | Err(Errno::EINTR) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        if monitor {
+            self.reclaim_terminal();
+        }
+    }
+
     /// Fast-path spawning for a pipeline stage that is a simple external
     /// command without redirections, prefix assignments, builtins, or functions.
     fn try_spawn_fast_external_stage(
@@ -836,6 +880,9 @@ impl Shell {
         pgid: Option<i32>,
         foreground: bool,
     ) -> Exec<FastStageSpawn> {
+        if self.option(Opt::Xtrace) {
+            return Ok(Err((stdin, stdout)));
+        }
         let Command::Simple(simple) = command else {
             return Ok(Err((stdin, stdout)));
         };
@@ -932,8 +979,9 @@ impl Shell {
                     if !words.is_empty() && builtins::is_declaration(&words[0]) {
                         let mut rest = Vec::new();
                         for extra in &words[1..] {
-                            rest.push(Arg::Word(Word::literal(extra)));
+                            rest.push(Arg::Word(quoted_word(extra.clone())));
                         }
+                        words.truncate(1);
                         rest.extend_from_slice(&simple.args[i + 1..]);
                         decl_args = Some(rest);
                         break;
@@ -949,7 +997,7 @@ impl Shell {
         // Case 1: Only assignments and/or redirections, no command word.
         if words.is_empty() {
             if self.option(Opt::Xtrace) && !simple.assigns.is_empty() {
-                self.trace_simple(&simple.assigns, &[]);
+                self.trace_simple(&simple.assigns, &[], &[]);
             }
             for assign in &simple.assigns {
                 self.apply_permanent_assign(assign)?;
@@ -972,7 +1020,13 @@ impl Shell {
         let cmd_args = &words[1..];
 
         if self.option(Opt::Xtrace) {
-            self.trace_simple(&simple.assigns, &words);
+            let mut decl_trace_parts = Vec::new();
+            if let Some(raw_decl) = decl_args.take() {
+                let (expanded_decl, trace_parts) = self.expand_decl_args_for_trace(&raw_decl)?;
+                decl_args = Some(expanded_decl);
+                decl_trace_parts = trace_parts;
+            }
+            self.trace_simple(&simple.assigns, &words, &decl_trace_parts);
         }
 
         // POSIX command search order:
@@ -1299,7 +1353,85 @@ impl Shell {
         }
     }
 
-    fn trace_simple(&mut self, assigns: &[Assign], words: &[String]) {
+    /// Expand declaration builtin arguments once for `set -x` tracing and
+    /// return pre-expanded `Arg` values protected from re-expansion.
+    fn expand_decl_args_for_trace(&mut self, args: &[Arg]) -> Exec<(Vec<Arg>, Vec<String>)> {
+        let mut expanded_args = Vec::with_capacity(args.len());
+        let mut trace_parts = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                Arg::Word(word) => {
+                    let mut words = Vec::new();
+                    self.expand_word_into(word, &mut words)?;
+                    for w in words {
+                        trace_parts.push(quote(&w));
+                        expanded_args.push(Arg::Word(quoted_word(w)));
+                    }
+                }
+                Arg::Assign(assign) => {
+                    let op = if assign.append { "+=" } else { "=" };
+                    let (pre_index, idx_trace) = match &assign.index {
+                        Some(idx_word) => {
+                            let idx = self.arithmetic(idx_word)?;
+                            let s = idx.to_string();
+                            (Some(quoted_word(s.clone())), Some(s))
+                        }
+                        None => (None, None),
+                    };
+                    let (pre_value, val_trace) = match &assign.value {
+                        AssignValue::Scalar(word) => {
+                            let val = self.expand_assignment(word)?;
+                            let traced = quote(&val);
+                            (AssignValue::Scalar(quoted_word(val)), traced)
+                        }
+                        AssignValue::Array(elements) => {
+                            let mut pre_elems = Vec::with_capacity(elements.len());
+                            let mut elem_traces = Vec::with_capacity(elements.len());
+                            for (key_opt, word) in elements {
+                                match key_opt {
+                                    Some(key) => {
+                                        let idx = self.arithmetic(key)?;
+                                        let val = self.expand_assignment(word)?;
+                                        elem_traces.push(format!("[{idx}]={}", quote(&val)));
+                                        pre_elems.push((
+                                            Some(quoted_word(idx.to_string())),
+                                            quoted_word(val),
+                                        ));
+                                    }
+                                    None => {
+                                        let mut vals = Vec::new();
+                                        self.expand_word_into(word, &mut vals)?;
+                                        for val in vals {
+                                            elem_traces.push(quote(&val));
+                                            pre_elems.push((None, quoted_word(val)));
+                                        }
+                                    }
+                                }
+                            }
+                            (
+                                AssignValue::Array(pre_elems),
+                                format!("({})", elem_traces.join(" ")),
+                            )
+                        }
+                    };
+                    let formatted = match idx_trace {
+                        Some(idx) => format!("{}[{idx}]{op}{val_trace}", assign.name),
+                        None => format!("{}{op}{val_trace}", assign.name),
+                    };
+                    trace_parts.push(formatted);
+                    expanded_args.push(Arg::Assign(Assign {
+                        name: assign.name.clone(),
+                        index: pre_index,
+                        append: assign.append,
+                        value: pre_value,
+                    }));
+                }
+            }
+        }
+        Ok((expanded_args, trace_parts))
+    }
+
+    fn trace_simple(&mut self, assigns: &[Assign], words: &[String], extra_parts: &[String]) {
         let prev = self.option(Opt::Xtrace);
         self.opts.set(Opt::Xtrace, false);
         let ps4_raw = self.vars.value("PS4").unwrap_or("+ ").to_string();
@@ -1321,6 +1453,9 @@ impl Shell {
         }
         for w in words {
             parts.push(quote(w));
+        }
+        for extra in extra_parts {
+            parts.push(extra.clone());
         }
         let line = format!("{ps4}{}\n", parts.join(" "));
         let _ = os::write_all(2, line.as_bytes());
@@ -2280,5 +2415,27 @@ mod tests {
             "myname",
             "/usr/bin/env"
         ])));
+    }
+
+    #[test]
+    fn expand_decl_args_for_trace_evaluates_side_effects_once() {
+        let mut shell = Shell::new("sh".into());
+        shell.vars.set("n", "0".into()).unwrap();
+        let prog = parse("export FOO=$((n+=1))").unwrap();
+        let Command::Simple(simple) = &prog.items[0].list.first.commands[0] else {
+            panic!("expected simple command");
+        };
+        let (expanded, traced) = shell.expand_decl_args_for_trace(&simple.args[1..]).unwrap();
+        assert_eq!(traced, vec!["FOO=1".to_string()]);
+        assert_eq!(shell.vars.value("n"), Some("1"));
+        // Re-expanding the pre-expanded Assign value must not increment `n` again.
+        let Arg::Assign(assign) = &expanded[0] else {
+            panic!("expected Assign arg");
+        };
+        let AssignValue::Scalar(word) = &assign.value else {
+            panic!("expected scalar value");
+        };
+        assert_eq!(shell.expand_assignment(word).unwrap(), "1");
+        assert_eq!(shell.vars.value("n"), Some("1"));
     }
 }
