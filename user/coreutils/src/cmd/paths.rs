@@ -61,7 +61,10 @@ pub fn resolve(p: &str, need: Need, follow: bool) -> Result<String> {
                 }
             }
             Ok(meta) => {
-                if need != Need::Nothing && (!last || wants_dir) && !meta.is_dir() && !meta.is_symlink()
+                if need != Need::Nothing
+                    && (!last || wants_dir)
+                    && !meta.is_dir()
+                    && !meta.is_symlink()
                 {
                     return Err(Errno::ENOTDIR);
                 }
@@ -79,9 +82,21 @@ pub fn resolve(p: &str, need: Need, follow: bool) -> Result<String> {
 pub fn readlink(args: &[String]) -> i32 {
     let command = Command::new("readlink")
         .about("Print where a symbolic link points, or the full name of a path.")
-        .flag('f', "canonicalize", "Resolve everything, the last part may be missing")
-        .flag('e', "canonicalize-existing", "Resolve everything, all parts must exist")
-        .flag('m', "canonicalize-missing", "Resolve everything, any part may be missing")
+        .flag(
+            'f',
+            "canonicalize",
+            "Resolve everything, the last part may be missing",
+        )
+        .flag(
+            'e',
+            "canonicalize-existing",
+            "Resolve everything, all parts must exist",
+        )
+        .flag(
+            'm',
+            "canonicalize-missing",
+            "Resolve everything, any part may be missing",
+        )
         .flag('n', "no-newline", "Do not end the output with a newline")
         .flag('v', "verbose", "Report errors")
         .flag('z', "zero", "End each line with a NUL byte")
@@ -235,7 +250,10 @@ pub fn basename(args: &[String]) -> i32 {
         }
     } else {
         if names.len() > 2 {
-            return usage("basename", format_args!("extra operand {}", quote(&names[2])));
+            return usage(
+                "basename",
+                format_args!("extra operand {}", quote(&names[2])),
+            );
         }
         let out = last_name(&names[0], names.get(1).map_or("", String::as_str));
         put(format!("{out}{end}").as_bytes());
@@ -264,7 +282,11 @@ pub fn dirname(args: &[String]) -> i32 {
 pub fn pwd(args: &[String]) -> i32 {
     let command = Command::new("pwd")
         .about("Print the current directory.")
-        .flag('L', "logical", "Use PWD from the environment, links and all")
+        .flag(
+            'L',
+            "logical",
+            "Use PWD from the environment, links and all",
+        )
         .flag('P', "physical", "Resolve all links (default)");
     let matches = match options(&command, args) {
         Ok(m) => m,
@@ -333,8 +355,9 @@ pub fn mktemp(args: &[String]) -> i32 {
     let mut template = String::from(given.unwrap_or("tmp.XXXXXXXXXX"));
     let dir = match matches.value("tmpdir") {
         Some(d) => Some(String::from(d)),
-        None => (given.is_none() || matches.flag("t") || matches.flag("tmpdir"))
-            .then(env::temp_dir),
+        None => {
+            (given.is_none() || matches.flag("t") || matches.flag("tmpdir")).then(env::temp_dir)
+        }
     };
     let mut suffix = String::from(matches.value("suffix").unwrap_or(""));
     // Letters after the last X belong to the suffix.

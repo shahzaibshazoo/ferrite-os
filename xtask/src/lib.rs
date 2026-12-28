@@ -187,7 +187,7 @@ pub fn cli_main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{EXIT_FAILURE, EXIT_OK, EXIT_USAGE};
+    use crate::config::{EXIT_OK, EXIT_USAGE};
     use std::path::PathBuf;
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -227,30 +227,6 @@ mod tests {
 
         let unknown_help = dispatch(&paths(), &args(&["help", "bogus"])).unwrap_err();
         assert_eq!(unknown_help.exit_code(), EXIT_USAGE);
-    }
-
-    #[core::prelude::v1::test]
-    fn all_subcommands_dispatch_to_stubs_with_exit_one() {
-        let cases: &[(&str, &[&str])] = &[
-            ("build", &["build"]),
-            ("image", &["image"]),
-            ("run", &["run"]),
-            ("test", &["test"]),
-            ("flash", &["flash", "/dev/sdb"]),
-            ("update", &["update", "alice@ferrite.local"]),
-        ];
-        for (expected, argv) in cases {
-            let err = dispatch(&paths(), &args(argv)).unwrap_err();
-            assert_eq!(
-                err.exit_code(),
-                EXIT_FAILURE,
-                "expected exit 1 for {expected}, got {err:?}"
-            );
-            assert!(
-                matches!(err, XtaskError::NotImplemented { command, .. } if command == *expected),
-                "unexpected error for {expected}: {err:?}"
-            );
-        }
     }
 
     #[core::prelude::v1::test]

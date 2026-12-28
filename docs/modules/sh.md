@@ -20,13 +20,13 @@ The shell crate compiles cleanly with a shared core and three non-overlapping im
 
 ### Shared core (interface track)
 
-- Paths: `user/sh/src/lib.rs`, `main.rs`, `ast.rs`, `parse.rs`, `parse/tests.rs`, `expand.rs`, `arith.rs`, `pattern.rs`, `escape.rs`, `vars.rs`, `wire.rs`, `os.rs`, `shell.rs`
+- Paths: `user/sh/src/main.rs`, `ast.rs`, `parse.rs`, `parse/tests.rs`, `expand.rs`, `arith.rs`, `pattern.rs`, `escape.rs`, `vars.rs`, `wire.rs`, `os.rs`, `shell.rs`
 - Re-exported types in `sh`: `Shell`, `Exec<T = i32>`, `Flow`, `Opt`, `Options`, `SET_OPTIONS`, `SHOPT_OPTIONS`, `Jobs`, `Job`, `JobState`, `Traps`, `TrapAction`, `TRAP_EXIT`, `History`
 - Entry point: `sh::run(args: Vec<String>) -> i32`, which checks `exec::maybe_run_subshell(&args)` first, parses CLI flags and `--help`, dispatches `-c` and script files to Track 5, dispatches interactive sessions to Track 7, and runs `shell.run_exit_trap()` before returning
 
 ### Track 5: execution, job control, and traps
 
-- Owned files: `user/sh/src/exec.rs`, `user/sh/src/jobs.rs`, `user/sh/src/trap.rs`
+- Owned files: `user/sh/src/lib.rs`, `user/sh/src/exec.rs`, `user/sh/src/jobs.rs`, `user/sh/src/trap.rs` (each track tests stubs in its own files)
 - `exec`: `maybe_run_subshell(&[String]) -> Option<i32>`, plus `Shell` methods `run_program(&Program) -> Exec<i32>`, `run_source(&str, Option<&str>) -> Exec<i32>`, `run_file(&str) -> Exec<i32>`, `command_substitution(&Program) -> Exec<String>`, `find_in_path(&str) -> Option<String>`, `exec_replace(&[String]) -> Exec<i32>`, `call_external(&str, &[String]) -> Exec<i32>`
 - `jobs`: `JobState`, `Job`, `Jobs` (`is_empty`, `list`, `has_stopped`, `current`, `previous`, `resolve`, `reap`), plus `Shell` methods `init_job_control`, `foreground_job`, `background_job`, `wait_jobs`, `send_signal`, `notify_jobs`
 - `trap`: `TRAP_EXIT`, `TrapAction`, `Traps` (`is_empty`, `get`, `iter`, `signal_name`, `parse_signal`, `set`, `clear`), plus `Shell` methods `set_trap`, `run_pending_traps`, `run_exit_trap`

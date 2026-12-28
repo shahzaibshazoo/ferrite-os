@@ -137,10 +137,19 @@ pub fn stat(args: &[String]) -> i32 {
     let command = Command::new("stat")
         .about("Show the attributes of files.")
         .flag('L', "dereference", "Follow symbolic links")
-        .flag('f', "file-system", "Show the file system instead of the file")
+        .flag(
+            'f',
+            "file-system",
+            "Show the file system instead of the file",
+        )
         .flag('t', "terse", "One line per file")
         .option('c', "format", "FORMAT", "Print FORMAT, one line per file")
-        .option(None, "printf", "FORMAT", "Like -c with escapes and no newline")
+        .option(
+            None,
+            "printf",
+            "FORMAT",
+            "Like -c with escapes and no newline",
+        )
         .positional("FILE", "Files", 1, usize::MAX);
     let matches = match options(&command, args) {
         Ok(m) => m,
@@ -156,7 +165,11 @@ pub fn stat(args: &[String]) -> i32 {
             match file_system(name) {
                 Ok(text) => put(text.as_bytes()),
                 Err(e) => {
-                    warn!("stat", "cannot read file system information for {}: {e}", quote(name));
+                    warn!(
+                        "stat",
+                        "cannot read file system information for {}: {e}",
+                        quote(name)
+                    );
                     failed = true;
                 }
             }

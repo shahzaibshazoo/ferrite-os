@@ -30,7 +30,11 @@ impl Remover {
 
     fn gone(&self, p: &str, dir: bool) {
         if self.verbose {
-            let what = if dir { "removed directory " } else { "removed " };
+            let what = if dir {
+                "removed directory "
+            } else {
+                "removed "
+            };
             put(format!("{what}{}\n", quote(p)).as_bytes());
         }
     }
@@ -144,7 +148,11 @@ impl Remover {
         if let (Ok(meta), Ok(root)) = (fs::symlink_metadata(p), fs::metadata("/"))
             && same_file(&meta, &root)
         {
-            warn!("rm", "it is dangerous to operate recursively on {}", quote(p));
+            warn!(
+                "rm",
+                "it is dangerous to operate recursively on {}",
+                quote(p)
+            );
             self.failed = true;
             return;
         }
@@ -195,7 +203,11 @@ pub fn rm(args: &[String]) -> i32 {
                 "remove {} argument{}{}?",
                 operands.len(),
                 if operands.len() == 1 { "" } else { "s" },
-                if remover.recursive { " recursively" } else { "" }
+                if remover.recursive {
+                    " recursively"
+                } else {
+                    ""
+                }
             ),
         )
     {
@@ -211,7 +223,11 @@ pub fn rm(args: &[String]) -> i32 {
 pub fn mkdir(args: &[String]) -> i32 {
     let command = Command::new("mkdir")
         .about("Create directories.")
-        .flag('p', "parents", "Create missing parents and accept what exists")
+        .flag(
+            'p',
+            "parents",
+            "Create missing parents and accept what exists",
+        )
         .flag('v', "verbose", "Say what is created")
         .option('m', "mode", "MODE", "Permissions of the new directory")
         .positional("DIR", "Directories to create", 1, usize::MAX);
@@ -275,7 +291,11 @@ pub fn mkdir(args: &[String]) -> i32 {
 pub fn rmdir(args: &[String]) -> i32 {
     let command = Command::new("rmdir")
         .about("Remove empty directories.")
-        .flag('p', "parents", "Remove the parents too, as far as they are empty")
+        .flag(
+            'p',
+            "parents",
+            "Remove the parents too, as far as they are empty",
+        )
         .flag('v', "verbose", "Say what is removed")
         .flag(
             None,
@@ -374,11 +394,10 @@ pub fn touch(args: &[String]) -> i32 {
     }
     if let Some(text) = matches.value("t") {
         let year = zone.to_local_nanos(now).datetime.date.year();
-        let parsed = stamp(text, year)
-            .and_then(|d: datetime::DateTime| {
-                let secs = zone.local_to_utc(d).resolve();
-                secs.checked_mul(datetime::NANOS_PER_SECOND)
-            });
+        let parsed = stamp(text, year).and_then(|d: datetime::DateTime| {
+            let secs = zone.local_to_utc(d).resolve();
+            secs.checked_mul(datetime::NANOS_PER_SECOND)
+        });
         match parsed {
             Some(t) => (atime, mtime) = (t, t),
             None => return usage("touch", format_args!("invalid date format {}", quote(text))),
@@ -419,7 +438,11 @@ pub fn ln(args: &[String]) -> i32 {
         .usage("[OPTION]... TARGET... [LINK_NAME]")
         .flag('s', "symbolic", "Make symbolic links instead of hard links")
         .flag('f', "force", "Replace existing files")
-        .flag('n', "no-dereference", "Treat a link to a directory as a file")
+        .flag(
+            'n',
+            "no-dereference",
+            "Treat a link to a directory as a file",
+        )
         .flag('v', "verbose", "Say what is linked")
         .flag('T', "no-target-directory", "Treat LINK_NAME as a file name")
         .option('t', "target-directory", "DIR", "Make the links in DIR")
@@ -475,7 +498,11 @@ pub fn ln(args: &[String]) -> i32 {
         if !symbolic {
             match fs::symlink_metadata(&target) {
                 Ok(m) if m.is_dir() => {
-                    warn!("ln", "{}: hard link not allowed for directory", quote(&target));
+                    warn!(
+                        "ln",
+                        "{}: hard link not allowed for directory",
+                        quote(&target)
+                    );
                     failed = true;
                     continue;
                 }
@@ -525,7 +552,11 @@ pub fn ln(args: &[String]) -> i32 {
                 }
             }
             Err(e) => {
-                let kind = if symbolic { "symbolic link" } else { "hard link" };
+                let kind = if symbolic {
+                    "symbolic link"
+                } else {
+                    "hard link"
+                };
                 warn!("ln", "failed to create {kind} {}: {e}", quote(&link));
                 failed = true;
             }
