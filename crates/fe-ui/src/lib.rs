@@ -732,4 +732,72 @@ mod tests {
         app.press_key(key::KEY_TAB, Modifiers::NONE);
         assert_eq!(app.focused_id(), Some(before_id));
     }
+
+    #[test]
+    fn virtual_list_and_grid_activate_cell_and_row_rects() {
+        #[derive(Default)]
+        struct GridAndListApp {
+            grid_cells: Vec<RectF>,
+            row_rects: Vec<RectF>,
+            clicked_cell: Option<usize>,
+            clicked_row: Option<usize>,
+        }
+
+        impl App for GridAndListApp {
+            fn update(&mut self, ui: &mut Ui<'_>) {
+                self.grid_cells.clear();
+                self.row_rects.clear();
+                let spec = GridSpec {
+                    columns: 2,
+                    column_gap: 8.0,
+                    row_gap: 8.0,
+                    row_height: 36.0,
+                };
+                ui.grid(spec, 4, |ui, idx, cell| {
+                    self.grid_cells.push(cell);
+                    if ui.button(&format!("Cell {idx}")).clicked {
+                        self.clicked_cell = Some(idx);
+                    }
+                });
+                let list_id = ui.make_id("vlist");
+                ui.virtual_list(list_id, 20, 32.0, 96.0, |ui, idx, row_rect| {
+                    self.row_rects.push(row_rect);
+                    if ui.list_item(&format!("Row {idx}"), None, false).clicked {
+                        self.clicked_row = Some(idx);
+                    }
+                });
+            }
+        }
+
+        let cfg = TestConfig::new(400.0, 320.0).fonts(test_fonts());
+        let mut app = TestApp::new(GridAndListApp::default(), cfg).expect("test app builds");
+
+        for idx in 0..4 {
+            let expected = app.app().grid_cells[idx];
+            let actual = app
+                .find_by_label(&format!("Cell {idx}"))
+                .expect("grid cell widget exists")
+                .rect;
+            assert!(
+                (actual.x - expected.x).abs() < 0.5 && (actual.y - expected.y).abs() < 0.5,
+                "Cell {idx} widget landed at {actual:?}, expected inside {expected:?}"
+            );
+        }
+
+        for (i, expected) in app.app().row_rects.iter().copied().enumerate() {
+            let actual = app
+                .find_by_label(&format!("Row {i}"))
+                .expect("virtual list row widget exists")
+                .rect;
+            assert!(
+                (actual.x - expected.x).abs() < 0.5 && (actual.y - expected.y).abs() < 0.5,
+                "Row {i} widget landed at {actual:?}, expected inside {expected:?}"
+            );
+        }
+
+        app.click_label("Cell 3").expect("cell 3 clickable");
+        app.click_label("Row 1").expect("row 1 clickable");
+        assert_eq!(app.app().clicked_cell, Some(3));
+        assert_eq!(app.app().clicked_row, Some(1));
+    }
 }

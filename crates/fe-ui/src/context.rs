@@ -701,9 +701,12 @@ impl<'a> Ui<'a> {
         let avail = self.available_rect();
         let total_h = spec.total_height(count);
         let rect = self.allocate(Size::new(avail.w, total_h));
+        let cell_layout = StackLayout::column(self.theme().metrics.space_2);
         for index in 0..count {
             let cell = spec.cell_rect(rect, index);
-            self.push_id(index, |ui| f(ui, index, cell));
+            self.push_id(index, |ui| {
+                ui.with_rect(cell, cell_layout, |ui| f(ui, index, cell));
+            });
         }
         rect
     }
@@ -816,11 +819,14 @@ impl<'a> Ui<'a> {
         let range = VirtualListRange::compute(item_count, item_height, scroll.offset.y, rect.h, 1);
 
         self.paint.push(crate::paint::PaintCmd::PushClip { rect });
+        let row_layout = StackLayout::column(0.0);
         self.with_clip_rect(rect, |ui| {
             for idx in range.first_index..range.end_index {
                 let y = rect.y + idx as f32 * item_height - scroll.offset.y;
                 let row_rect = RectF::new(rect.x, y, rect.w, item_height);
-                ui.push_id(idx, |ui| draw_row(ui, idx, row_rect));
+                ui.push_id(idx, |ui| {
+                    ui.with_rect(row_rect, row_layout, |ui| draw_row(ui, idx, row_rect));
+                });
             }
         });
         self.paint.push(crate::paint::PaintCmd::PopClip);
