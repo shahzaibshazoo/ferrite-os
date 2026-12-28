@@ -189,7 +189,7 @@ pub fn run_init(sys: &mut dyn System, opts: BootOptions) -> BootSummary {
 
     // 3. Ensure account database files exist, apply /boot/setup.conf if present, and load /etc/ferrite.conf.
     setup::ensure_user_database(sys, &mut init_log);
-    let setup_outcome = setup::apply_setup_conf(sys, &mut init_log);
+    let setup_outcome = setup::apply_setup_conf(sys, !mounts.tmpfs_fallback, &mut init_log);
     let settings = setup::apply_system_settings(sys, &mut init_log);
 
     // 4. Load /etc/services/*.conf and launch enabled services in dependency order.
@@ -510,6 +510,49 @@ mod tests {
         // Verify reverse unmount order and final poweroff call.
         assert_eq!(sys.umounts, ["/boot", "/var", "/home", "/etc", "/data"]);
         assert_eq!(sys.power_calls, [Power::Off]);
+    }
+
+    #[test]
+    fn skips_setup_conf_and_preserves_it_on_tmpfs_fallback() {
+        let hash = make_test_hash(b"keep-for-real-disk");
+        let mut sys = MockSystem::new("boot_tmpfs_setup");
+        // Boot partition exists with setup.conf, but no ferrite-data partition exists.
+        sys.add_device(
+            "usb0p1",
+            Duration::ZERO,
+            MockSystem::make_fat32_image("BOOT"),
+        );
+        fs::create_dir_all(&sys.resolve("/boot")).unwrap();
+        let conf_text = format!("user = alice\npassword_hash = {hash}\n");
+        fs::write(&sys.resolve("/boot/setup.conf"), &conf_text).unwrap();
+        sys.pending_signals.push_back(SIGTERM);
+
+        let opts = BootOptions {
+            mount: MountOptions {
+                wait_limit: Duration::ZERO,
+                poll_step: Duration::from_millis(10),
+            },
+            socket_name: format!("init-boot-tmpfs-setup-{}", process::id()),
+            console_log: false,
+            run_forever: false,
+        };
+        let summary = run_init(&mut sys, opts);
+
+        assert!(summary.mounts.tmpfs_fallback);
+        assert_eq!(summary.setup, SetupOutcome::SkippedTmpfs);
+        assert!(
+            fs::exists(&sys.resolve("/boot/setup.conf")),
+            "/boot/setup.conf must NOT be deleted when /data is on tmpfs fallback"
+        );
+        assert!(
+            !fs::exists(&sys.resolve("/boot/setup.conf.done")),
+            "/boot/setup.conf.done must NOT be written on tmpfs fallback"
+        );
+        assert!(
+            !setup::has_non_root_account(sys.root()),
+            "account must NOT be created on tmpfs fallback"
+        );
+        assert!(summary.emergency_shell_started);
     }
 
     #[test]

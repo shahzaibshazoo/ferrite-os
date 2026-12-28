@@ -460,6 +460,8 @@ pub mod mock {
         pub env_vars: BTreeMap<String, String>,
         /// Number of sync calls.
         pub sync_count: u32,
+        /// Optional injected error returned by `sync`.
+        pub fail_sync: Option<Errno>,
         /// Recorded power calls.
         pub power_calls: Vec<Power>,
         /// Recorded spawn requests.
@@ -500,6 +502,7 @@ pub mod mock {
                 clock_sets: Vec::new(),
                 env_vars: BTreeMap::new(),
                 sync_count: 0,
+                fail_sync: None,
                 power_calls: Vec::new(),
                 spawn_log: Vec::new(),
                 kill_log: Vec::new(),
@@ -639,15 +642,20 @@ pub mod mock {
                 fs_type: String::from(fs_type),
                 flags,
             });
-            // Simulate bind mounts with directory symlinks inside the temporary root so
-            // reads and writes through /etc, /home and /var land in /data/*.
+            // Simulate bind mounts by making the mount target (/etc, /home, /var) a
+            // real directory holding the data tree and symlinking /data/* -> target.
+            // Keeping /home, /etc, and /var as real directories matches kernel bind
+            // mounts and satisfies fe-users' symlink checks on /home.
             if fs_type == "bind" {
                 let src_real = self.resolve(source);
                 let dst_real = self.resolve(target);
-                let _ = fs::create_dir_all(&src_real);
-                let _ = fs::remove_dir(&dst_real);
-                let _ = fs::remove_file(&dst_real);
-                fs::symlink(&src_real, &dst_real)?;
+                let src_is_link = fs::symlink_metadata(&src_real).is_ok_and(|m| m.is_symlink());
+                if !src_is_link {
+                    let _ = fs::create_dir_all(&src_real);
+                    let _ = fs::remove_dir_all(&dst_real);
+                    fs::rename(&src_real, &dst_real)?;
+                    fs::symlink(&dst_real, &src_real)?;
+                }
             }
             Ok(())
         }
@@ -662,6 +670,9 @@ pub mod mock {
 
         fn sync(&mut self) -> Result<()> {
             self.sync_count += 1;
+            if let Some(err) = self.fail_sync {
+                return Err(err);
+            }
             Ok(())
         }
 

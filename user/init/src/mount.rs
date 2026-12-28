@@ -15,10 +15,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use fe_ulib::fs::{self, Permissions};
+use fe_ulib::fs::{self, File, OpenOptions, Permissions};
+use fe_ulib::io::{Read, Write};
 use fe_ulib::prelude::*;
 use fe_ulib::time::Duration;
-use fe_ulib::{Errno, Result, path};
+use fe_ulib::{Errno, Result, path, process};
 
 use crate::log::InitLog;
 use crate::sys::System;
@@ -246,12 +247,131 @@ pub fn find_boot_partition(sys: &dyn System, data_device: Option<&str>) -> Optio
     fallback_fat
 }
 
+/// Returns true when a directory entry name matches a temporary file left by an
+/// interrupted default seeding pass (`<name>.tmp.<pid>` or `<name>.tmp.<pid>.<n>`).
+fn is_seeding_temp_name(name: &str) -> bool {
+    let Some((prefix, rest)) = name.rsplit_once(".tmp.") else {
+        return false;
+    };
+    if prefix.is_empty() || rest.is_empty() {
+        return false;
+    }
+    rest.split('.')
+        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Removes stray temporary seeding files left in `dst_dir` after an earlier power cut.
+fn cleanup_temp_entries(dst_dir: &str) {
+    let Ok(rd) = fs::read_dir(dst_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if is_seeding_temp_name(&name) {
+            let full = entry.path();
+            if fs::symlink_metadata(&full).is_ok_and(|m| !m.is_dir()) {
+                let _ = fs::remove_file(&full);
+            }
+        }
+    }
+}
+
+/// Flushes a directory's metadata if the underlying file system supports directory fsync.
+fn sync_parent_dir(dst_path: &str) {
+    if let Some(dir) = path::parent(dst_path)
+        && !dir.is_empty()
+        && let Ok(handle) = File::open(dir)
+    {
+        let _ = handle.sync_all();
+    }
+}
+
+/// Copies one regular file via a sibling temporary file, `sync_all`, and atomic `rename`
+/// so a power cut never leaves a half-written configuration file at `dst_path`.
+fn copy_file_atomic(src_path: &str, dst_path: &str) -> Result<()> {
+    let mut src = File::open(src_path)?;
+    let src_meta = src.metadata()?;
+    let mode = src_meta.mode() & 0o777;
+    let pid = process::id();
+
+    let mut seq = 0u32;
+    let (tmp_path, mut tmp_file) = loop {
+        let candidate = if seq == 0 {
+            format!("{dst_path}.tmp.{pid}")
+        } else {
+            format!("{dst_path}.tmp.{pid}.{seq}")
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(Errno::EEXIST) if seq < 1024 => seq += 1,
+            Err(e) => return Err(e),
+        }
+    };
+
+    let result = (|| -> Result<()> {
+        let mut buf = [0u8; 8192];
+        loop {
+            match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => tmp_file.write_all(&buf[..n])?,
+                Err(Errno::EINTR) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        match fs::set_permissions(&tmp_path, Permissions::from_mode(mode)) {
+            Ok(()) | Err(Errno::EOPNOTSUPP) => {}
+            Err(e) => return Err(e),
+        }
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, dst_path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return result;
+    }
+    sync_parent_dir(dst_path);
+    Ok(())
+}
+
+/// Creates a symlink atomically via a temporary sibling symlink and `rename`.
+fn copy_symlink_atomic(target: &str, dst_path: &str) -> Result<()> {
+    let pid = process::id();
+    let mut seq = 0u32;
+    let tmp_path = loop {
+        let candidate = if seq == 0 {
+            format!("{dst_path}.tmp.{pid}")
+        } else {
+            format!("{dst_path}.tmp.{pid}.{seq}")
+        };
+        match fs::symlink(target, &candidate) {
+            Ok(()) => break candidate,
+            Err(Errno::EEXIST) if seq < 1024 => seq += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    if let Err(e) = fs::rename(&tmp_path, dst_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    sync_parent_dir(dst_path);
+    Ok(())
+}
+
 /// Copies missing files from `src_dir` into `dst_dir` without overwriting any existing file.
 fn copy_missing_tree(src_dir: &str, dst_dir: &str, depth: usize, copied: &mut usize) -> Result<()> {
     if depth >= MAX_COPY_DEPTH {
         return Err(Errno::ELOOP);
     }
     fs::create_dir_all(dst_dir)?;
+    cleanup_temp_entries(dst_dir);
     let entries = match fs::read_dir(src_dir) {
         Ok(rd) => rd,
         Err(Errno::ENOENT) => return Ok(()),
@@ -272,12 +392,12 @@ fn copy_missing_tree(src_dir: &str, dst_dir: &str, depth: usize, copied: &mut us
             copy_missing_tree(&src_path, &dst_path, depth + 1, copied)?;
         } else if meta.is_file() {
             if fs::symlink_metadata(&dst_path).is_err() {
-                fs::copy(&src_path, &dst_path)?;
+                copy_file_atomic(&src_path, &dst_path)?;
                 *copied += 1;
             }
         } else if meta.is_symlink() && fs::symlink_metadata(&dst_path).is_err() {
             let target = fs::read_link(&src_path)?;
-            fs::symlink(&target, &dst_path)?;
+            copy_symlink_atomic(&target, &dst_path)?;
             *copied += 1;
         }
     }
@@ -612,6 +732,57 @@ mod tests {
         let mut bad_magic = MockSystem::make_ext2_image("ferrite-data");
         bad_magic[1024 + 56] = 0;
         assert_eq!(parse_ext2_superblock_label(&bad_magic[1024..]), None);
+    }
+
+    #[test]
+    fn atomic_default_seeding_cleans_leftover_temp_files_and_preserves_existing() {
+        let mut sys = MockSystem::new("mount-atomic-seed");
+        let mut log = InitLog::new(false);
+        sys.add_device(
+            "sd0p2",
+            Duration::ZERO,
+            MockSystem::make_ext2_image("ferrite-data"),
+        );
+
+        fs::write(&sys.resolve(DEFAULTS_VERSION_SRC), "2026.2\n").unwrap();
+        fs::write(
+            &sys.resolve("/usr/share/defaults/etc/services/sshd.conf"),
+            "exec = /bin/sshd\nrestart = always\n",
+        )
+        .unwrap();
+        fs::write(
+            &sys.resolve("/usr/share/defaults/etc/ferrite.conf"),
+            "hostname = ferrite\n",
+        )
+        .unwrap();
+
+        // Simulate a power cut on a prior boot that left partial temp files behind
+        // alongside one already-completed config file.
+        fs::create_dir_all(&sys.resolve("/data/etc/services")).unwrap();
+        fs::write(
+            &sys.resolve("/data/etc/services/sshd.conf.tmp.1"),
+            "exec = /bin/ss",
+        )
+        .unwrap();
+        fs::write(
+            &sys.resolve("/data/etc/ferrite.conf"),
+            "hostname = preserved\n",
+        )
+        .unwrap();
+
+        let report = mount_system(&mut sys, fast_opts(), &mut log).unwrap();
+        assert_eq!(report.defaults_copied, 1);
+        assert!(!fs::exists(
+            &sys.resolve("/data/etc/services/sshd.conf.tmp.1")
+        ));
+        assert_eq!(
+            fs::read_to_string(&sys.resolve("/etc/services/sshd.conf")).unwrap(),
+            "exec = /bin/sshd\nrestart = always\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&sys.resolve("/etc/ferrite.conf")).unwrap(),
+            "hostname = preserved\n"
+        );
     }
 
     #[test]

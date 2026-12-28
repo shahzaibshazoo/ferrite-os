@@ -6,8 +6,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use fe_ulib::Errno;
-use fe_ulib::fs::{self, File, OpenOptions};
-use fe_ulib::io::Write;
+use fe_ulib::fs;
 use fe_ulib::time::SystemTime;
 use fe_users::{Database, NewUser, UserChange};
 use fe_util::config::Config;
@@ -58,15 +57,11 @@ const SSH_KEY_TYPES: &[&str] = &[
     "sk-ecdsa-sha2-nistp256@openssh.com",
 ];
 
+/// Reserved system account and group names refused in `/boot/setup.conf`.
+pub const RESERVED_USERNAMES: &[&str] = &["root", "admin", "video"];
+
 const MIN_PASSWORD_CHARS: usize = 8;
 const MAX_PASSWORD_BYTES: usize = 512;
-const MAX_ARGON2_MEMORY_KIB: u32 = 64 * 1024;
-const MAX_ARGON2_PASSES: u32 = 8;
-const MAX_ARGON2_LANES: u32 = 4;
-const MAX_ARGON2_FIELD_LEN: usize = 128;
-const MIN_ARGON2_SALT_BYTES: usize = 8;
-const MIN_ARGON2_HASH_BYTES: usize = 16;
-const MAX_ARGON2_RAW_BYTES: usize = 64;
 const MAX_SSH_KEY_BYTES: usize = 4096;
 const MAX_SETUP_CONF_BYTES: usize = 64 * 1024;
 
@@ -220,7 +215,7 @@ impl SetupConf {
         if !valid_username(&self.user) {
             return Err(SetupError::new(
                 "setup.conf user",
-                "must match [a-z][a-z0-9_-]{0,31} and cannot be root",
+                "must match [a-z][a-z0-9_-]{0,31} and cannot be root, admin, or video",
             ));
         }
         if self.password_hash.is_some() && self.password.is_some() {
@@ -335,6 +330,8 @@ impl Default for SystemSettings {
 pub enum SetupOutcome {
     /// `/boot/setup.conf` was not present.
     NotPresent,
+    /// `/boot/setup.conf` was left untouched because `/data` fell back to tmpfs.
+    SkippedTmpfs,
     /// `/boot/setup.conf` was applied for the named administrator account.
     Applied {
         /// Created or updated administrator username.
@@ -344,14 +341,9 @@ pub enum SetupOutcome {
     Failed(String),
 }
 
-/// Checks whether a username matches `fe-users` rules and is not `"root"`.
+/// Checks whether a username matches `fe-users` rules and is not a reserved system name.
 pub fn valid_username(name: &str) -> bool {
-    if name == "root" || name.is_empty() || name.len() > 32 {
-        return false;
-    }
-    let mut bytes = name.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    !RESERVED_USERNAMES.contains(&name) && fe_users::valid_name(name)
 }
 
 /// Checks whether a hostname is a valid RFC 1123 label (1 to 63 ASCII bytes).
@@ -397,47 +389,9 @@ pub fn valid_plaintext_password(password: &str) -> bool {
         && !password.chars().any(char::is_control)
 }
 
-/// Validates an argon2id PHC string matching `fe-users` parameter and length limits.
+/// Validates an argon2id PHC string using `fe-users` canonical format and cost limits.
 pub fn valid_argon2id_phc(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix("$argon2id$v=19$") else {
-        return false;
-    };
-    let mut parts = rest.split('$');
-    let (Some(params), Some(salt), Some(hash), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    if salt.len() > MAX_ARGON2_FIELD_LEN || hash.len() > MAX_ARGON2_FIELD_LEN {
-        return false;
-    }
-    let mut params = params.split(',');
-    let (Some(m), Some(t), Some(p), None) =
-        (params.next(), params.next(), params.next(), params.next())
-    else {
-        return false;
-    };
-    let (Some(memory), Some(passes), Some(lanes)) = (
-        parse_u32_param(m, "m="),
-        parse_u32_param(t, "t="),
-        parse_u32_param(p, "p="),
-    ) else {
-        return false;
-    };
-    if !(1..=MAX_ARGON2_LANES).contains(&lanes)
-        || !(8 * lanes..=MAX_ARGON2_MEMORY_KIB).contains(&memory)
-        || !(1..=MAX_ARGON2_PASSES).contains(&passes)
-    {
-        return false;
-    }
-    let Some(salt_len) = decoded_base64_len(salt, false) else {
-        return false;
-    };
-    let Some(hash_len) = decoded_base64_len(hash, false) else {
-        return false;
-    };
-    (MIN_ARGON2_SALT_BYTES..=MAX_ARGON2_RAW_BYTES).contains(&salt_len)
-        && (MIN_ARGON2_HASH_BYTES..=MAX_ARGON2_RAW_BYTES).contains(&hash_len)
+    fe_users::validate_password_hash(text).is_ok()
 }
 
 /// Validates a single-line OpenSSH public key (`<type> <base64> [comment]`).
@@ -457,14 +411,6 @@ pub fn valid_ssh_public_key(text: &str) -> bool {
         return false;
     }
     decoded_base64_len(blob, true).is_some_and(|n| n >= 16)
-}
-
-fn parse_u32_param(field: &str, prefix: &str) -> Option<u32> {
-    let value = field.strip_prefix(prefix)?;
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
 }
 
 fn is_b64_char(b: u8) -> bool {
@@ -627,8 +573,14 @@ pub fn has_non_root_account(root: &str) -> bool {
     }
 }
 
-/// Applies `/boot/setup.conf` on first boot, then scrubs secrets and writes `/boot/setup.conf.done`.
-pub fn apply_setup_conf(sys: &mut dyn System, log: &mut InitLog) -> SetupOutcome {
+/// Applies `/boot/setup.conf` on first boot when `/data` is a persistent mount,
+/// then syncs storage, scrubs secrets into `/boot/setup.conf.done`, syncs again,
+/// and removes `/boot/setup.conf` only after `sync()` succeeds.
+pub fn apply_setup_conf(
+    sys: &mut dyn System,
+    persistent_data: bool,
+    log: &mut InitLog,
+) -> SetupOutcome {
     let setup_path = sys.resolve(SETUP_CONF_PATH);
     let raw = match fs::read(&setup_path) {
         Ok(bytes) => bytes,
@@ -639,6 +591,13 @@ pub fn apply_setup_conf(sys: &mut dyn System, log: &mut InitLog) -> SetupOutcome
             return SetupOutcome::Failed(msg);
         }
     };
+    if !persistent_data {
+        log.warn(
+            sys.now_monotonic(),
+            "Refusing to apply /boot/setup.conf while /data is on tmpfs fallback, leaving /boot/setup.conf untouched",
+        );
+        return SetupOutcome::SkippedTmpfs;
+    }
     if raw.len() > MAX_SETUP_CONF_BYTES {
         let msg = format!("{SETUP_CONF_PATH} exceeds {MAX_SETUP_CONF_BYTES} bytes");
         log.warn(sys.now_monotonic(), &msg);
@@ -669,7 +628,7 @@ pub fn apply_setup_conf(sys: &mut dyn System, log: &mut InitLog) -> SetupOutcome
         return SetupOutcome::Failed(msg);
     }
 
-    let user = match provision_admin_user(&db, sys, &conf) {
+    let user = match provision_admin_user(&db, &conf) {
         Ok(u) => u,
         Err(msg) => {
             log.warn(sys.now_monotonic(), &msg);
@@ -694,6 +653,15 @@ pub fn apply_setup_conf(sys: &mut dyn System, log: &mut InitLog) -> SetupOutcome
         return SetupOutcome::Failed(msg);
     }
 
+    // Flush persistent account and configuration changes to /data before touching /boot.
+    if let Err(e) = sys.sync() {
+        let msg = format!(
+            "Could not sync storage after applying {SETUP_CONF_PATH}: {e}, leaving {SETUP_CONF_PATH} untouched"
+        );
+        log.warn(sys.now_monotonic(), &msg);
+        return SetupOutcome::Failed(msg);
+    }
+
     let done_text = match conf.to_done_string() {
         Ok(s) => s,
         Err(e) => {
@@ -709,7 +677,13 @@ pub fn apply_setup_conf(sys: &mut dyn System, log: &mut InitLog) -> SetupOutcome
         log.warn(sys.now_monotonic(), &msg);
         return SetupOutcome::Failed(msg);
     }
-    let _ = sys.sync();
+    if let Err(e) = sys.sync() {
+        let msg = format!(
+            "Could not sync storage after writing {SETUP_DONE_PATH}: {e}, leaving {SETUP_CONF_PATH} untouched"
+        );
+        log.warn(sys.now_monotonic(), &msg);
+        return SetupOutcome::Failed(msg);
+    }
 
     if let Err(e) = fs::remove_file(&setup_path) {
         let msg = format!("Could not remove {SETUP_CONF_PATH}: {e}");
@@ -732,14 +706,13 @@ pub fn apply_setup_conf(sys: &mut dyn System, log: &mut InitLog) -> SetupOutcome
 
 fn provision_admin_user(
     db: &Database,
-    sys: &dyn System,
     conf: &SetupConf,
 ) -> core::result::Result<fe_users::User, String> {
     let existing = db
         .user(&conf.user)
         .map_err(|e| format!("Failed reading account '{}': {e}", conf.user))?;
 
-    let user = if let Some(existing_user) = existing {
+    if let Some(existing_user) = existing {
         let add_admin = ["admin"];
         db.update_user(
             &conf.user,
@@ -749,75 +722,28 @@ fn provision_admin_user(
             },
         )
         .map_err(|e| format!("Failed adding '{}' to admin group: {e}", conf.user))?;
-        if let Some(pass) = &conf.password {
+        if let Some(hash) = &conf.password_hash {
+            db.set_password_hash(&conf.user, hash)
+                .map_err(|e| format!("Failed setting password hash for '{}': {e}", conf.user))?;
+        } else if let Some(pass) = &conf.password {
             db.set_password(&conf.user, pass)
                 .map_err(|e| format!("Failed setting password for '{}': {e}", conf.user))?;
         }
-        existing_user
+        Ok(existing_user)
     } else {
         let mut req = NewUser::new(&conf.user);
         req.admin = true;
         req.create_home = true;
-        req.password = conf.password.as_deref();
-        let added = db
-            .add_user(&req)
-            .map_err(|e| format!("Failed creating admin user '{}': {e}", conf.user))?;
-        added.user
-    };
-
-    if let Some(hash) = &conf.password_hash {
-        install_shadow_hash(sys, &conf.user, hash)?;
-    }
-    Ok(user)
-}
-
-/// Replaces or appends `user`'s argon2id PHC hash in `/etc/shadow` with mode `0600`.
-fn install_shadow_hash(
-    sys: &dyn System,
-    username: &str,
-    hash: &str,
-) -> core::result::Result<(), String> {
-    if !valid_argon2id_phc(hash) {
-        return Err(String::from("Refusing invalid argon2id PHC hash"));
-    }
-    let shadow_path = sys.resolve("/etc/shadow");
-    let content = match fs::read_to_string(&shadow_path) {
-        Ok(s) => s,
-        Err(Errno::ENOENT) => String::new(),
-        Err(e) => return Err(format!("Could not read /etc/shadow: {e}")),
-    };
-    let day = u64::try_from((sys.now_realtime().unix_nanos() / 1_000_000_000).max(0) / 86_400)
-        .unwrap_or(0);
-    let mut found = false;
-    let mut lines: Vec<String> = Vec::new();
-    for line in content.lines() {
-        if let Some((name, rest)) = line.split_once(':')
-            && name == username
-        {
-            // Keep aging fields after hash and last-change day when present.
-            let mut fields = rest.split(':');
-            let _old_hash = fields.next();
-            let _old_day = fields.next();
-            let tail: Vec<&str> = fields.collect();
-            let updated = if tail.is_empty() {
-                format!("{username}:{hash}:{day}:0:99999:7:::")
-            } else {
-                format!("{username}:{hash}:{day}:{}", tail.join(":"))
-            };
-            lines.push(updated);
-            found = true;
+        let added = if let Some(hash) = &conf.password_hash {
+            db.add_user_with_hash(&req, hash)
+                .map_err(|e| format!("Failed creating admin user '{}': {e}", conf.user))?
         } else {
-            lines.push(String::from(line));
-        }
+            req.password = conf.password.as_deref();
+            db.add_user(&req)
+                .map_err(|e| format!("Failed creating admin user '{}': {e}", conf.user))?
+        };
+        Ok(added.user)
     }
-    if !found {
-        lines.push(format!("{username}:{hash}:{day}:0:99999:7:::"));
-    }
-    let mut output = lines.join("\n");
-    output.push('\n');
-    write_atomic(&shadow_path, output.as_bytes(), 0o600)
-        .map_err(|e| format!("Could not update /etc/shadow: {e}"))?;
-    Ok(())
 }
 
 fn install_ssh_key(
@@ -999,31 +925,10 @@ pub fn apply_system_settings(sys: &mut dyn System, log: &mut InitLog) -> SystemS
     }
 }
 
-/// Atomically writes `data` to `path` with the given permission mode.
+/// Atomically writes `data` to `path` with the given permission mode via
+/// temporary sibling file, `sync_all`, atomic `rename`, and parent directory sync.
 pub fn write_atomic(path: &str, data: &[u8], mode: u32) -> fe_ulib::Result<()> {
-    let tmp = format!("{path}.tmp");
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .open(&tmp)?;
-    file.write_all(data)?;
-    drop(file);
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            // Fall back to direct write if a filesystem lacks atomic rename over existing targets.
-            let mut direct = File::create(path)?;
-            direct.write_all(data)?;
-            drop(direct);
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-            let _ = e;
-            Ok(())
-        }
-    }
+    fs::write_atomic_mode(path, data, mode)
 }
 
 #[cfg(test)]
@@ -1075,7 +980,7 @@ mod tests {
         );
         fs::write(&sys.resolve(SETUP_CONF_PATH), &conf_text).unwrap();
 
-        let outcome = apply_setup_conf(&mut sys, &mut log);
+        let outcome = apply_setup_conf(&mut sys, true, &mut log);
         assert_eq!(
             outcome,
             SetupOutcome::Applied {
@@ -1156,7 +1061,7 @@ mod tests {
         )
         .unwrap();
 
-        let outcome = apply_setup_conf(&mut sys, &mut log);
+        let outcome = apply_setup_conf(&mut sys, true, &mut log);
         assert_eq!(
             outcome,
             SetupOutcome::Applied {
@@ -1192,7 +1097,7 @@ mod tests {
         fs::write(&sys.resolve(SETUP_CONF_PATH), &text).unwrap();
 
         assert_eq!(
-            apply_setup_conf(&mut sys, &mut log),
+            apply_setup_conf(&mut sys, true, &mut log),
             SetupOutcome::Applied {
                 user: String::from("carol")
             }
@@ -1232,6 +1137,136 @@ mod tests {
                 "case {idx} should fail: {text}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_reserved_group_usernames_and_noncanonical_argon2id_hashes() {
+        let helper = MockSystem::new("setup_noncanon_hash");
+        let valid_hash = generate_real_argon2id_hash(helper.root(), b"valid-passphrase");
+        // Corrupt the last base64 character so trailing unused bits are non-zero.
+        let mut bad_last_chars = valid_hash.clone();
+        let last = bad_last_chars.pop().unwrap();
+        let corrupted = if last == 'A' { 'B' } else { 'Z' };
+        bad_last_chars.push(corrupted);
+        assert!(
+            fe_users::validate_password_hash(&bad_last_chars).is_err(),
+            "corrupted hash should be rejected by fe-users"
+        );
+
+        let bad_cases = [
+            "user = root\npassword = longenough\n".to_string(),
+            "user = admin\npassword = longenough\n".to_string(),
+            "user = video\npassword = longenough\n".to_string(),
+            // Memory cost below fe-users minimum (8192 KiB).
+            "user = alice\npassword_hash = $argon2id$v=19$m=4096,t=2,p=1$YWJjZGVmZ2hpamts$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4\n".to_string(),
+            // Time cost below fe-users minimum (2 passes).
+            "user = alice\npassword_hash = $argon2id$v=19$m=19456,t=1,p=1$YWJjZGVmZ2hpamts$YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4\n".to_string(),
+            // Non-zero trailing base64 bits on the hash tail.
+            format!("user = alice\npassword_hash = {bad_last_chars}\n"),
+        ];
+        for (idx, text) in bad_cases.iter().enumerate() {
+            assert!(
+                SetupConf::parse(text).is_err(),
+                "reserved/hash case {idx} should fail: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn skips_setup_conf_when_data_is_not_persistent() {
+        let helper = MockSystem::new("setup_tmpfs_hash");
+        let hash = generate_real_argon2id_hash(helper.root(), b"tmpfs-skip-pass");
+
+        let mut sys = MockSystem::new("setup_tmpfs_unit");
+        let mut log = InitLog::new(false);
+        fs::create_dir_all(&sys.resolve("/boot")).unwrap();
+        fs::create_dir_all(&sys.resolve("/etc")).unwrap();
+        fs::create_dir_all(&sys.resolve("/home")).unwrap();
+
+        let conf_text = format!("user = alice\npassword_hash = {hash}\n");
+        fs::write(&sys.resolve(SETUP_CONF_PATH), &conf_text).unwrap();
+
+        let outcome = apply_setup_conf(&mut sys, false, &mut log);
+        assert_eq!(outcome, SetupOutcome::SkippedTmpfs);
+        assert!(fs::exists(&sys.resolve(SETUP_CONF_PATH)));
+        assert!(!fs::exists(&sys.resolve(SETUP_DONE_PATH)));
+        assert!(!has_non_root_account(sys.root()));
+    }
+
+    #[test]
+    fn preserves_setup_conf_when_sync_fails() {
+        let helper = MockSystem::new("setup_sync_fail_hash");
+        let hash = generate_real_argon2id_hash(helper.root(), b"sync-failure-pass");
+
+        let mut sys = MockSystem::new("setup_sync_fail");
+        let mut log = InitLog::new(false);
+        sys.fail_sync = Some(Errno::EIO);
+        fs::create_dir_all(&sys.resolve("/boot")).unwrap();
+        fs::create_dir_all(&sys.resolve("/etc")).unwrap();
+        fs::create_dir_all(&sys.resolve("/home")).unwrap();
+
+        let conf_text = format!("user = alice\npassword_hash = {hash}\n");
+        fs::write(&sys.resolve(SETUP_CONF_PATH), &conf_text).unwrap();
+
+        let outcome = apply_setup_conf(&mut sys, true, &mut log);
+        assert!(
+            matches!(outcome, SetupOutcome::Failed(_)),
+            "expected Failed when sync returns EIO, got {outcome:?}"
+        );
+        assert!(
+            fs::exists(&sys.resolve(SETUP_CONF_PATH)),
+            "/boot/setup.conf must remain untouched when sync() fails"
+        );
+    }
+
+    #[test]
+    fn repairs_existing_root_owned_home_during_first_boot_setup() {
+        let helper = MockSystem::new("setup_home_repair_hash");
+        let hash = generate_real_argon2id_hash(helper.root(), b"repair-home-pass");
+
+        let mut sys = MockSystem::new("setup_home_repair");
+        let mut log = InitLog::new(false);
+        fs::create_dir_all(&sys.resolve("/boot")).unwrap();
+        fs::create_dir_all(&sys.resolve("/etc")).unwrap();
+        fs::create_dir_all(&sys.resolve("/home/alice")).unwrap();
+        fs::set_permissions(
+            &sys.resolve("/home/alice"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        fs::write(&sys.resolve("/home/alice/existing.txt"), "keep-me\n").unwrap();
+
+        fs::write(
+            &sys.resolve(SETUP_CONF_PATH),
+            format!("user = alice\npassword_hash = {hash}\n"),
+        )
+        .unwrap();
+
+        let outcome = apply_setup_conf(&mut sys, true, &mut log);
+        assert_eq!(
+            outcome,
+            SetupOutcome::Applied {
+                user: String::from("alice")
+            }
+        );
+
+        let db = Database::at(sys.root());
+        let user = db.user("alice").unwrap().expect("alice created");
+        assert!(
+            db.authenticate("alice", b"repair-home-pass")
+                .unwrap()
+                .is_some()
+        );
+        let home_meta = fs::metadata(&sys.resolve("/home/alice")).unwrap();
+        assert_eq!(home_meta.mode() & 0o777, 0o700);
+        if fe_ulib::process::getuid() == 0 {
+            assert_eq!(home_meta.uid(), user.uid);
+            assert_eq!(home_meta.gid(), user.gid);
+        }
+        assert_eq!(
+            fs::read_to_string(&sys.resolve("/home/alice/existing.txt")).unwrap(),
+            "keep-me\n"
+        );
     }
 
     #[test]
