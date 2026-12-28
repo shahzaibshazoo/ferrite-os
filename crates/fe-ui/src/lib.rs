@@ -23,8 +23,14 @@ pub mod testing;
 pub mod text;
 pub mod widgets;
 
-pub use app::{App, Proxy, WindowCommand, WindowOptions, load_system_fonts, run, run_with_proxy};
-pub use context::{DialogSpec, PopupSpec, StateStore, Style, ThemeContext, Ui, WidgetRecord};
+pub use app::{
+    App, PRIMARY_WINDOW, Proxy, WindowCommand, WindowId, WindowOptions, load_system_fonts,
+    primary_window_key, run, run_with_proxy,
+};
+pub use context::{
+    DialogSpec, FrameOutput, OverlayKind, OverlayLayer, PopupSpec, StateStore, Style, ThemeContext,
+    Ui, WidgetRecord,
+};
 pub use event::{
     Appearance, InputState, KeyAction, KeyEvent, Modifiers, PointerButton, PointerShape,
     PointerState, Response, ScrollDelta, Shortcut, UiEvent, WindowState,
@@ -799,5 +805,230 @@ mod tests {
         app.click_label("Row 1").expect("row 1 clickable");
         assert_eq!(app.app().clicked_cell, Some(3));
         assert_eq!(app.app().clicked_row, Some(1));
+    }
+
+    #[test]
+    fn multi_window_popup_and_dialog_content_and_headless_testing() {
+        #[derive(Default)]
+        struct MultiSurfaceApp {
+            inspector_opened: u32,
+            inspector_closed: u32,
+            inspector_applied: u32,
+            bg_clicks: u32,
+            popup_open: bool,
+            popup_action: Option<String>,
+            dialog_open: bool,
+            dialog_confirmed: u32,
+        }
+
+        impl App for MultiSurfaceApp {
+            fn update(&mut self, ui: &mut Ui<'_>) {
+                ui.heading("Main Window");
+                if ui.button("Open Inspector").clicked {
+                    ui.open_window(
+                        Id::new("inspector"),
+                        WindowOptions::new("org.ferrite.demo", "Inspector").size(300.0, 200.0),
+                    );
+                }
+                let menu_btn = ui.button("Open Menu");
+                if menu_btn.clicked {
+                    self.popup_open = !self.popup_open;
+                }
+                if ui.button("Background").clicked {
+                    self.bg_clicks += 1;
+                }
+                if ui.button("Open Dialog").clicked {
+                    self.dialog_open = true;
+                }
+
+                if self.popup_open {
+                    let popup_id = Id::new("context_menu");
+                    if ui.popup_dismissed(popup_id) {
+                        self.popup_open = false;
+                    } else {
+                        ui.popup(
+                            PopupSpec {
+                                id: popup_id,
+                                anchor: menu_btn.rect,
+                                size: Size::new(160.0, 110.0),
+                                label: String::from("Actions"),
+                            },
+                            |ui| {
+                                if ui.button("Copy").clicked {
+                                    self.popup_action = Some(String::from("Copy"));
+                                    self.popup_open = false;
+                                }
+                                if ui.button("Paste").clicked {
+                                    self.popup_action = Some(String::from("Paste"));
+                                    self.popup_open = false;
+                                }
+                            },
+                        );
+                    }
+                }
+
+                if self.dialog_open {
+                    ui.dialog(
+                        DialogSpec {
+                            id: Id::new("confirm_dialog"),
+                            title: String::from("Confirm Action"),
+                            size: Size::new(260.0, 150.0),
+                            modal: true,
+                            native_window: true,
+                        },
+                        |ui| {
+                            ui.label("Proceed with operation?");
+                            ui.row(|ui| {
+                                if ui.button("Cancel").clicked {
+                                    self.dialog_open = false;
+                                }
+                                if ui.primary_button("Confirm").clicked {
+                                    self.dialog_confirmed += 1;
+                                    self.dialog_open = false;
+                                }
+                            });
+                        },
+                    );
+                }
+            }
+
+            fn update_window(&mut self, window_id: WindowId, ui: &mut Ui<'_>) {
+                assert_eq!(ui.window_id(), window_id);
+                if ui.window_key() == Id::new("inspector") {
+                    assert!(!ui.is_primary_window());
+                    ui.heading("Inspector Panel");
+                    if ui.primary_button("Apply Inspector").clicked {
+                        self.inspector_applied += 1;
+                    }
+                    if ui.button("Close Inspector").clicked {
+                        ui.close_window();
+                    }
+                } else {
+                    assert!(ui.is_primary_window());
+                    self.update(ui);
+                }
+            }
+
+            fn on_window_opened(&mut self, _window_id: WindowId, key: Id) {
+                if key == Id::new("inspector") {
+                    self.inspector_opened += 1;
+                }
+            }
+
+            fn on_window_closed(&mut self, _window_id: WindowId, key: Id) {
+                if key == Id::new("inspector") {
+                    self.inspector_closed += 1;
+                }
+            }
+        }
+
+        let cfg = TestConfig::new(420.0, 340.0).fonts(test_fonts());
+        let mut app = TestApp::new(MultiSurfaceApp::default(), cfg).expect("test app builds");
+        assert_eq!(app.window_count(), 1);
+        assert_eq!(app.active_window_id(), PRIMARY_WINDOW);
+
+        // 1. Open secondary window and verify distinct content and interaction.
+        app.click_label("Open Inspector").expect("open inspector");
+        assert_eq!(app.window_count(), 2);
+        assert_eq!(app.app().inspector_opened, 1);
+        let inspector_id = app
+            .window_id_for_key(Id::new("inspector"))
+            .expect("inspector window id exists");
+        assert_eq!(app.window_title(inspector_id), Some("Inspector"));
+        assert!(
+            app.window_labels(inspector_id)
+                .expect("inspector labels")
+                .contains(&"Inspector Panel")
+        );
+
+        app.focus_window_by_key(Id::new("inspector"))
+            .expect("focus inspector");
+        app.click_label("Apply Inspector").expect("apply button");
+        app.step();
+        assert_eq!(app.app().inspector_applied, 1);
+        assert!(app.assert_all_windows_damage_matches_full().is_ok());
+
+        // Close secondary window from inside its own UI.
+        app.click_label("Close Inspector").expect("close button");
+        assert_eq!(app.window_count(), 1);
+        assert_eq!(app.app().inspector_closed, 1);
+        assert_eq!(app.active_window_id(), PRIMARY_WINDOW);
+
+        // 2. Open content-bearing popup, verify overlay surface and no click-through.
+        app.click_label("Open Menu").expect("open menu");
+        app.step();
+        let popup_id = Id::new("context_menu");
+        assert_eq!(app.overlays().len(), 1);
+        let popup_labels = app.overlay_labels(popup_id).expect("popup overlay exists");
+        assert!(popup_labels.contains(&"Copy"));
+        assert!(popup_labels.contains(&"Paste"));
+        let popup_surface = app
+            .render_overlay(popup_id)
+            .expect("standalone popup renders");
+        assert!(popup_surface.width_px() > 0 && popup_surface.height_px() > 0);
+        assert!(app.assert_damage_matches_full().is_ok());
+
+        // Clicking Copy inside the popup activates it without clicking Background underneath.
+        app.click_label("Copy").expect("copy in popup");
+        app.step();
+        assert_eq!(app.app().popup_action.as_deref(), Some("Copy"));
+        assert_eq!(app.app().bg_clicks, 0);
+        assert!(app.overlays().is_empty());
+        assert!(app.assert_damage_matches_full().is_ok());
+
+        // Re-open popup and verify dismissal via compositor PopupDismissed event.
+        app.click_label("Open Menu").expect("open menu again");
+        app.step();
+        assert_eq!(app.overlays().len(), 1);
+        app.dismiss_popup();
+        app.step();
+        assert!(app.overlays().is_empty());
+
+        // 3. Open modal dialog, verify background blocking, trapped Tab focus, and standalone render.
+        app.click_label("Open Dialog").expect("open dialog");
+        app.step();
+        let dialog_id = Id::new("confirm_dialog");
+        assert_eq!(app.overlays().len(), 1);
+        let dialog_labels = app
+            .overlay_labels(dialog_id)
+            .expect("dialog overlay exists");
+        assert!(dialog_labels.contains(&"Cancel"));
+        assert!(dialog_labels.contains(&"Confirm"));
+        let dialog_surface = app
+            .render_overlay(dialog_id)
+            .expect("standalone dialog renders");
+        assert!(dialog_surface.width_px() > 0 && dialog_surface.height_px() > 0);
+        assert!(app.assert_damage_matches_full().is_ok());
+
+        // Clicking Background while modal dialog is active must be blocked.
+        let bg_rect = app.find_by_label("Background").expect("bg exists").rect;
+        app.click_at(bg_rect.center().x, bg_rect.center().y);
+        app.step();
+        assert_eq!(
+            app.app().bg_clicks,
+            0,
+            "modal dialog must block clicks to background controls"
+        );
+
+        // Tab cycles strictly among modal dialog controls (Cancel <-> Confirm).
+        let cancel_id = app.find_by_label("Cancel").expect("cancel").id;
+        let confirm_id = app.find_by_label("Confirm").expect("confirm").id;
+        app.press_key(key::KEY_TAB, Modifiers::NONE);
+        assert_eq!(app.focused_id(), Some(cancel_id));
+        app.press_key(key::KEY_TAB, Modifiers::NONE);
+        assert_eq!(app.focused_id(), Some(confirm_id));
+        app.press_key(key::KEY_TAB, Modifiers::NONE);
+        assert_eq!(app.focused_id(), Some(cancel_id));
+
+        // Confirm closes dialog and restores interaction with Background.
+        app.click_label("Confirm").expect("confirm button");
+        app.step();
+        assert_eq!(app.app().dialog_confirmed, 1);
+        assert!(app.overlays().is_empty());
+        assert!(app.assert_damage_matches_full().is_ok());
+
+        app.click_label("Background").expect("bg clickable again");
+        app.step();
+        assert_eq!(app.app().bg_clicks, 1);
     }
 }

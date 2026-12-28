@@ -329,6 +329,8 @@ pub struct InputState {
     pub clipboard_received: Option<String>,
     /// True if the window manager requested closing this window.
     pub close_requested: bool,
+    /// True if a compositor popup dismissal occurred during this frame.
+    pub popup_dismissed: bool,
     /// Monotonic time elapsed since the session started.
     pub elapsed: Duration,
     /// Time elapsed since the previous frame.
@@ -345,6 +347,7 @@ impl Default for InputState {
             window_focused: true,
             clipboard_received: None,
             close_requested: false,
+            popup_dismissed: false,
             elapsed: Duration::ZERO,
             dt: Duration::ZERO,
         }
@@ -363,6 +366,7 @@ impl InputState {
         self.text.clear();
         self.clipboard_received = None;
         self.close_requested = false;
+        self.popup_dismissed = false;
         self.dt = Duration::ZERO;
     }
 
@@ -433,14 +437,14 @@ impl InputState {
             UiEvent::CloseRequested => {
                 self.close_requested = true;
             }
+            UiEvent::PopupDismissed => {
+                self.popup_dismissed = true;
+            }
             UiEvent::Tick(dt) => {
                 self.dt = self.dt.saturating_add(dt);
                 self.elapsed = self.elapsed.saturating_add(dt);
             }
-            UiEvent::Configure { .. }
-            | UiEvent::AppearanceChanged(_)
-            | UiEvent::PopupDismissed
-            | UiEvent::Wake => {}
+            UiEvent::Configure { .. } | UiEvent::AppearanceChanged(_) | UiEvent::Wake => {}
         }
     }
 

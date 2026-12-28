@@ -1,27 +1,31 @@
 //! Headless offscreen test harness for `fe-ui` and Ferrite GUI applications.
 //!
-//! Renders any [`App`] without a compositor into an offscreen pixel surface at
+//! Renders any [`App`] without a compositor into offscreen pixel surfaces at
 //! a chosen logical size, display scale, and [`Theme`]. Supports scripted input
 //! simulation (pointer moves, clicks by coordinate or label, drags, scrolling,
-//! typing, key presses, shortcuts, theme/scale changes), widget snapshot
-//! queries, damage verification, and PNG export via `fe-image`.
+//! typing, key presses, shortcuts, theme/scale changes, multi-window switching,
+//! and popup dismissal), widget snapshot queries, standalone overlay rendering,
+//! damage verification, and PNG export via `fe-image`.
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
 use fe_display::keyboard::{Shortcut, ShortcutKey};
-use fe_display::{KeyAction, Modifiers, PointerShape};
+use fe_display::{KeyAction, Modifiers, PointerShape, WindowId};
 use fe_font::{FontSet, GlyphCache};
 use fe_gfx::{Point, RectF, Region, ShadowCache, Surface};
 use fe_image::{Image, PngCompression, encode_png};
 use fe_theme::{Accent, DEFAULT_FONT_SIZE, Theme, ThemeId};
 use fe_ulib::{Errno, fs};
 
-use crate::app::{App, WindowCommand, load_system_fonts};
-use crate::context::{StateStore, ThemeContext, Ui, WidgetRecord};
+use crate::app::{
+    App, PRIMARY_WINDOW, WindowCommand, WindowOptions, load_system_fonts, primary_window_key,
+};
+use crate::context::{OverlayLayer, StateStore, ThemeContext, Ui, WidgetRecord};
 use crate::event::{InputState, KeyEvent, PointerButton, ScrollDelta, UiEvent};
 use crate::geom::{Size, round_f32};
 use crate::id::Id;
@@ -35,6 +39,12 @@ pub type WidgetSnapshot = WidgetRecord;
 pub enum TestError {
     /// No recorded widget matched the requested label.
     WidgetNotFound(String),
+    /// No open window matched the requested [`WindowId`].
+    WindowNotFound(WindowId),
+    /// No open window matched the requested application key [`Id`].
+    WindowKeyNotFound(Id),
+    /// No active popup or dialog overlay matched the requested [`Id`].
+    OverlayNotFound(Id),
     /// Image conversion or PNG encoding failed.
     Image(fe_image::Error),
     /// Writing a PNG file to disk failed.
@@ -58,6 +68,9 @@ impl fmt::Display for TestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TestError::WidgetNotFound(label) => write!(f, "widget not found: {label}"),
+            TestError::WindowNotFound(id) => write!(f, "window not found: {id}"),
+            TestError::WindowKeyNotFound(key) => write!(f, "window key not found: {key}"),
+            TestError::OverlayNotFound(id) => write!(f, "overlay not found: {id}"),
             TestError::Image(err) => write!(f, "image error: {err}"),
             TestError::Io(err) => write!(f, "io error: {err}"),
             TestError::InvalidSize => f.write_str("invalid test surface size"),
@@ -308,6 +321,10 @@ pub enum TestStep {
     SetTheme(Box<Theme>),
     /// Switch the display scale factor.
     SetScale(f32),
+    /// Switch active input target to the open window with the given application key.
+    FocusWindow(Id),
+    /// Deliver a compositor popup dismissal event to the active window.
+    DismissPopup,
     /// Run one idle frame update.
     Step,
 }
@@ -408,6 +425,18 @@ impl InputScript {
         self
     }
 
+    /// Appends a focus switch to the open window identified by `key`.
+    pub fn focus_window_by_key(mut self, key: Id) -> InputScript {
+        self.steps.push(TestStep::FocusWindow(key));
+        self
+    }
+
+    /// Appends a popup dismissal step.
+    pub fn dismiss_popup(mut self) -> InputScript {
+        self.steps.push(TestStep::DismissPopup);
+        self
+    }
+
     /// Appends an idle frame update.
     pub fn step(mut self) -> InputScript {
         self.steps.push(TestStep::Step);
@@ -420,28 +449,60 @@ impl InputScript {
     }
 }
 
-/// Headless driver that runs an [`App`] against an offscreen [`TestSurface`].
-pub struct TestApp<A: App> {
-    app: A,
+struct TestWindow {
+    id: WindowId,
+    key: Id,
+    title: String,
     surface: TestSurface,
-    theme_ctx: ThemeContext,
     state: StateStore,
     input: InputState,
     paint: PaintList,
     damage: DamageTracker,
     last_damage: Region,
-    fonts: FontSet,
-    glyphs: GlyphCache,
-    shadows: ShadowCache,
     widgets: Vec<WidgetSnapshot>,
     commands: Vec<WindowCommand>,
+    overlays: Vec<OverlayLayer>,
     repaint_after: Option<Duration>,
     pointer_shape: PointerShape,
     frame_count: u64,
 }
 
+impl TestWindow {
+    fn new(id: WindowId, key: Id, title: String, surface: TestSurface) -> TestWindow {
+        TestWindow {
+            id,
+            key,
+            title,
+            surface,
+            state: StateStore::new(),
+            input: InputState::default(),
+            paint: PaintList::new(),
+            damage: DamageTracker::new(),
+            last_damage: Region::new(),
+            widgets: Vec::new(),
+            commands: Vec::new(),
+            overlays: Vec::new(),
+            repaint_after: None,
+            pointer_shape: PointerShape::Arrow,
+            frame_count: 0,
+        }
+    }
+}
+
+/// Headless driver that runs an [`App`] against offscreen [`TestSurface`] windows.
+pub struct TestApp<A: App> {
+    app: A,
+    windows: Vec<TestWindow>,
+    active_window: WindowId,
+    next_window_id: WindowId,
+    theme_ctx: ThemeContext,
+    fonts: FontSet,
+    glyphs: GlyphCache,
+    shadows: ShadowCache,
+}
+
 impl<A: App> TestApp<A> {
-    /// Creates a headless test driver and immediately renders the initial frame.
+    /// Creates a headless test driver and immediately renders the initial primary window frame.
     pub fn new(app: A, config: TestConfig) -> Result<TestApp<A>, TestError> {
         let logical = Size::new(config.width, config.height);
         let surface = TestSurface::new(logical, config.scale)?;
@@ -449,25 +510,23 @@ impl<A: App> TestApp<A> {
         theme_ctx.reduce_motion = config.reduce_motion;
         let fonts = config.fonts.unwrap_or_else(load_system_fonts);
 
+        let primary = TestWindow::new(
+            PRIMARY_WINDOW,
+            primary_window_key(),
+            String::from("Ferrite"),
+            surface,
+        );
         let mut harness = TestApp {
             app,
-            surface,
+            windows: vec![primary],
+            active_window: PRIMARY_WINDOW,
+            next_window_id: PRIMARY_WINDOW + 1,
             theme_ctx,
-            state: StateStore::new(),
-            input: InputState::default(),
-            paint: PaintList::new(),
-            damage: DamageTracker::new(),
-            last_damage: Region::new(),
             fonts,
             glyphs: GlyphCache::default(),
             shadows: ShadowCache::new(),
-            widgets: Vec::new(),
-            commands: Vec::new(),
-            repaint_after: None,
-            pointer_shape: PointerShape::Arrow,
-            frame_count: 0,
         };
-        harness.run_frame(true);
+        harness.run_frame_for(PRIMARY_WINDOW, true);
         Ok(harness)
     }
 
@@ -481,9 +540,88 @@ impl<A: App> TestApp<A> {
         &mut self.app
     }
 
-    /// Current offscreen surface.
+    /// Active window identifier targeted by input and query helpers.
+    pub fn active_window_id(&self) -> WindowId {
+        self.active_window
+    }
+
+    /// Active window application key targeted by input and query helpers.
+    pub fn active_window_key(&self) -> Id {
+        self.active_win().key
+    }
+
+    /// Returns the identifiers of all currently open windows.
+    pub fn window_ids(&self) -> Vec<WindowId> {
+        self.windows.iter().map(|w| w.id).collect()
+    }
+
+    /// Returns the application keys of all currently open windows.
+    pub fn window_keys(&self) -> Vec<Id> {
+        self.windows.iter().map(|w| w.key).collect()
+    }
+
+    /// Number of currently open windows (including the primary window).
+    pub fn window_count(&self) -> usize {
+        self.windows.len()
+    }
+
+    /// Looks up the open [`WindowId`] for a secondary or primary window `key`.
+    pub fn window_id_for_key(&self, key: Id) -> Option<WindowId> {
+        self.windows.iter().find(|w| w.key == key).map(|w| w.id)
+    }
+
+    /// Returns the title of window `id`, if open.
+    pub fn window_title(&self, id: WindowId) -> Option<&str> {
+        self.find_win(id).map(|w| w.title.as_str())
+    }
+
+    /// Switches input and query helpers to an open window identified by `id`.
+    pub fn focus_window(&mut self, id: WindowId) -> Result<(), TestError> {
+        if !self.windows.iter().any(|w| w.id == id) {
+            return Err(TestError::WindowNotFound(id));
+        }
+        self.active_window = id;
+        for win in &mut self.windows {
+            win.input.window_focused = win.id == id;
+        }
+        Ok(())
+    }
+
+    /// Switches input and query helpers to an open window identified by application `key`.
+    pub fn focus_window_by_key(&mut self, key: Id) -> Result<(), TestError> {
+        let Some(id) = self.window_id_for_key(key) else {
+            return Err(TestError::WindowKeyNotFound(key));
+        };
+        self.focus_window(id)
+    }
+
+    /// Simulates a compositor close request for window `id`.
+    ///
+    /// Returns `Ok(true)` if the app permitted closing the window. Secondary windows are removed
+    /// immediately and [`App::on_window_closed`] is invoked.
+    pub fn close_window(&mut self, id: WindowId) -> Result<bool, TestError> {
+        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+            return Err(TestError::WindowNotFound(id));
+        };
+        let allowed = self.app.on_window_close_requested(id);
+        if allowed && id != PRIMARY_WINDOW {
+            let removed = self.windows.remove(pos);
+            self.app.on_window_closed(removed.id, removed.key);
+            if self.active_window == id {
+                self.active_window = PRIMARY_WINDOW;
+            }
+        }
+        Ok(allowed)
+    }
+
+    /// Current offscreen surface of the active window.
     pub fn surface(&self) -> &TestSurface {
-        &self.surface
+        &self.active_win().surface
+    }
+
+    /// Offscreen surface of a specific window `id`.
+    pub fn window_surface(&self, id: WindowId) -> Option<&TestSurface> {
+        self.find_win(id).map(|w| &w.surface)
     }
 
     /// Active theme context.
@@ -491,147 +629,235 @@ impl<A: App> TestApp<A> {
         &self.theme_ctx
     }
 
-    /// All widget snapshots recorded on the most recent frame.
+    /// All widget snapshots recorded on the active window's most recent frame.
     pub fn widgets(&self) -> &[WidgetSnapshot] {
-        &self.widgets
+        &self.active_win().widgets
     }
 
-    /// All non-empty widget labels recorded on the most recent frame in draw order.
+    /// All widget snapshots recorded for window `id` on its most recent frame.
+    pub fn window_widgets(&self, id: WindowId) -> Option<&[WidgetSnapshot]> {
+        self.find_win(id).map(|w| w.widgets.as_slice())
+    }
+
+    /// All non-empty widget labels recorded on the active window's most recent frame in draw order.
     pub fn labels(&self) -> Vec<&str> {
-        self.widgets
+        self.active_win()
+            .widgets
             .iter()
             .filter(|w| !w.label.is_empty())
             .map(|w| w.label.as_str())
             .collect()
     }
 
-    /// Finds the first recorded widget whose label matches `label` exactly.
+    /// All non-empty widget labels recorded for window `id` on its most recent frame.
+    pub fn window_labels(&self, id: WindowId) -> Option<Vec<&str>> {
+        self.find_win(id).map(|win| {
+            win.widgets
+                .iter()
+                .filter(|w| !w.label.is_empty())
+                .map(|w| w.label.as_str())
+                .collect()
+        })
+    }
+
+    /// Finds the topmost recorded widget on the active window whose label matches `label` exactly.
     pub fn find_by_label(&self, label: &str) -> Option<&WidgetSnapshot> {
-        self.widgets.iter().find(|w| w.label == label)
+        self.active_win()
+            .widgets
+            .iter()
+            .rev()
+            .find(|w| w.label == label)
     }
 
-    /// Finds every recorded widget whose label matches `label` exactly.
+    /// Finds every recorded widget on the active window whose label matches `label` exactly.
     pub fn find_all_by_label(&self, label: &str) -> Vec<&WidgetSnapshot> {
-        self.widgets.iter().filter(|w| w.label == label).collect()
+        self.active_win()
+            .widgets
+            .iter()
+            .filter(|w| w.label == label)
+            .collect()
     }
 
-    /// Returns the logical bounding rectangle of the first widget matching `label`.
+    /// Returns the logical bounding rectangle of the topmost widget matching `label`.
     pub fn widget_rect(&self, label: &str) -> Option<RectF> {
         self.find_by_label(label).map(|w| w.rect)
     }
 
-    /// Returns the currently focused widget identifier, if any.
+    /// Floating popup and dialog overlays emitted on the active window's most recent frame.
+    pub fn overlays(&self) -> &[OverlayLayer] {
+        &self.active_win().overlays
+    }
+
+    /// Floating popup and dialog overlays emitted on window `id`.
+    pub fn window_overlays(&self, id: WindowId) -> Option<&[OverlayLayer]> {
+        self.find_win(id).map(|w| w.overlays.as_slice())
+    }
+
+    /// Finds an active popup or dialog overlay by `id` on the active window.
+    pub fn find_overlay(&self, id: Id) -> Option<&OverlayLayer> {
+        self.active_win().overlays.iter().find(|o| o.id() == id)
+    }
+
+    /// Returns non-empty widget labels inside overlay `id` on the active window.
+    pub fn overlay_labels(&self, id: Id) -> Option<Vec<&str>> {
+        self.find_overlay(id).map(|ov| {
+            ov.widgets
+                .iter()
+                .filter(|w| !w.label.is_empty())
+                .map(|w| w.label.as_str())
+                .collect()
+        })
+    }
+
+    /// Renders overlay `id` independently into a standalone offscreen [`TestSurface`] at `(0, 0)`.
+    pub fn render_overlay(&mut self, id: Id) -> Result<TestSurface, TestError> {
+        let layer = self
+            .find_overlay(id)
+            .cloned()
+            .ok_or(TestError::OverlayNotFound(id))?;
+        let bg = if layer.is_popup() {
+            self.theme_ctx.colors().surface2
+        } else {
+            self.theme_ctx.colors().surface
+        };
+        let local_paint = layer.local_paint_list(bg);
+        let mut surface =
+            TestSurface::new(Size::new(layer.rect.w, layer.rect.h), self.theme_ctx.scale)?;
+        render_paint_list(
+            &local_paint,
+            surface.surface_mut(),
+            self.theme_ctx.scale,
+            None,
+            &self.fonts,
+            &mut self.glyphs,
+            &mut self.shadows,
+        );
+        Ok(surface)
+    }
+
+    /// Returns the currently focused widget identifier on the active window, if any.
     pub fn focused_id(&self) -> Option<Id> {
-        self.state.focused()
+        self.active_win().state.focused()
     }
 
-    /// Device-pixel damage region redrawn during the last frame.
+    /// Device-pixel damage region redrawn during the active window's last frame.
     pub fn last_damage(&self) -> &Region {
-        &self.last_damage
+        &self.active_win().last_damage
     }
 
-    /// Window commands emitted during the most recent frame.
+    /// Window commands emitted during the active window's most recent frame.
     pub fn last_commands(&self) -> &[WindowCommand] {
-        &self.commands
+        &self.active_win().commands
     }
 
-    /// Repaint timer requested by the app during the most recent frame.
+    /// Repaint timer requested during the active window's most recent frame.
     pub fn repaint_after(&self) -> Option<Duration> {
-        self.repaint_after
+        self.active_win().repaint_after
     }
 
-    /// Pointer shape requested during the most recent frame.
+    /// Pointer shape requested during the active window's most recent frame.
     pub fn pointer_shape(&self) -> PointerShape {
-        self.pointer_shape
+        self.active_win().pointer_shape
     }
 
-    /// Total frames rendered since construction.
+    /// Total frames rendered on the active window since construction.
     pub fn frame_count(&self) -> u64 {
-        self.frame_count
+        self.active_win().frame_count
     }
 
-    /// Runs one idle update frame with incremental damage rendering.
+    /// Runs one idle update frame on the active window with incremental damage rendering.
     pub fn step(&mut self) {
-        self.input.begin_frame();
-        self.run_frame(false);
+        let id = self.active_window;
+        self.active_win_mut().input.begin_frame();
+        self.run_frame_for(id, false);
     }
 
-    /// Forces a full redraw of the offscreen surface on a new frame.
+    /// Forces a full redraw of the active window's offscreen surface on a new frame.
     pub fn render_full(&mut self) {
-        self.input.begin_frame();
-        self.run_frame(true);
+        let id = self.active_window;
+        self.active_win_mut().input.begin_frame();
+        self.run_frame_for(id, true);
     }
 
-    /// Delivers a single [`UiEvent`] and executes one frame update.
+    /// Delivers a single [`UiEvent`] to the active window and executes one frame update.
     pub fn send_event(&mut self, event: UiEvent) {
-        self.input.begin_frame();
-        self.app.on_event(&event);
-        self.input.apply_event(event);
-        self.run_frame(false);
+        let id = self.active_window;
+        self.active_win_mut().input.begin_frame();
+        self.app.on_window_event(id, &event);
+        self.active_win_mut().input.apply_event(event);
+        self.run_frame_for(id, false);
     }
 
-    /// Moves the pointer to logical coordinates `(x, y)` and updates.
+    /// Delivers a compositor popup dismissal event to the active window.
+    pub fn dismiss_popup(&mut self) {
+        self.send_event(UiEvent::PopupDismissed);
+    }
+
+    /// Moves the pointer to logical coordinates `(x, y)` on the active window and updates.
     pub fn move_to(&mut self, x: f32, y: f32) {
         self.send_event(UiEvent::PointerMove {
             pos: Point::new(x, y),
         });
     }
 
-    /// Presses a pointer button at logical `(x, y)` and updates.
+    /// Presses a pointer button at logical `(x, y)` on the active window and updates.
     pub fn mouse_down(&mut self, x: f32, y: f32, button: PointerButton) {
+        let modifiers = self.active_win().input.modifiers;
         self.send_event(UiEvent::PointerButton {
             pos: Point::new(x, y),
             button,
             pressed: true,
             clicks: 1,
-            modifiers: self.input.modifiers,
+            modifiers,
         });
     }
 
-    /// Releases a pointer button at logical `(x, y)` and updates.
+    /// Releases a pointer button at logical `(x, y)` on the active window and updates.
     pub fn mouse_up(&mut self, x: f32, y: f32, button: PointerButton) {
+        let modifiers = self.active_win().input.modifiers;
         self.send_event(UiEvent::PointerButton {
             pos: Point::new(x, y),
             button,
             pressed: false,
             clicks: 1,
-            modifiers: self.input.modifiers,
+            modifiers,
         });
     }
 
-    /// Performs a primary button press and release at logical `(x, y)`.
+    /// Performs a primary button press and release at logical `(x, y)` on the active window.
     pub fn click_at(&mut self, x: f32, y: f32) {
         self.mouse_down(x, y, PointerButton::Primary);
         self.mouse_up(x, y, PointerButton::Primary);
     }
 
-    /// Performs a double primary click at logical `(x, y)`.
+    /// Performs a double primary click at logical `(x, y)` on the active window.
     pub fn double_click_at(&mut self, x: f32, y: f32) {
         self.click_at(x, y);
         let pos = Point::new(x, y);
+        let modifiers = self.active_win().input.modifiers;
         self.send_event(UiEvent::PointerButton {
             pos,
             button: PointerButton::Primary,
             pressed: true,
             clicks: 2,
-            modifiers: self.input.modifiers,
+            modifiers,
         });
         self.send_event(UiEvent::PointerButton {
             pos,
             button: PointerButton::Primary,
             pressed: false,
             clicks: 2,
-            modifiers: self.input.modifiers,
+            modifiers,
         });
     }
 
-    /// Performs a secondary (right) click at logical `(x, y)`.
+    /// Performs a secondary (right) click at logical `(x, y)` on the active window.
     pub fn right_click_at(&mut self, x: f32, y: f32) {
         self.mouse_down(x, y, PointerButton::Secondary);
         self.mouse_up(x, y, PointerButton::Secondary);
     }
 
-    /// Looks up the first widget matching `label` and clicks its logical center.
+    /// Looks up the topmost widget matching `label` on the active window and clicks its logical center.
     pub fn click_label(&mut self, label: &str) -> Result<(), TestError> {
         let Some(widget) = self.find_by_label(label) else {
             return Err(TestError::WidgetNotFound(label.to_string()));
@@ -641,7 +867,7 @@ impl<A: App> TestApp<A> {
         Ok(())
     }
 
-    /// Drags with the primary button from `from` to `to`.
+    /// Drags with the primary button from `from` to `to` on the active window.
     pub fn drag(&mut self, from: Point, to: Point) {
         self.mouse_down(from.x, from.y, PointerButton::Primary);
         self.move_to(to.x, to.y);
@@ -650,23 +876,25 @@ impl<A: App> TestApp<A> {
 
     /// Emits a logical scroll delta at the current pointer position (or window center).
     pub fn scroll(&mut self, dx: f32, dy: f32) {
-        let pos = self.input.pointer.pos.unwrap_or_else(|| {
-            let s = self.surface.logical_size();
+        let win = self.active_win();
+        let pos = win.input.pointer.pos.unwrap_or_else(|| {
+            let s = win.surface.logical_size();
             Point::new(s.w * 0.5, s.h * 0.5)
         });
+        let modifiers = win.input.modifiers;
         self.send_event(UiEvent::Scroll {
             pos,
             delta: ScrollDelta { x: dx, y: dy },
-            modifiers: self.input.modifiers,
+            modifiers,
         });
     }
 
-    /// Types UTF-8 text into the currently focused widget.
+    /// Types UTF-8 text into the currently focused widget on the active window.
     pub fn type_text(&mut self, text: &str) {
         self.send_event(UiEvent::Text(text.to_string()));
     }
 
-    /// Presses and releases a key code with explicit modifiers.
+    /// Presses and releases a key code with explicit modifiers on the active window.
     pub fn press_key(&mut self, code: u16, modifiers: Modifiers) {
         self.send_event(UiEvent::Key(KeyEvent {
             code,
@@ -714,33 +942,52 @@ impl<A: App> TestApp<A> {
         self.send_event(UiEvent::Tick(dt));
     }
 
-    /// Resizes the offscreen surface and renders a fresh frame.
+    /// Resizes the active window's offscreen surface and renders a fresh frame.
     pub fn resize(&mut self, width: f32, height: f32) -> Result<(), TestError> {
+        let id = self.active_window;
         let next = TestSurface::new(Size::new(width, height), self.theme_ctx.scale)?;
-        self.surface = next;
-        self.damage.invalidate();
-        self.input.begin_frame();
-        self.run_frame(true);
+        let win = self.active_win_mut();
+        win.surface = next;
+        win.damage.invalidate();
+        win.input.begin_frame();
+        self.run_frame_for(id, true);
         Ok(())
     }
 
-    /// Switches the active [`Theme`] immediately and renders a fresh frame.
+    /// Switches the active [`Theme`] immediately and renders fresh frames across all open windows.
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme_ctx.theme = theme;
-        self.damage.invalidate();
-        self.input.begin_frame();
-        self.run_frame(true);
+        let ids: Vec<WindowId> = self.windows.iter().map(|w| w.id).collect();
+        for id in ids {
+            if let Some(win) = self.find_win_mut(id) {
+                win.damage.invalidate();
+                win.input.begin_frame();
+            }
+            self.run_frame_for(id, true);
+        }
     }
 
-    /// Switches the display scale factor, reallocates the surface, and renders a fresh frame.
+    /// Switches the display scale factor, reallocates all open window surfaces, and renders fresh frames.
     pub fn set_scale(&mut self, scale: f32) -> Result<(), TestError> {
-        let logical = self.surface.logical_size();
-        let next = TestSurface::new(logical, scale)?;
-        self.theme_ctx.scale = next.scale();
-        self.surface = next;
-        self.damage.invalidate();
-        self.input.begin_frame();
-        self.run_frame(true);
+        let mut next_surfaces = Vec::with_capacity(self.windows.len());
+        for win in &self.windows {
+            let logical = win.surface.logical_size();
+            next_surfaces.push((win.id, TestSurface::new(logical, scale)?));
+        }
+        if let Some((_, first)) = next_surfaces.first() {
+            self.theme_ctx.scale = first.scale();
+        }
+        let ids: Vec<WindowId> = next_surfaces.iter().map(|(id, _)| *id).collect();
+        for (id, surface) in next_surfaces {
+            if let Some(win) = self.find_win_mut(id) {
+                win.surface = surface;
+                win.damage.invalidate();
+                win.input.begin_frame();
+            }
+        }
+        for id in ids {
+            self.run_frame_for(id, true);
+        }
         Ok(())
     }
 
@@ -762,29 +1009,40 @@ impl<A: App> TestApp<A> {
                 TestStep::Resize(w, h) => self.resize(*w, *h)?,
                 TestStep::SetTheme(theme) => self.set_theme(**theme),
                 TestStep::SetScale(scale) => self.set_scale(*scale)?,
+                TestStep::FocusWindow(key) => self.focus_window_by_key(*key)?,
+                TestStep::DismissPopup => self.dismiss_popup(),
                 TestStep::Step => self.step(),
             }
         }
         Ok(())
     }
 
-    /// Encodes the current offscreen surface as PNG bytes.
+    /// Encodes the active window's offscreen surface as PNG bytes.
     pub fn encode_png(&self) -> Result<Vec<u8>, TestError> {
-        self.surface.encode_png()
+        self.surface().encode_png()
     }
 
-    /// Writes the current offscreen surface as a PNG file to `path`.
+    /// Writes the active window's offscreen surface as a PNG file to `path`.
     pub fn save_png(&self, path: &str) -> Result<(), TestError> {
-        self.surface.save_png(path)
+        self.surface().save_png(path)
     }
 
-    /// Verifies that the incrementally drawn offscreen pixels equal a full redraw of the same frame.
+    /// Verifies that the active window's incrementally drawn pixels equal a full redraw of the same frame.
     pub fn assert_damage_matches_full(&mut self) -> Result<(), TestError> {
-        let w = self.surface.width_px();
-        let h = self.surface.height_px();
+        let id = self.active_window;
+        self.assert_window_damage_matches_full(id)
+    }
+
+    /// Verifies that window `id`'s incrementally drawn pixels equal a full redraw of the same frame.
+    pub fn assert_window_damage_matches_full(&mut self, id: WindowId) -> Result<(), TestError> {
+        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+            return Err(TestError::WindowNotFound(id));
+        };
+        let w = self.windows[pos].surface.width_px();
+        let h = self.windows[pos].surface.height_px();
         let mut full = Surface::try_new(w, h).ok_or(TestError::InvalidSize)?;
         render_paint_list(
-            &self.paint,
+            &self.windows[pos].paint,
             &mut full,
             self.theme_ctx.scale,
             None,
@@ -792,7 +1050,7 @@ impl<A: App> TestApp<A> {
             &mut self.glyphs,
             &mut self.shadows,
         );
-        let inc = self.surface.pixels();
+        let inc = self.windows[pos].surface.pixels();
         let ref_px = full.pixels();
         for (i, (&a, &b)) in inc.iter().zip(ref_px.iter()).enumerate() {
             if a != b {
@@ -806,41 +1064,155 @@ impl<A: App> TestApp<A> {
         Ok(())
     }
 
-    fn run_frame(&mut self, force_full: bool) {
-        let logical = self.surface.logical_size();
-        let mut ui = Ui::new(
-            logical,
-            &self.theme_ctx,
-            &self.input,
-            &mut self.state,
-            &mut self.paint,
-            &self.fonts,
-            &mut self.widgets,
-        );
-        self.app.update(&mut ui);
-        let (repaint_after, pointer_shape, commands) = ui.finish();
-        self.repaint_after = repaint_after;
-        self.pointer_shape = pointer_shape;
-        self.commands = commands;
-
-        let w = self.surface.width_px();
-        let h = self.surface.height_px();
-        let damage = self
-            .damage
-            .diff(&self.paint, w, h, self.theme_ctx.scale, force_full);
-        if force_full || !damage.is_empty() {
-            let opt = if force_full { None } else { Some(&damage) };
-            render_paint_list(
-                &self.paint,
-                self.surface.surface_mut(),
-                self.theme_ctx.scale,
-                opt,
-                &self.fonts,
-                &mut self.glyphs,
-                &mut self.shadows,
-            );
+    /// Verifies incremental damage rendering matches full rendering across every open window.
+    pub fn assert_all_windows_damage_matches_full(&mut self) -> Result<(), TestError> {
+        let ids: Vec<WindowId> = self.windows.iter().map(|w| w.id).collect();
+        for id in ids {
+            self.assert_window_damage_matches_full(id)?;
         }
-        self.last_damage = damage;
-        self.frame_count += 1;
+        Ok(())
+    }
+
+    fn find_win(&self, id: WindowId) -> Option<&TestWindow> {
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    fn find_win_mut(&mut self, id: WindowId) -> Option<&mut TestWindow> {
+        self.windows.iter_mut().find(|w| w.id == id)
+    }
+
+    fn active_win(&self) -> &TestWindow {
+        self.find_win(self.active_window)
+            .or_else(|| self.windows.first())
+            .expect("TestApp always retains primary window")
+    }
+
+    fn active_win_mut(&mut self) -> &mut TestWindow {
+        let id = self.active_window;
+        if let Some(pos) = self.windows.iter().position(|w| w.id == id) {
+            &mut self.windows[pos]
+        } else {
+            &mut self.windows[0]
+        }
+    }
+
+    fn run_frame_for(&mut self, id: WindowId, force_full: bool) {
+        let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
+            return;
+        };
+
+        let frame_out = {
+            let win = &mut self.windows[pos];
+            let logical = win.surface.logical_size();
+            let mut ui = Ui::new_for_window(
+                win.id,
+                win.key,
+                logical,
+                &self.theme_ctx,
+                &win.input,
+                &mut win.state,
+                &mut win.paint,
+                &self.fonts,
+                &mut win.widgets,
+            );
+            self.app.update_window(win.id, &mut ui);
+            let out = ui.finish_frame();
+
+            let w = win.surface.width_px();
+            let h = win.surface.height_px();
+            let damage = win
+                .damage
+                .diff(&win.paint, w, h, self.theme_ctx.scale, force_full);
+            if force_full || !damage.is_empty() {
+                let opt = if force_full { None } else { Some(&damage) };
+                render_paint_list(
+                    &win.paint,
+                    win.surface.surface_mut(),
+                    self.theme_ctx.scale,
+                    opt,
+                    &self.fonts,
+                    &mut self.glyphs,
+                    &mut self.shadows,
+                );
+            }
+            win.last_damage = damage;
+            win.repaint_after = out.repaint_after;
+            win.pointer_shape = out.pointer_shape;
+            win.overlays = out.overlays.clone();
+            win.commands = out.commands.clone();
+            win.frame_count += 1;
+            out
+        };
+
+        let mut newly_opened: Vec<WindowId> = Vec::new();
+        let mut close_self = false;
+        let mut close_keys: Vec<Id> = Vec::new();
+
+        for cmd in frame_out.commands {
+            match cmd {
+                WindowCommand::SetTitle(title) => {
+                    if let Some(win) = self.find_win_mut(id) {
+                        win.title = title;
+                    }
+                }
+                WindowCommand::OpenWindow { key, options } => {
+                    if let Some(new_id) = self.open_secondary_window(key, *options) {
+                        newly_opened.push(new_id);
+                    }
+                }
+                WindowCommand::CloseWindow(key) => {
+                    close_keys.push(key);
+                }
+                WindowCommand::Close => {
+                    close_self = true;
+                }
+                WindowCommand::SetPointer(_)
+                | WindowCommand::SetClipboard(_)
+                | WindowCommand::RequestClipboard
+                | WindowCommand::SetState(_)
+                | WindowCommand::Notify(_)
+                | WindowCommand::OpenPopup(_)
+                | WindowCommand::OpenDialog(_) => {}
+            }
+        }
+
+        for new_id in newly_opened {
+            self.run_frame_for(new_id, true);
+        }
+
+        if close_self && id != PRIMARY_WINDOW {
+            self.remove_secondary_window_by_id(id);
+        }
+        for key in close_keys {
+            if let Some(target_id) = self.window_id_for_key(key)
+                && target_id != PRIMARY_WINDOW
+            {
+                self.remove_secondary_window_by_id(target_id);
+            }
+        }
+    }
+
+    fn open_secondary_window(&mut self, key: Id, options: WindowOptions) -> Option<WindowId> {
+        if self.windows.iter().any(|w| w.key == key) {
+            return None;
+        }
+        let size = Size::new(options.size.w.max(1.0), options.size.h.max(1.0));
+        let surface = TestSurface::new(size, self.theme_ctx.scale).ok()?;
+        let new_id = self.next_window_id;
+        self.next_window_id += 1;
+        self.windows
+            .push(TestWindow::new(new_id, key, options.title, surface));
+        self.app.on_window_opened(new_id, key);
+        Some(new_id)
+    }
+
+    fn remove_secondary_window_by_id(&mut self, id: WindowId) {
+        if let Some(pos) = self.windows.iter().position(|w| w.id == id) {
+            let removed = self.windows.remove(pos);
+            self.app.on_window_closed(removed.id, removed.key);
+            if self.active_window == id {
+                self.active_window = PRIMARY_WINDOW;
+            }
+        }
     }
 }

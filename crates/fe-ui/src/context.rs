@@ -9,14 +9,14 @@ use core::any::Any;
 use core::hash::Hash;
 use core::time::Duration;
 
-use fe_abi::input::{KEY_ENTER, KEY_SPACE, KEY_TAB};
-use fe_display::{Appearance, PointerShape};
+use fe_abi::input::{KEY_ENTER, KEY_ESC, KEY_SPACE, KEY_TAB};
+use fe_display::{Appearance, PointerShape, WindowId};
 use fe_font::{FontSet, LayoutOptions, TextStyle, layout_text};
 use fe_gfx::{Color, Point, RectF};
 use fe_theme::{Colors, Fonts, Metrics, Shadows, Theme, scaled};
 use fe_util::config::Config;
 
-use crate::app::WindowCommand;
+use crate::app::{PRIMARY_WINDOW, WindowCommand, WindowOptions, primary_window_key};
 use crate::event::{InputState, PointerButton, Response};
 use crate::geom::{Direction, Edges, Length, Size, Vec2};
 use crate::id::Id;
@@ -210,6 +210,83 @@ pub struct DialogSpec {
     pub native_window: bool,
 }
 
+/// Kind of floating overlay recorded by [`Ui::popup`] or [`Ui::dialog`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum OverlayKind {
+    /// Anchored popup (menu, tooltip, dropdown, popover).
+    Popup(PopupSpec),
+    /// Modal or modeless dialog.
+    Dialog(DialogSpec),
+}
+
+/// Recorded floating overlay layer containing its own paint commands and widget tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlayLayer {
+    /// Popup or dialog descriptor.
+    pub kind: OverlayKind,
+    /// Bounding rectangle in parent-window logical coordinates.
+    pub rect: RectF,
+    /// Drawing commands in parent-window logical coordinates.
+    pub paint: PaintList,
+    /// Widgets recorded inside this overlay in parent-window logical coordinates.
+    pub widgets: Vec<WidgetRecord>,
+}
+
+impl OverlayLayer {
+    /// Stable identifier of this popup or dialog.
+    pub fn id(&self) -> Id {
+        match &self.kind {
+            OverlayKind::Popup(spec) => spec.id,
+            OverlayKind::Dialog(spec) => spec.id,
+        }
+    }
+
+    /// True if this overlay is a popup.
+    pub fn is_popup(&self) -> bool {
+        matches!(self.kind, OverlayKind::Popup(_))
+    }
+
+    /// True if this overlay is a dialog.
+    pub fn is_dialog(&self) -> bool {
+        matches!(self.kind, OverlayKind::Dialog(_))
+    }
+
+    /// True if this overlay is a modal dialog that blocks interaction with the parent window.
+    pub fn is_modal(&self) -> bool {
+        matches!(&self.kind, OverlayKind::Dialog(spec) if spec.modal)
+    }
+
+    /// True if the compositor runtime should back this overlay with a native child window.
+    pub fn is_native_window(&self) -> bool {
+        match &self.kind {
+            OverlayKind::Popup(_) => true,
+            OverlayKind::Dialog(spec) => spec.native_window,
+        }
+    }
+
+    /// Returns a standalone [`PaintList`] translated so `(self.rect.x, self.rect.y)` maps to `(0, 0)`.
+    pub fn local_paint_list(&self, clear_color: Color) -> PaintList {
+        let mut out = PaintList::new();
+        out.push(crate::paint::PaintCmd::Clear { color: clear_color });
+        let shifted = self.paint.translated(-self.rect.x, -self.rect.y);
+        out.extend_from_list(&shifted);
+        out
+    }
+}
+
+/// Complete output of a single [`Ui`] update pass returned by [`Ui::finish_frame`].
+#[derive(Clone, Debug)]
+pub struct FrameOutput {
+    /// Optional follow-up repaint delay requested during this frame.
+    pub repaint_after: Option<Duration>,
+    /// Pointer cursor shape requested for this frame.
+    pub pointer_shape: PointerShape,
+    /// Window-level commands queued during this frame.
+    pub commands: Vec<WindowCommand>,
+    /// Floating popup and dialog layers emitted during this frame in z-order.
+    pub overlays: Vec<OverlayLayer>,
+}
+
 /// Snapshot metadata recorded for each widget emitted during a frame.
 ///
 /// Consumed by [`crate::testing`] for label queries and coordinate assertions.
@@ -249,6 +326,8 @@ pub struct StateStore {
     keyboard_focus: bool,
     active_pointer: Option<Id>,
     tab_order: Vec<Id>,
+    prev_overlay_rects: Vec<(Id, RectF)>,
+    prev_modal_active: bool,
 }
 
 impl StateStore {
@@ -328,6 +407,43 @@ impl StateStore {
         self.tab_order.push(id);
     }
 
+    /// Clears the active tab order (used so modal dialogs capture keyboard focus cycling).
+    pub(crate) fn clear_tab_order(&mut self) {
+        self.tab_order.clear();
+    }
+
+    /// Stores the overlay geometry and modal status observed at the end of a frame.
+    pub(crate) fn set_overlay_state(
+        &mut self,
+        rects: Vec<(Id, RectF)>,
+        modal_active: bool,
+    ) -> bool {
+        let changed = self.prev_overlay_rects != rects || self.prev_modal_active != modal_active;
+        self.prev_overlay_rects = rects;
+        self.prev_modal_active = modal_active;
+        changed
+    }
+
+    /// Returns the previous-frame rectangle of overlay `id`, if it was open.
+    pub(crate) fn prev_overlay_rect(&self, id: Id) -> Option<RectF> {
+        self.prev_overlay_rects
+            .iter()
+            .find(|(oid, _)| *oid == id)
+            .map(|(_, r)| *r)
+    }
+
+    /// True if `point` falls inside any overlay rendered on the previous frame.
+    pub(crate) fn point_in_prev_overlay(&self, point: Point) -> bool {
+        self.prev_overlay_rects
+            .iter()
+            .any(|(_, r)| r.contains(point.x, point.y))
+    }
+
+    /// True if a modal dialog was active on the previous frame.
+    pub(crate) fn prev_modal_active(&self) -> bool {
+        self.prev_modal_active
+    }
+
     /// Cycles keyboard focus forward or backward across registered focusable widgets.
     pub(crate) fn cycle_focus(&mut self, backward: bool) {
         if self.tab_order.is_empty() {
@@ -363,6 +479,8 @@ impl StateStore {
 
 /// Immediate mode UI context passed into [`crate::App::update`].
 pub struct Ui<'a> {
+    window_id: WindowId,
+    window_key: Id,
     window_size: Size,
     theme_ctx: &'a ThemeContext,
     style: Style,
@@ -377,14 +495,43 @@ pub struct Ui<'a> {
     repaint_after: Option<Duration>,
     pointer_shape: PointerShape,
     commands: Vec<WindowCommand>,
+    overlays: Vec<OverlayLayer>,
+    overlay_depth: usize,
+    native_overlays: bool,
     registered_shortcuts: Vec<String>,
     tab_captured: bool,
 }
 
 impl<'a> Ui<'a> {
-    /// Creates a frame `Ui` targeting a logical window of `window_size`.
+    /// Creates a frame `Ui` targeting the primary logical window of `window_size`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        window_size: Size,
+        theme_ctx: &'a ThemeContext,
+        input: &'a InputState,
+        state: &'a mut StateStore,
+        paint: &'a mut PaintList,
+        fonts: &'a FontSet,
+        widgets: &'a mut Vec<WidgetRecord>,
+    ) -> Ui<'a> {
+        Ui::new_for_window(
+            PRIMARY_WINDOW,
+            primary_window_key(),
+            window_size,
+            theme_ctx,
+            input,
+            state,
+            paint,
+            fonts,
+            widgets,
+        )
+    }
+
+    /// Creates a frame `Ui` targeting a specific window identified by `window_id` and `window_key`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_window(
+        window_id: WindowId,
+        window_key: Id,
         window_size: Size,
         theme_ctx: &'a ThemeContext,
         input: &'a InputState,
@@ -404,6 +551,8 @@ impl<'a> Ui<'a> {
         let root_layout = StackLayout::column(theme_ctx.theme.metrics.space_2)
             .padding(Edges::all(theme_ctx.theme.metrics.space_4));
         Ui {
+            window_id,
+            window_key,
             window_size,
             theme_ctx,
             style,
@@ -413,18 +562,27 @@ impl<'a> Ui<'a> {
             fonts,
             layout_stack: vec![LayoutCursor::new(root_rect, root_layout)],
             clip_stack: vec![root_rect],
-            id_stack: vec![Id::new("root")],
+            id_stack: vec![window_key],
             widgets,
             repaint_after: None,
             pointer_shape: PointerShape::Arrow,
             commands: Vec::new(),
+            overlays: Vec::new(),
+            overlay_depth: 0,
+            native_overlays: false,
             registered_shortcuts: Vec::new(),
             tab_captured: false,
         }
     }
 
-    /// Finalizes frame-level keyboard navigation (Tab / Shift+Tab) and returns pending commands.
-    pub fn finish(mut self) -> (Option<Duration>, PointerShape, Vec<WindowCommand>) {
+    /// Configures whether native-window overlays (popups and `native_window: true` dialogs) are
+    /// omitted from the parent paint list because the runtime renders them in dedicated child windows.
+    pub fn set_native_overlays(&mut self, enabled: bool) {
+        self.native_overlays = enabled;
+    }
+
+    /// Finalizes frame-level keyboard navigation, composites inline overlays in z-order, and returns full [`FrameOutput`].
+    pub fn finish_frame(mut self) -> FrameOutput {
         if !self.tab_captured
             && self.input.key_pressed(KEY_TAB)
             && !self.input.modifiers.ctrl
@@ -437,7 +595,58 @@ impl<'a> Ui<'a> {
         if self.input.pointer.primary_released() {
             self.state.active_pointer = None;
         }
-        (self.repaint_after, self.pointer_shape, self.commands)
+
+        let overlay_rects: Vec<(Id, RectF)> = self
+            .overlays
+            .iter()
+            .map(|layer| (layer.id(), layer.rect))
+            .collect();
+        let any_modal = self.overlays.iter().any(OverlayLayer::is_modal);
+        if self.state.set_overlay_state(overlay_rects, any_modal) {
+            self.request_repaint();
+        }
+
+        let scrim_rect = RectF::new(0.0, 0.0, self.window_size.w, self.window_size.h);
+        for layer in &self.overlays {
+            if !self.native_overlays || !layer.is_native_window() {
+                if layer.is_modal() {
+                    self.paint.push(crate::paint::PaintCmd::FillRect {
+                        rect: scrim_rect,
+                        color: Color::rgba(15, 23, 42, 96),
+                    });
+                }
+                self.paint.extend_from_list(&layer.paint);
+            }
+            self.widgets.extend(layer.widgets.iter().cloned());
+        }
+
+        FrameOutput {
+            repaint_after: self.repaint_after,
+            pointer_shape: self.pointer_shape,
+            commands: self.commands,
+            overlays: self.overlays,
+        }
+    }
+
+    /// Finalizes frame-level keyboard navigation (Tab / Shift+Tab) and returns pending commands.
+    pub fn finish(self) -> (Option<Duration>, PointerShape, Vec<WindowCommand>) {
+        let out = self.finish_frame();
+        (out.repaint_after, out.pointer_shape, out.commands)
+    }
+
+    /// Compositor identifier of the window currently being drawn.
+    pub fn window_id(&self) -> WindowId {
+        self.window_id
+    }
+
+    /// Stable application key of the window currently being drawn.
+    pub fn window_key(&self) -> Id {
+        self.window_key
+    }
+
+    /// Returns true when the currently drawing window is the primary application window.
+    pub fn is_primary_window(&self) -> bool {
+        self.window_id == PRIMARY_WINDOW
     }
 
     /// Logical window dimensions.
@@ -1048,17 +1257,188 @@ impl<'a> Ui<'a> {
         self.commands.push(WindowCommand::RequestClipboard);
     }
 
-    /// Requests closing the active window.
+    /// Requests opening a secondary application window identified by `key`.
+    ///
+    /// Opening a key that is already open is idempotent. Secondary windows are drawn through
+    /// [`crate::App::update_window`] with [`Ui::window_key`] equal to `key`.
+    pub fn open_window(&mut self, key: Id, options: WindowOptions) {
+        self.commands.push(WindowCommand::OpenWindow {
+            key,
+            options: Box::new(options),
+        });
+    }
+
+    /// Requests closing the window currently being drawn.
     pub fn close_window(&mut self) {
         self.commands.push(WindowCommand::Close);
     }
 
-    /// Requests opening a popup window anchored at `spec.anchor`.
+    /// Requests closing a specific window identified by `key`.
+    pub fn close_window_by_key(&mut self, key: Id) {
+        self.commands.push(WindowCommand::CloseWindow(key));
+    }
+
+    /// Draws an immediate-mode floating popup anchored at `spec.anchor` with `content`.
+    ///
+    /// The popup is recorded as an [`OverlayLayer`] so the runtime can display it in a real
+    /// compositor popup window or composite it above the parent window in headless tests.
+    pub fn popup<R>(&mut self, spec: PopupSpec, content: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+        let metrics = *self.metrics();
+        let colors = *self.colors();
+        let shadow = self.theme().shadows.popup;
+        let rect = place_popup_rect(spec.anchor, spec.size, self.window_size, metrics.space_1);
+
+        let mut overlay_paint = PaintList::new();
+        let mut overlay_widgets = Vec::new();
+        core::mem::swap(self.paint, &mut overlay_paint);
+        core::mem::swap(self.widgets, &mut overlay_widgets);
+
+        {
+            let mut p = Painter::new(self.paint, rect);
+            p.shadow(rect, metrics.radius_window, shadow);
+            p.fill_round_rect(rect, metrics.radius_window, colors.surface2);
+            p.stroke_round_rect(
+                rect,
+                metrics.radius_window,
+                metrics.line,
+                colors.line_strong,
+            );
+        }
+
+        let inner = rect.inset(metrics.space_2);
+        let layout = StackLayout::column(metrics.space_1);
+        let popup_id = spec.id;
+        self.overlay_depth += 1;
+        let out = self.push_id(popup_id, |ui| {
+            ui.with_clip_rect(rect, |ui| {
+                ui.layout_stack.push(LayoutCursor::new(inner, layout));
+                let result = content(ui);
+                ui.layout_stack.pop();
+                result
+            })
+        });
+        self.overlay_depth -= 1;
+
+        core::mem::swap(self.paint, &mut overlay_paint);
+        core::mem::swap(self.widgets, &mut overlay_widgets);
+
+        self.overlays.push(OverlayLayer {
+            kind: OverlayKind::Popup(spec),
+            rect,
+            paint: overlay_paint,
+            widgets: overlay_widgets,
+        });
+        out
+    }
+
+    /// Draws an immediate-mode modal or modeless dialog centered over the parent window with `content`.
+    ///
+    /// When `spec.modal` is true, background pointer input is blocked and Tab focus cycling is
+    /// restricted to controls inside the dialog.
+    pub fn dialog<R>(&mut self, spec: DialogSpec, content: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+        let metrics = *self.metrics();
+        let colors = *self.colors();
+        let shadow = self.theme().shadows.dialog;
+        let title_style = self.fonts().strong;
+        let w = spec.size.w.max(120.0);
+        let h = spec.size.h.max(80.0);
+        let x = ((self.window_size.w - w) * 0.5).max(0.0);
+        let y = ((self.window_size.h - h) * 0.5).max(0.0);
+        let rect = RectF::new(x, y, w, h);
+
+        if spec.modal {
+            self.state.clear_tab_order();
+        }
+
+        let mut overlay_paint = PaintList::new();
+        let mut overlay_widgets = Vec::new();
+        core::mem::swap(self.paint, &mut overlay_paint);
+        core::mem::swap(self.widgets, &mut overlay_widgets);
+
+        let header_h = if spec.title.is_empty() {
+            0.0
+        } else {
+            metrics.title_height
+        };
+        {
+            let mut p = Painter::new(self.paint, rect);
+            p.shadow(rect, metrics.radius_window, shadow);
+            p.fill_round_rect(rect, metrics.radius_window, colors.surface);
+            p.stroke_round_rect(
+                rect,
+                metrics.radius_window,
+                metrics.line,
+                colors.line_strong,
+            );
+            if header_h > 0.0 {
+                p.text(
+                    Point::new(
+                        rect.x + metrics.space_4,
+                        rect.y + (header_h - title_style.size * 1.35) * 0.5,
+                    ),
+                    &spec.title,
+                    title_style,
+                );
+                p.hline(rect.x, rect.y + header_h, rect.w, colors.line);
+            }
+        }
+
+        let body = RectF::new(
+            rect.x + metrics.space_4,
+            rect.y + header_h + metrics.space_3,
+            (rect.w - metrics.space_4 * 2.0).max(0.0),
+            (rect.h - header_h - metrics.space_3 - metrics.space_4).max(0.0),
+        );
+        let layout = StackLayout::column(metrics.space_2);
+        let dialog_id = spec.id;
+        self.overlay_depth += 1;
+        let out = self.push_id(dialog_id, |ui| {
+            ui.with_clip_rect(rect, |ui| {
+                ui.layout_stack.push(LayoutCursor::new(body, layout));
+                let result = content(ui);
+                ui.layout_stack.pop();
+                result
+            })
+        });
+        self.overlay_depth -= 1;
+
+        core::mem::swap(self.paint, &mut overlay_paint);
+        core::mem::swap(self.widgets, &mut overlay_widgets);
+
+        self.overlays.push(OverlayLayer {
+            kind: OverlayKind::Dialog(spec),
+            rect,
+            paint: overlay_paint,
+            widgets: overlay_widgets,
+        });
+        out
+    }
+
+    /// Returns true if popup `id` should be dismissed this frame (compositor dismissal, Escape key,
+    /// or primary click outside the popup's previous-frame rectangle).
+    pub fn popup_dismissed(&self, id: Id) -> bool {
+        if self.input.popup_dismissed || self.input.key_pressed(KEY_ESC) {
+            return true;
+        }
+        if self.input.pointer.primary_pressed()
+            && let Some(prev_rect) = self.state.prev_overlay_rect(id)
+            && let Some(pos) = self.input.pointer.pos
+        {
+            return !prev_rect.contains(pos.x, pos.y);
+        }
+        false
+    }
+
+    /// Requests opening a popup window descriptor without inline content.
+    ///
+    /// Prefer [`Ui::popup`] when rendering immediate-mode popup content.
     pub fn open_popup(&mut self, spec: PopupSpec) {
         self.commands.push(WindowCommand::OpenPopup(spec));
     }
 
-    /// Requests opening a dialog window or modal overlay.
+    /// Requests opening a dialog window descriptor without inline content.
+    ///
+    /// Prefer [`Ui::dialog`] when rendering immediate-mode dialog content.
     pub fn open_dialog(&mut self, spec: DialogSpec) {
         self.commands.push(WindowCommand::OpenDialog(spec));
     }
@@ -1069,14 +1449,19 @@ impl<'a> Ui<'a> {
     }
 
     fn pointer_in_rect(&self, rect: RectF) -> bool {
+        let Some(pos) = self.input.pointer.pos else {
+            return false;
+        };
+        if self.overlay_depth == 0 {
+            if self.state.prev_modal_active() {
+                return false;
+            }
+            if self.state.point_in_prev_overlay(pos) {
+                return false;
+            }
+        }
         let hit = intersect_rectf(rect, self.clip_rect());
-        hit.w > 0.0
-            && hit.h > 0.0
-            && self
-                .input
-                .pointer
-                .pos
-                .is_some_and(|p| hit.contains(p.x, p.y))
+        hit.w > 0.0 && hit.h > 0.0 && hit.contains(pos.x, pos.y)
     }
 
     fn current_cursor(&self) -> &LayoutCursor {
@@ -1116,4 +1501,22 @@ fn intersect_rectf(a: RectF, b: RectF) -> RectF {
     } else {
         RectF::new(x0, y0, 0.0, 0.0)
     }
+}
+
+fn place_popup_rect(anchor: RectF, size: Size, window: Size, gap: f32) -> RectF {
+    let w = size.w.max(1.0);
+    let h = size.h.max(1.0);
+    let mut x = anchor.x;
+    if x + w > window.w {
+        x = (window.w - w).max(0.0);
+    }
+    let below_y = anchor.bottom() + gap;
+    let y = if below_y + h <= window.h {
+        below_y
+    } else if anchor.y - gap - h >= 0.0 {
+        anchor.y - gap - h
+    } else {
+        (window.h - h).max(0.0)
+    };
+    RectF::new(x.max(0.0), y.max(0.0), w, h)
 }

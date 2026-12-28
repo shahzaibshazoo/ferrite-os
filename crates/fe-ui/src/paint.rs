@@ -183,6 +183,160 @@ pub enum PaintCmd {
 }
 
 impl PaintCmd {
+    /// Returns a copy of this command shifted by `(dx, dy)` in logical pixels.
+    pub fn translated(&self, dx: f32, dy: f32) -> PaintCmd {
+        let shift_rect = |r: RectF| RectF::new(r.x + dx, r.y + dy, r.w, r.h);
+        let shift_pt = |pt: Point| Point::new(pt.x + dx, pt.y + dy);
+        match self {
+            PaintCmd::Clear { color } => PaintCmd::Clear { color: *color },
+            PaintCmd::PushClip { rect } => PaintCmd::PushClip {
+                rect: shift_rect(*rect),
+            },
+            PaintCmd::PopClip => PaintCmd::PopClip,
+            PaintCmd::FillRect { rect, color } => PaintCmd::FillRect {
+                rect: shift_rect(*rect),
+                color: *color,
+            },
+            PaintCmd::StrokeRect { rect, width, color } => PaintCmd::StrokeRect {
+                rect: shift_rect(*rect),
+                width: *width,
+                color: *color,
+            },
+            PaintCmd::FillRoundRect {
+                rect,
+                radius,
+                color,
+            } => PaintCmd::FillRoundRect {
+                rect: shift_rect(*rect),
+                radius: *radius,
+                color: *color,
+            },
+            PaintCmd::StrokeRoundRect {
+                rect,
+                radius,
+                width,
+                color,
+            } => PaintCmd::StrokeRoundRect {
+                rect: shift_rect(*rect),
+                radius: *radius,
+                width: *width,
+                color: *color,
+            },
+            PaintCmd::FillCircle {
+                center,
+                radius,
+                color,
+            } => PaintCmd::FillCircle {
+                center: shift_pt(*center),
+                radius: *radius,
+                color: *color,
+            },
+            PaintCmd::StrokeCircle {
+                center,
+                radius,
+                width,
+                color,
+            } => PaintCmd::StrokeCircle {
+                center: shift_pt(*center),
+                radius: *radius,
+                width: *width,
+                color: *color,
+            },
+            PaintCmd::HLine {
+                x,
+                y,
+                length,
+                color,
+            } => PaintCmd::HLine {
+                x: *x + dx,
+                y: *y + dy,
+                length: *length,
+                color: *color,
+            },
+            PaintCmd::VLine {
+                x,
+                y,
+                length,
+                color,
+            } => PaintCmd::VLine {
+                x: *x + dx,
+                y: *y + dy,
+                length: *length,
+                color: *color,
+            },
+            PaintCmd::Line {
+                from,
+                to,
+                width,
+                color,
+            } => PaintCmd::Line {
+                from: shift_pt(*from),
+                to: shift_pt(*to),
+                width: *width,
+                color: *color,
+            },
+            PaintCmd::Shadow {
+                rect,
+                radius,
+                shadow,
+            } => PaintCmd::Shadow {
+                rect: shift_rect(*rect),
+                radius: *radius,
+                shadow: *shadow,
+            },
+            PaintCmd::FocusRing {
+                rect,
+                radius,
+                width,
+                gap,
+                color,
+            } => PaintCmd::FocusRing {
+                rect: shift_rect(*rect),
+                radius: *radius,
+                width: *width,
+                gap: *gap,
+                color: *color,
+            },
+            PaintCmd::Text {
+                pos,
+                text,
+                style,
+                max_width,
+                ellipsis,
+                align,
+                wrap,
+            } => PaintCmd::Text {
+                pos: shift_pt(*pos),
+                text: text.clone(),
+                style: *style,
+                max_width: *max_width,
+                ellipsis: *ellipsis,
+                align: *align,
+                wrap: *wrap,
+            },
+            PaintCmd::Icon { name, rect, color } => PaintCmd::Icon {
+                name: name.clone(),
+                rect: shift_rect(*rect),
+                color: *color,
+            },
+            PaintCmd::AppIcon { name, rect } => PaintCmd::AppIcon {
+                name: name.clone(),
+                rect: shift_rect(*rect),
+            },
+            PaintCmd::Image {
+                rect,
+                width,
+                height,
+                pixels,
+            } => PaintCmd::Image {
+                rect: shift_rect(*rect),
+                width: *width,
+                height: *height,
+                pixels: Arc::clone(pixels),
+            },
+        }
+    }
+
     /// Conservative logical bounding box of this command for damage calculation.
     pub fn bounds(&self) -> Option<RectF> {
         match self {
@@ -375,6 +529,18 @@ impl PaintList {
     /// True when no commands are recorded.
     pub fn is_empty(&self) -> bool {
         self.cmds.is_empty()
+    }
+
+    /// Appends all commands from `other` in order.
+    pub fn extend_from_list(&mut self, other: &PaintList) {
+        self.cmds.extend(other.cmds.iter().cloned());
+    }
+
+    /// Returns a new command list with every command shifted by `(dx, dy)`.
+    pub fn translated(&self, dx: f32, dy: f32) -> PaintList {
+        PaintList {
+            cmds: self.cmds.iter().map(|c| c.translated(dx, dy)).collect(),
+        }
     }
 }
 
