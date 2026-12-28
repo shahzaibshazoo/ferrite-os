@@ -22,6 +22,7 @@ use core::ptr::null;
 use core::sync::atomic::{AtomicBool, Ordering};
 use queue::{List, Sorted};
 pub use thread::{Class, Thread, discard, for_each, new_id, new_user, spawn};
+pub(crate) use thread::{MAX_THREADS, ThreadSlot};
 use thread::{state, unregister};
 
 /// Kernel stacks are 32 KiB.

@@ -17,7 +17,7 @@ const MS: u64 = 1_000_000;
 
 pub fn run() {
     crate::panic::set_wait(0);
-    let tests: [(&str, fn()); 16] = [
+    let tests: [(&str, fn()); 20] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),
         ("device memory is aligned and uncached", device_memory),
@@ -34,6 +34,16 @@ pub fn run() {
         ("address spaces map, protect and copy", address_space),
         ("content survives a time without access", no_access),
         ("changes of the same addresses do not mix", layout_races),
+        ("tmpfs stops at the frame reserve", tmpfs_frame_reserve),
+        ("pipes respect the reserve and per-user limit", pipe_limits),
+        (
+            "process and thread slot limits hold under races",
+            slot_limits,
+        ),
+        (
+            "file read and write pass on errors and roll back",
+            file_read_write_errors,
+        ),
     ];
     let mut n = 0;
     // `selftest=lock` runs only the tests with this word in the name.
@@ -566,4 +576,309 @@ fn layout_races() {
     sched::sleep_ns(20 * MS);
     let after = frame::stats().1;
     assert!(after + 16 >= before, "{before} pages before, {after} after");
+}
+
+struct FrameHold(Vec<(u64, usize)>);
+
+impl Drop for FrameHold {
+    fn drop(&mut self) {
+        for &(phys, order) in &self.0 {
+            // SAFETY: every block came from frame::alloc with this order and is unused.
+            unsafe { frame::free(phys, order) };
+        }
+    }
+}
+
+/// Temporarily holds free frames down to `target_free` pages without touching the kernel reserve.
+fn drain_frames_to(target_free: usize) -> FrameHold {
+    let mut held = Vec::with_capacity(1024);
+    let mut order = frame::MAX_ORDER;
+    loop {
+        let free = frame::stats().1;
+        if free <= target_free {
+            break;
+        }
+        let step = 1usize << order;
+        if free - target_free >= step
+            && let Some(phys) = frame::alloc(order)
+        {
+            held.push((phys, order));
+            continue;
+        }
+        if order == 0 {
+            break;
+        }
+        order -= 1;
+    }
+    FrameHold(held)
+}
+
+/// Issue 1: TmpFs uses user frames and refuses writes before the 2048-page kernel reserve is touched.
+fn tmpfs_frame_reserve() {
+    use fe_hal::fs::NewNode;
+
+    const RESERVE: usize = 2048;
+    let fs = crate::file::tree::memory_fs(0o1777);
+    let root = fs.root();
+    let now = crate::time::realtime();
+    let info = NewNode {
+        mode: 0o600,
+        uid: 1000,
+        gid: 1000,
+        now,
+    };
+    let file = fs.create(root, "big", info).expect("create file");
+    let buf = alloc::vec![0x5Au8; 4 * PAGE_SIZE];
+    {
+        let _hold = drain_frames_to(RESERVE);
+        let res = fs.write(file, 0, &buf, now);
+        assert!(
+            matches!(res, Err(Errno::ENOSPC | Errno::ENOMEM)),
+            "tmpfs wrote into reserve: {res:?}"
+        );
+        let meta = fs.create(root, "meta", info);
+        assert!(
+            matches!(meta, Err(Errno::ENOSPC | Errno::ENOMEM)),
+            "tmpfs created metadata into reserve: {meta:?}"
+        );
+        assert!(
+            frame::stats().1 >= RESERVE,
+            "tmpfs drained reserve: {} pages left",
+            frame::stats().1
+        );
+    }
+    let n = fs.write(file, 0, &buf, now).expect("write after relief");
+    assert_eq!(n, buf.len());
+    fs.unlink(root, "big", now).expect("unlink");
+    drop(fs);
+}
+
+/// Issue 3: Pipe growth checks the frame reserve and enforces the per-user buffer byte quota.
+fn pipe_limits() {
+    use crate::file::pipe::{MAX_USER_BYTES, Pipe, user_bytes};
+
+    const RESERVE: usize = 2048;
+    let chunk = alloc::vec![0xA5u8; 64 << 10];
+    {
+        let p = Pipe::new_for(None);
+        let _hold = drain_frames_to(RESERVE + 4);
+        assert_eq!(p.write(&chunk, Sleep::NOT), Err(Errno::ENOMEM));
+        assert!(
+            frame::stats().1 >= RESERVE,
+            "pipe drained reserve: {} pages left",
+            frame::stats().1
+        );
+    }
+    // After releasing the hold, a kernel pipe writes cleanly.
+    let p = Pipe::new_for(None);
+    assert_eq!(p.write(&chunk, Sleep::NOT), Ok(chunk.len()));
+    drop(p);
+
+    // Per-user quota across many pipes.
+    let uid = 4242u32;
+    assert_eq!(user_bytes(uid), 0);
+    let max_pipes = MAX_USER_BYTES / chunk.len();
+    let mut pipes = Vec::with_capacity(max_pipes + 1);
+    for _ in 0..max_pipes {
+        let p = Pipe::new_for(Some(uid));
+        assert_eq!(p.write(&chunk, Sleep::NOT), Ok(chunk.len()));
+        pipes.push(p);
+    }
+    assert_eq!(user_bytes(uid), MAX_USER_BYTES);
+    let extra = Pipe::new_for(Some(uid));
+    assert_eq!(extra.write(&chunk[..4096], Sleep::NOT), Err(Errno::ENOMEM));
+    // Closing one reader frees its buffer immediately.
+    pipes[0].close_reader();
+    assert_eq!(user_bytes(uid), MAX_USER_BYTES - chunk.len());
+    assert_eq!(extra.write(&chunk, Sleep::NOT), Ok(chunk.len()));
+    assert_eq!(user_bytes(uid), MAX_USER_BYTES);
+    drop(extra);
+    drop(pipes);
+    assert_eq!(user_bytes(uid), 0);
+}
+
+/// Issue 5: Process and thread slot reservations cannot be exceeded by parallel callers.
+fn slot_limits() {
+    use crate::user::table::{self, MAX_PROCESSES, MAX_USER_PROCESSES, ProcessSlot};
+
+    // Per-user process limit under concurrency.
+    let uid = 7777u32;
+    let held: Arc<SpinLock<Vec<ProcessSlot>>> = Arc::new(SpinLock::new(Vec::new()));
+    let h = held.clone();
+    in_threads(8, move |_| {
+        let mut local = Vec::new();
+        for _ in 0..100 {
+            if let Ok(slot) = table::reserve(uid) {
+                local.push(slot);
+            }
+        }
+        h.lock().extend(local);
+    });
+    assert_eq!(held.lock().len(), MAX_USER_PROCESSES);
+    assert!(matches!(table::reserve(uid), Err(Errno::EAGAIN)));
+    // Another user still has room.
+    let other = table::reserve(uid + 1).expect("other uid slot");
+    drop(other);
+    held.lock().clear();
+    // Dropping returns all slots.
+    let again = table::reserve(uid).expect("slot after release");
+    drop(again);
+
+    // Total process limit.
+    let existing = table::count();
+    let mut total = Vec::with_capacity(MAX_PROCESSES);
+    while let Ok(slot) = table::reserve(0) {
+        total.push(slot);
+        assert!(total.len() <= MAX_PROCESSES - existing);
+    }
+    assert_eq!(total.len(), MAX_PROCESSES - existing);
+    drop(total);
+
+    // Thread limit under concurrency.
+    let thr_held: Arc<SpinLock<Vec<sched::ThreadSlot>>> = Arc::new(SpinLock::new(Vec::new()));
+    let th = thr_held.clone();
+    in_threads(8, move |_| {
+        let mut local = Vec::new();
+        while let Ok(slot) = sched::ThreadSlot::reserve(sched::MAX_THREADS) {
+            local.push(slot);
+            if local.len() >= 600 {
+                break;
+            }
+        }
+        th.lock().extend(local);
+    });
+    let mut live = 0usize;
+    sched::for_each(|_| live += 1);
+    let got = thr_held.lock().len();
+    assert!(
+        live + got <= sched::MAX_THREADS,
+        "thread limit exceeded: {live} live + {got} reserved > {}",
+        sched::MAX_THREADS
+    );
+    // Fill any remaining slots up to MAX_THREADS and confirm EAGAIN.
+    while let Ok(slot) = sched::ThreadSlot::reserve(sched::MAX_THREADS) {
+        thr_held.lock().push(slot);
+    }
+    assert!(matches!(
+        sched::ThreadSlot::reserve(sched::MAX_THREADS),
+        Err(Errno::EAGAIN)
+    ));
+    thr_held.lock().clear();
+    let ok = sched::ThreadSlot::reserve(sched::MAX_THREADS).expect("thread slot after release");
+    drop(ok);
+}
+
+/// Issues 7, 9, and 14: non-ESPIPE size() errors propagate, read fault restores offset, and RNG is seeded.
+fn file_read_write_errors() {
+    use crate::file::{File, OpenFile, calls};
+    use fe_abi::fs::{Stat, open};
+
+    struct BrokenDisk;
+    impl File for BrokenDisk {
+        fn stat(&self) -> fe_abi::Result<Stat> {
+            Ok(Stat::default())
+        }
+        fn size(&self) -> fe_abi::Result<u64> {
+            Err(Errno::EIO)
+        }
+        fn read(&self, _at: &mut u64, _buf: &mut [u8], _how: Sleep) -> fe_abi::Result<usize> {
+            panic!("read must not fall back to stream on EIO");
+        }
+        fn write(&self, _at: &mut u64, _buf: &[u8], _how: Sleep) -> fe_abi::Result<usize> {
+            panic!("write must not fall back to stream on EIO");
+        }
+    }
+
+    struct MemFile(usize);
+    impl File for MemFile {
+        fn stat(&self) -> fe_abi::Result<Stat> {
+            Ok(Stat::default())
+        }
+        fn size(&self) -> fe_abi::Result<u64> {
+            Ok(self.0 as u64)
+        }
+        fn read(&self, at: &mut u64, buf: &mut [u8], _how: Sleep) -> fe_abi::Result<usize> {
+            let start = (*at as usize).min(self.0);
+            let n = buf.len().min(self.0 - start);
+            for (i, b) in buf[..n].iter_mut().enumerate() {
+                *b = ((start + i) & 0xFF) as u8;
+            }
+            *at += n as u64;
+            Ok(n)
+        }
+    }
+
+    // Issue 9: EIO from size() must not fall back to stream offset 0.
+    let broken = OpenFile::new(Arc::new(BrokenDisk), open::READ | open::WRITE);
+    assert_eq!(
+        calls::read_with(&broken, None, 16, |_, _| Ok(())),
+        Err(Errno::EIO)
+    );
+    assert_eq!(
+        calls::write_with(&broken, None, 16, |_, _| Ok(())),
+        Err(Errno::EIO)
+    );
+
+    // Issue 7: fault on chunk 1 restores offset; fault on chunk 2 returns chunk 1 and keeps chunk 1 offset.
+    let mem = OpenFile::new(Arc::new(MemFile(128 << 10)), open::READ);
+    assert_eq!(
+        calls::read_with(&mem, None, 128 << 10, |_, _| Err(Errno::EFAULT)),
+        Err(Errno::EFAULT)
+    );
+    let mut first = [0u8; 4];
+    assert_eq!(
+        calls::read_with(&mem, None, 4, |_, data| {
+            first.copy_from_slice(data);
+            Ok(())
+        }),
+        Ok(4)
+    );
+    assert_eq!(first, [0, 1, 2, 3]);
+
+    // Second chunk fails after first 64 KiB chunk succeeds.
+    let mut chunks = 0usize;
+    let res = calls::read_with(&mem, None, 128 << 10, |done, _| {
+        chunks += 1;
+        if done > 0 { Err(Errno::EFAULT) } else { Ok(()) }
+    });
+    assert_eq!(res, Ok(64 << 10));
+    assert_eq!(chunks, 2);
+    // Next read must start at 4 + 65536 (the failed chunk was put back).
+    let mut next = [0u8; 1];
+    assert_eq!(
+        calls::read_with(&mem, None, 1, |_, data| {
+            next[0] = data[0];
+            Ok(())
+        }),
+        Ok(1)
+    );
+    assert_eq!(next[0], 4);
+
+    // Issue 14: fill_seeded blocks while unseeded (unlike unseeded fill) and wakes on interrupt.
+    if crate::random::is_seeded() {
+        let mut raw = [0u8; 8];
+        assert_eq!(crate::random::fill_seeded(&mut raw), Ok(()));
+    } else {
+        let done = Arc::new((AtomicBool::new(false), SpinLock::new(None)));
+        let d = done.clone();
+        let t = sched::spawn("[seed-test]", Class::Fair, move || {
+            let mut raw = [0u8; 8];
+            let r = crate::random::fill_seeded(&mut raw);
+            *d.1.lock() = Some(r);
+            d.0.store(true, Ordering::Release);
+        })
+        .expect("spawn seed-test");
+        sched::sleep_ns(30 * MS);
+        assert!(
+            !done.0.load(Ordering::Acquire),
+            "fill_seeded returned while RNG was unseeded"
+        );
+        t.interrupt();
+        let deadline = now_ns() + 2_000 * MS;
+        while !done.0.load(Ordering::Acquire) && now_ns() < deadline {
+            sched::sleep_ns(10 * MS);
+        }
+        assert!(done.0.load(Ordering::Acquire), "fill_seeded did not wake");
+        assert_eq!(*done.1.lock(), Some(Err(Errno::EINTR)));
+    }
 }

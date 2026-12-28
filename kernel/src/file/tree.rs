@@ -97,7 +97,7 @@ impl PageSource for UserPages {
 }
 
 /// Files in memory, at most half of what the machine has.
-fn memory_fs(mode: u32) -> Arc<dyn FileSystem> {
+pub(crate) fn memory_fs(mode: u32) -> Arc<dyn FileSystem> {
     let root = NewNode {
         mode,
         uid: 0,

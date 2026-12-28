@@ -1,10 +1,11 @@
 //! Terminals and job control.
 
+use crate::raw::call;
 use crate::{Check, check, ok};
-use fe_abi::Errno;
 use fe_abi::fs::{POLLHUP, POLLIN, POLLOUT};
 use fe_abi::process::{SIGCONT, SIGHUP, SIGINT, SIGTTIN, SIGWINCH, WUNTRACED};
-use fe_abi::tty::{Termios, WinSize};
+use fe_abi::tty::{IOCTL_GET_WINSIZE, IOCTL_SET_WINSIZE, Termios, WinSize};
+use fe_abi::{Errno, nr};
 use fe_ulib::poll::{self, pollfd};
 use fe_ulib::prelude::*;
 use fe_ulib::process::{self, Child, Command, Stdio};
@@ -240,4 +241,102 @@ pub fn hang_up() -> Check {
     let own = fs::File::open("/dev/tty").err();
     check!(own == Some(Errno::ENXIO), "{own:?}");
     Ok(())
+}
+
+/// Issue 6: IOCTL requires READ or WRITE on the descriptor, blocking flag-0 opens of /dev/pts.
+pub fn ioctl_rights() -> Check {
+    let pty = ok!(Pty::open());
+    let path = ok!(pty.path());
+    // Even as owner/root, opening with flags = 0 (neither READ nor WRITE) must fail IOCTL with EBADF.
+    let fd = ok!(call(
+        nr::OPEN,
+        [path.as_ptr() as usize, path.len(), 0, 0, 0, 0]
+    ));
+    let mut ws = WinSize::default();
+    let r_get = call(
+        nr::IOCTL,
+        [
+            fd,
+            IOCTL_GET_WINSIZE,
+            &mut ws as *mut WinSize as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    let r_set = call(
+        nr::IOCTL,
+        [
+            fd,
+            IOCTL_SET_WINSIZE,
+            &ws as *const WinSize as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    let _ = call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    check!(
+        r_get == Err(Errno::EBADF),
+        "flag-0 GET_WINSIZE gave {r_get:?}"
+    );
+    check!(
+        r_set == Err(Errno::EBADF),
+        "flag-0 SET_WINSIZE gave {r_set:?}"
+    );
+
+    // Another user can open mode-0600 /dev/pts/N with flags = 0, but IOCTL must fail with EBADF.
+    let program = env::args().next().unwrap_or_default();
+    let r = ok!(Command::new(&program)
+        .args(["child-ioctl", &path])
+        .uid(1234)
+        .gid(1234)
+        .status());
+    check!(r.code() == Some(0), "non-root ioctl child failed: {r:?}");
+
+    // A descriptor opened with READ|WRITE still works.
+    let _ = ok!(term::size(&pty.slave));
+    Ok(())
+}
+
+pub fn ioctl_child(path: &str) -> i32 {
+    let Ok(fd) = call(nr::OPEN, [path.as_ptr() as usize, path.len(), 0, 0, 0, 0]) else {
+        return 10;
+    };
+    let mut ws = WinSize {
+        rows: 99,
+        cols: 99,
+        xpixel: 0,
+        ypixel: 0,
+    };
+    let r_get = call(
+        nr::IOCTL,
+        [
+            fd,
+            IOCTL_GET_WINSIZE,
+            &mut ws as *mut WinSize as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    let r_set = call(
+        nr::IOCTL,
+        [
+            fd,
+            IOCTL_SET_WINSIZE,
+            &ws as *const WinSize as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    let _ = call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    if r_get != Err(Errno::EBADF) {
+        return 11;
+    }
+    if r_set != Err(Errno::EBADF) {
+        return 12;
+    }
+    0
 }
