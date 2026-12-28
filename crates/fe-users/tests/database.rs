@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use fe_users::{
     Database, Error, GID_ADMIN, GID_VIDEO, HomeStatus, NewUser, PasswordState, Removal,
-    STANDARD_FOLDERS, UserChange,
+    STANDARD_FOLDERS, UserChange, validate_password_hash,
 };
 
 struct Root {
@@ -839,4 +839,88 @@ fn session_environment_and_fallbacks_work_under_any_uid() {
             format!("-sh\n{}\n{}\n{}\n", session.directory(), user.uid, user.gid)
         );
     }
+}
+
+#[test]
+fn add_user_with_hash_and_set_password_hash_validate_and_authenticate() {
+    let root = Root::initialised("password-hash");
+    // Reference Argon2id vector for password "password".
+    let reference =
+        "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc";
+    assert_eq!(validate_password_hash(reference), Ok(()));
+
+    let added = root
+        .db
+        .add_user_with_hash(
+            &NewUser {
+                full_name: "First Boot",
+                admin: true,
+                ..NewUser::new("ada")
+            },
+            reference,
+        )
+        .unwrap();
+    assert_eq!(added.user.name, "ada");
+    assert_eq!(root.mode("etc/shadow"), 0o600);
+    assert_eq!(root.db.password_state("ada").unwrap(), PasswordState::Set);
+    assert_eq!(
+        root.db.authenticate("ada", b"password").unwrap(),
+        Some(added.user.clone())
+    );
+    assert_eq!(root.db.authenticate("ada", b"wrongpass").unwrap(), None);
+
+    // Reject supplying both a plain password and a hash.
+    assert_eq!(
+        root.db
+            .add_user_with_hash(
+                &NewUser {
+                    password: Some(b"plain pass"),
+                    ..NewUser::new("both")
+                },
+                reference,
+            )
+            .err(),
+        Some(Error::InvalidField("password"))
+    );
+    assert!(root.db.user("both").unwrap().is_none());
+
+    // Reject plaintext, bad params, colons, newlines and malformed base64.
+    for bad in [
+        "plaintext",
+        "$argon2i$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        "$argon2id$v=19$m=999999,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc:extra",
+        "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc\n",
+        "$argon2id$v=19$m=19456,t=2,p=1$$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHR$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+        "$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPd",
+        "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAB$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA",
+    ] {
+        assert_eq!(
+            root.db.add_user_with_hash(&NewUser::new("bad"), bad).err(),
+            Some(Error::InvalidField("password hash")),
+            "{bad:?}"
+        );
+        assert_eq!(
+            root.db.set_password_hash("ada", bad),
+            Err(Error::InvalidField("password hash")),
+            "{bad:?}"
+        );
+    }
+    assert!(root.db.user("bad").unwrap().is_none());
+
+    // set_password_hash sets a valid hash, unlocks the account and preserves mode 0600.
+    let bob = root.add("bob");
+    assert_eq!(
+        root.db.password_state("bob").unwrap(),
+        PasswordState::Locked
+    );
+    root.db.set_password_hash("bob", reference).unwrap();
+    assert_eq!(root.mode("etc/shadow"), 0o600);
+    assert_eq!(root.db.password_state("bob").unwrap(), PasswordState::Set);
+    assert_eq!(root.db.authenticate("bob", b"password").unwrap(), Some(bob));
+    assert_eq!(
+        root.db.set_password_hash("nobody", reference),
+        Err(Error::NoSuchUser)
+    );
 }

@@ -39,7 +39,10 @@ pub use error::{Error, Result};
 pub use home::{HomeStatus, STANDARD_FOLDERS};
 pub use journal::LastLogin;
 pub use names::{valid_full_name, valid_name, valid_shell, valid_term};
-pub use password::{MAX_PASSWORD, MIN_PASSWORD, Secret, Strength, check_new_password, strength};
+pub use password::{
+    MAX_PASSWORD, MIN_PASSWORD, Secret, Strength, check_new_password, strength,
+    validate_password_hash,
+};
 pub use record::{Group, User};
 pub use session::{DEFAULT_PATH, DEFAULT_SHELL, Session};
 pub use throttle::Throttle;

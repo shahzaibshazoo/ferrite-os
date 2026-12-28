@@ -296,6 +296,20 @@ impl Database {
     pub fn set_password(&self, name: &str, password: &[u8]) -> Result<()> {
         // Hashing is slow on purpose, so it happens before the lock.
         let hash = password::hash(password)?;
+        self.store_password_hash(name, hash)
+    }
+
+    /// Set the password of a user from a finished Argon2id PHC hash string.
+    ///
+    /// The hash is checked with [`validate_password_hash`](crate::validate_password_hash)
+    /// before locking and stored in `/etc/shadow` with mode `0600`. This also
+    /// unlocks the account.
+    pub fn set_password_hash(&self, name: &str, password_hash: &str) -> Result<()> {
+        password::validate_password_hash(password_hash)?;
+        self.store_password_hash(name, password_hash.into())
+    }
+
+    fn store_password_hash(&self, name: &str, hash: String) -> Result<()> {
         let lock = self.lock()?;
         if self.user(name)?.is_none() {
             return Err(Error::NoSuchUser);
@@ -380,19 +394,30 @@ impl Database {
 
     /// Create a user with a group of the same name, and the home directory.
     pub fn add_user(&self, new: &NewUser) -> Result<Added> {
-        if !valid_name(new.name) {
-            return Err(Error::InvalidName);
-        }
-        if !valid_full_name(new.full_name) {
-            return Err(Error::InvalidField("full name"));
-        }
-        if !valid_shell(new.shell) {
-            return Err(Error::InvalidField("shell"));
-        }
+        validate_new_user(new)?;
         let hash = match new.password {
             Some(p) => password::hash(p)?,
             None => "!".into(),
         };
+        self.add_user_inner(new, hash)
+    }
+
+    /// Create a user with a finished Argon2id PHC password hash instead of a
+    /// plain password, such as from `/boot/setup.conf` on first boot.
+    ///
+    /// `new.password` must be `None` and `password_hash` must pass
+    /// [`validate_password_hash`](crate::validate_password_hash). The hash is
+    /// stored in `/etc/shadow` with mode `0600` under the account lock.
+    pub fn add_user_with_hash(&self, new: &NewUser, password_hash: &str) -> Result<Added> {
+        validate_new_user(new)?;
+        if new.password.is_some() {
+            return Err(Error::InvalidField("password"));
+        }
+        password::validate_password_hash(password_hash)?;
+        self.add_user_inner(new, password_hash.into())
+    }
+
+    fn add_user_inner(&self, new: &NewUser, hash: String) -> Result<Added> {
         let lock = self.lock()?;
         let mut users: Table<User> = self.table(PASSWD)?;
         let mut groups: Table<Group> = self.table(GROUP)?;
@@ -681,6 +706,19 @@ impl Database {
         groups.remove(name);
         self.save_group(&lock, &groups)
     }
+}
+
+fn validate_new_user(new: &NewUser) -> Result<()> {
+    if !valid_name(new.name) {
+        return Err(Error::InvalidName);
+    }
+    if !valid_full_name(new.full_name) {
+        return Err(Error::InvalidField("full name"));
+    }
+    if !valid_shell(new.shell) {
+        return Err(Error::InvalidField("shell"));
+    }
+    Ok(())
 }
 
 /// Add `user` to the groups named.

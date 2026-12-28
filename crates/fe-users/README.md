@@ -13,7 +13,7 @@ directory for host tests and image building.
 |---|---|
 | `Database` | read and atomically modify `/etc/passwd`, `/etc/group` and `/etc/shadow` under `/etc/.accounts.lock` |
 | `NewUser`, `UserChange`, `Removal` | create users with private `0700` home directories from `/usr/share/defaults/home`, update fields and groups, remove users safely |
-| `check_new_password`, `strength` | enforce password rules (at least 8 characters, at most 512 bytes, no line breaks or NUL) and estimate strength |
+| `check_new_password`, `validate_password_hash`, `strength` | enforce plain password rules, strictly validate finished Argon2id PHC hashes and estimate strength |
 | `Session` | build a clean session environment (`HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM`, `USER`), working directory, uid, gid and group list |
 | `Throttle` | persistent exponential backoff in `/run/auth` after failed password checks |
 | `state::StateDir` | root-owned `0700` directory with verified `0600` state files for `sudo` tickets and throttling |
@@ -48,7 +48,9 @@ if let Some(user) = db.authenticate("ada", &secret)? {
 * Account and group names must match `[a-z][a-z0-9_-]{0,31}`. New user and group numbers start at
   1000 and climb upward so removed numbers are not immediately reused.
 * Passwords are stored as Argon2id PHC strings (`m=19456,t=2,p=1`, 16-byte random salt, 32-byte
-  tag) in `/etc/shadow` with mode `0600`.
+  tag) in `/etc/shadow` with mode `0600`. Precomputed hashes from `/boot/setup.conf` can be
+  validated with `validate_password_hash` and stored via `Database::add_user_with_hash` or
+  `Database::set_password_hash`.
 * `Database::authenticate` runs the same Argon2id work and constant-time comparison for unknown
   users, locked accounts, damaged hashes and wrong passwords.
 * Account files are replaced atomically under a stale-safe lock file. Damaged lines are skipped on
