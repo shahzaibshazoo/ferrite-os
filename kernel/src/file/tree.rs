@@ -3,7 +3,7 @@
 use super::File;
 use crate::boot::Region;
 use crate::dev;
-use crate::mm::{PAGE_SIZE, frame, phys_to_virt};
+use crate::mm::{PAGE_SIZE, frame, phys_to_virt, virt_to_phys};
 use crate::sync::{Once, RawSleep, Sleep};
 use crate::time::realtime;
 use crate::user::calls::Call;
@@ -13,7 +13,7 @@ use fe_abi::fs::{FileType, MountArgs, PATH_MAX, Stat};
 use fe_abi::{Errno, Result};
 use fe_hal::fs::{FileSystem, NewNode};
 use fe_vfs::romfs::Romfs;
-use fe_vfs::{Cred, MountOptions, NodeFs, TmpFs};
+use fe_vfs::{Cred, MountOptions, NodeFs, PageSource, TmpFs};
 
 pub type Vfs = fe_vfs::Vfs<RawSleep>;
 /// A file or directory in use. Keeps the file system mounted.
@@ -74,6 +74,28 @@ pub fn init(ramdisk: Region) -> Result<()> {
     Ok(())
 }
 
+/// Pages for `/tmp` and `/run` come from user memory so they cannot exhaust the kernel reserve.
+struct UserPages;
+
+/// Keep a margin above the 2048-page kernel reserve for metadata growth.
+const TMPFS_RESERVE_PAGES: usize = 2048 + 64;
+
+impl PageSource for UserPages {
+    fn alloc(&self) -> Result<*mut u8> {
+        let phys = frame::alloc_user().ok_or(Errno::ENOMEM)?;
+        Ok(phys_to_virt(phys) as *mut u8)
+    }
+
+    unsafe fn free(&self, ptr: *mut u8) {
+        // SAFETY: `ptr` came from `frame::alloc_user` via `phys_to_virt` and is no longer used.
+        unsafe { frame::free(virt_to_phys(ptr as usize), 0) };
+    }
+
+    fn has_room(&self) -> bool {
+        !frame::is_short() && frame::stats().1 > TMPFS_RESERVE_PAGES
+    }
+}
+
 /// Files in memory, at most half of what the machine has.
 fn memory_fs(mode: u32) -> Arc<dyn FileSystem> {
     let root = NewNode {
@@ -83,7 +105,11 @@ fn memory_fs(mode: u32) -> Arc<dyn FileSystem> {
         now: realtime(),
     };
     let half = (frame::stats().0 * PAGE_SIZE / 2) as u64;
-    Arc::new(TmpFs::<RawSleep>::new(half, root))
+    Arc::new(TmpFs::<RawSleep>::with_pages(
+        half,
+        root,
+        Arc::new(UserPages),
+    ))
 }
 
 /// Contents of a file in the ramdisk, which stay in memory for ever. They start on a page boundary and
