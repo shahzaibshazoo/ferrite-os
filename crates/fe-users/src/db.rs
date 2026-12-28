@@ -5,8 +5,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use fe_ulib::io::Read;
 use fe_ulib::prelude::*;
+#[cfg(target_os = "none")]
+use fe_ulib::sys;
 use fe_ulib::time::SystemTime;
-use fe_ulib::{Errno, fs, path, sys};
+use fe_ulib::{Errno, fs, path};
 
 use crate::home::{self, HomeStatus};
 use crate::lock::Lock;
@@ -296,6 +298,20 @@ impl Database {
     pub fn set_password(&self, name: &str, password: &[u8]) -> Result<()> {
         // Hashing is slow on purpose, so it happens before the lock.
         let hash = password::hash(password)?;
+        self.store_password_hash(name, hash)
+    }
+
+    /// Set the password of a user from a finished Argon2id PHC hash string.
+    ///
+    /// The hash is checked with [`validate_password_hash`](crate::validate_password_hash)
+    /// before locking and stored in `/etc/shadow` with mode `0600`. This also
+    /// unlocks the account.
+    pub fn set_password_hash(&self, name: &str, password_hash: &str) -> Result<()> {
+        password::validate_password_hash(password_hash)?;
+        self.store_password_hash(name, password_hash.into())
+    }
+
+    fn store_password_hash(&self, name: &str, hash: String) -> Result<()> {
         let lock = self.lock()?;
         if self.user(name)?.is_none() {
             return Err(Error::NoSuchUser);
@@ -346,7 +362,7 @@ impl Database {
     /// Create the files with the root account and the groups of the system, or
     /// add what is missing from them. The root account starts locked.
     pub fn init(&self) -> Result<()> {
-        fs::create_dir_all(&self.path("/etc"))?;
+        crate::state::ensure_dir_all(&self.path("/etc"), 0o755)?;
         let lock = self.lock()?;
         let mut groups: Table<Group> = self.table(GROUP)?;
         for (name, gid) in [("root", 0), ("admin", GID_ADMIN), ("video", GID_VIDEO)] {
@@ -380,19 +396,30 @@ impl Database {
 
     /// Create a user with a group of the same name, and the home directory.
     pub fn add_user(&self, new: &NewUser) -> Result<Added> {
-        if !valid_name(new.name) {
-            return Err(Error::InvalidName);
-        }
-        if !valid_full_name(new.full_name) {
-            return Err(Error::InvalidField("full name"));
-        }
-        if !valid_shell(new.shell) {
-            return Err(Error::InvalidField("shell"));
-        }
+        validate_new_user(new)?;
         let hash = match new.password {
             Some(p) => password::hash(p)?,
             None => "!".into(),
         };
+        self.add_user_inner(new, hash)
+    }
+
+    /// Create a user with a finished Argon2id PHC password hash instead of a
+    /// plain password, such as from `/boot/setup.conf` on first boot.
+    ///
+    /// `new.password` must be `None` and `password_hash` must pass
+    /// [`validate_password_hash`](crate::validate_password_hash). The hash is
+    /// stored in `/etc/shadow` with mode `0600` under the account lock.
+    pub fn add_user_with_hash(&self, new: &NewUser, password_hash: &str) -> Result<Added> {
+        validate_new_user(new)?;
+        if new.password.is_some() {
+            return Err(Error::InvalidField("password"));
+        }
+        password::validate_password_hash(password_hash)?;
+        self.add_user_inner(new, password_hash.into())
+    }
+
+    fn add_user_inner(&self, new: &NewUser, hash: String) -> Result<Added> {
         let lock = self.lock()?;
         let mut users: Table<User> = self.table(PASSWD)?;
         let mut groups: Table<Group> = self.table(GROUP)?;
@@ -515,8 +542,57 @@ impl Database {
         Ok(false)
     }
 
+    /// Whether any non-zombie process associated with `uid` is currently running.
+    ///
+    /// On Linux hosts this parses `/proc/<pid>/status` `Uid:` (`ruid`, `euid`,
+    /// `suid`, `fsuid`) even for `Database::system()`, so a user executing a
+    /// setuid-root binary is still detected. On Ferrite targets it queries
+    /// `sys::processes()`.
+    fn has_running_processes(&self, uid: u32) -> Result<bool> {
+        #[cfg(target_os = "none")]
+        if self.is_system() {
+            return Ok(sys::processes()?
+                .iter()
+                .any(|p| p.uid == uid && p.state != sys::ProcState::Zombie));
+        }
+        let proc_root = self.path("/proc");
+        if !fs::metadata(&proc_root).is_ok_and(|m| m.is_dir()) {
+            return Ok(false);
+        }
+        for entry in fs::read_dir(&proc_root)? {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(Errno::ENOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let name = entry.file_name();
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let status_path = format!("{proc_root}/{name}/status");
+            let text = match fs::read_to_string(&status_path) {
+                Ok(t) => t,
+                Err(Errno::ENOENT | Errno::ESRCH) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if proc_status_matches_live_uid(&text, uid) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Remove a user, the group of the same name and every membership.
     pub fn remove_user(&self, name: &str, how: Removal) -> Result<User> {
+        self.remove_user_with_hook(name, how, || {})
+    }
+
+    fn remove_user_with_hook(
+        &self,
+        name: &str,
+        how: Removal,
+        after_stage: impl FnOnce(),
+    ) -> Result<User> {
         let lock = self.lock()?;
         let mut users: Table<User> = self.table(PASSWD)?;
         let user = users.find(name).cloned();
@@ -527,19 +603,39 @@ impl Database {
         if user.uid == 0 || name == "root" {
             return Err(Error::Protected);
         }
-        if !how.force {
-            if self.is_admin(&user)? && !self.another_admin(name)? {
-                return Err(Error::LastAdmin);
-            }
-            if self.is_system() && sys::processes()?.iter().any(|p| p.uid == user.uid) {
-                return Err(Error::InUse);
-            }
+        if !how.force && self.is_admin(&user)? && !self.another_admin(name)? {
+            return Err(Error::LastAdmin);
         }
+        // Refuse deleting an account that still has live processes whenever
+        // removing its home directory (even with `--force`), or when `--force`
+        // is not set: a live process could hold an open directory descriptor
+        // inside the home tree and race recursive deletion.
+        if (how.home || !how.force) && self.has_running_processes(user.uid)? {
+            return Err(Error::InUse);
+        }
+        // Another account may share the directory. Stage and lock down the home
+        // directory before committing any database mutations so a late `InUse`
+        // or home security error leaves passwd, shadow, and group untouched.
+        let remove_home = how.home
+            && !users
+                .records()
+                .any(|u| u.name != name && u.home == user.home);
+        let staged = if remove_home {
+            home::stage_for_removal(self, &user)?
+        } else {
+            None
+        };
+        after_stage();
+        if (how.home || !how.force) && self.has_running_processes(user.uid)? {
+            if let Some(staged) = staged {
+                staged.restore();
+            }
+            return Err(Error::InUse);
+        }
+
         users.remove(name);
-        self.save_passwd(&lock, &users)?;
         let mut shadow: Table<Shadow> = self.table(SHADOW)?;
         shadow.remove(name);
-        self.save_shadow(&lock, &shadow)?;
         let mut groups: Table<Group> = self.table(GROUP)?;
         groups.update(|g| {
             let before = g.members.len();
@@ -552,10 +648,22 @@ impl Database {
         if own {
             groups.remove(name);
         }
+        if let Err(e) = lock.check() {
+            if let Some(staged) = staged {
+                staged.restore();
+            }
+            return Err(e);
+        }
+        if let Err(e) = self.save_passwd(&lock, &users) {
+            if let Some(staged) = staged {
+                staged.restore();
+            }
+            return Err(e);
+        }
+        self.save_shadow(&lock, &shadow)?;
         self.save_group(&lock, &groups)?;
-        // Another account may share the directory.
-        if how.home && !users.records().any(|u| u.home == user.home) {
-            home::remove(self, &user)?;
+        if let Some(staged) = staged {
+            staged.destroy()?;
         }
         Ok(user)
     }
@@ -683,6 +791,43 @@ impl Database {
     }
 }
 
+fn proc_status_matches_live_uid(status: &str, uid: u32) -> bool {
+    let mut zombie = false;
+    let mut matches_uid = false;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("State:") {
+            let code = rest.trim_start().as_bytes().first().copied();
+            if matches!(code, Some(b'Z' | b'X')) {
+                zombie = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("Uid:")
+            && rest
+                .split_whitespace()
+                .filter_map(|w| w.parse::<u32>().ok())
+                .any(|u| u == uid)
+        {
+            matches_uid = true;
+        }
+    }
+    matches_uid && !zombie
+}
+
+/// Account names reserved for system entries created by [`Database::init`].
+const RESERVED_USER_NAMES: [&str; 3] = ["root", "admin", "video"];
+
+fn validate_new_user(new: &NewUser) -> Result<()> {
+    if !valid_name(new.name) || RESERVED_USER_NAMES.contains(&new.name) {
+        return Err(Error::InvalidName);
+    }
+    if !valid_full_name(new.full_name) {
+        return Err(Error::InvalidField("full name"));
+    }
+    if !valid_shell(new.shell) {
+        return Err(Error::InvalidField("shell"));
+    }
+    Ok(())
+}
+
 /// Add `user` to the groups named.
 fn join(groups: &mut Table<Group>, user: &str, names: &[String]) {
     groups.update(|g| {
@@ -744,5 +889,82 @@ mod tests {
         assert_eq!(Database::at("//").path("/etc/passwd"), "/etc/passwd");
         assert_eq!(Database::at("/tmp/x/").path("/etc"), "/tmp/x/etc");
         assert_eq!(Database::at("img").path("/etc"), "img/etc");
+    }
+
+    #[test]
+    fn proc_status_detects_real_saved_and_effective_uids_and_ignores_zombies() {
+        // Setuid-root binary executed by uid 1000: ruid=1000, euid=0, suid=0, fsuid=0.
+        let setuid = "Name:\tsudo\nState:\tS (sleeping)\nUid:\t1000\t0\t0\t0\n";
+        assert!(proc_status_matches_live_uid(setuid, 1000));
+        assert!(proc_status_matches_live_uid(setuid, 0));
+        assert!(!proc_status_matches_live_uid(setuid, 1001));
+
+        // Saved-uid match.
+        let saved = "Name:\thelper\nState:\tR (running)\nUid:\t0\t0\t1000\t0\n";
+        assert!(proc_status_matches_live_uid(saved, 1000));
+
+        // Zombie process must not block removal.
+        let zombie = "Name:\tsudo\nState:\tZ (zombie)\nUid:\t1000\t0\t0\t0\n";
+        assert!(!proc_status_matches_live_uid(zombie, 1000));
+    }
+
+    #[test]
+    fn post_stage_in_use_restores_home_and_leaves_db_files_unchanged() {
+        let dir = crate::testdir::TestDir::new("post-stage-inuse");
+        let db = Database::at(&dir.path("root"));
+        db.init().unwrap();
+        let ada = db.add_user(&NewUser::new("ada")).unwrap().user;
+        let note = db.path("/home/ada/keep.txt");
+        fs::write(&note, "precious").unwrap();
+        let before = (
+            fs::read_to_string(&db.path(PASSWD)).unwrap(),
+            fs::read_to_string(&db.path(SHADOW)).unwrap(),
+            fs::read_to_string(&db.path(GROUP)).unwrap(),
+        );
+        let proc_dir = db.path("/proc/424242");
+        let status_file = format!("{proc_dir}/status");
+
+        let res = db.remove_user_with_hook(
+            "ada",
+            Removal {
+                home: true,
+                force: true,
+            },
+            || {
+                // During the hook, `/home/ada` is already staged away while DB
+                // files remain untouched. Inject a live process now.
+                assert!(!fs::exists(&db.path("/home/ada")));
+                fs::create_dir_all(&proc_dir).unwrap();
+                fs::write(
+                    &status_file,
+                    format!(
+                        "Name:\tsudo\nState:\tS (sleeping)\nUid:\t{}\t0\t0\t0\n",
+                        ada.uid
+                    ),
+                )
+                .unwrap();
+            },
+        );
+
+        assert_eq!(res, Err(Error::InUse));
+        assert_eq!(
+            (
+                fs::read_to_string(&db.path(PASSWD)).unwrap(),
+                fs::read_to_string(&db.path(SHADOW)).unwrap(),
+                fs::read_to_string(&db.path(GROUP)).unwrap(),
+            ),
+            before
+        );
+        assert_eq!(fs::read_to_string(&note).unwrap(), "precious");
+        assert_eq!(
+            fs::symlink_metadata(&db.path("/home/ada")).unwrap().mode(),
+            0o700
+        );
+        // No leftover `.removed-*` staging directory remains under `/home`.
+        let entries: Vec<String> = fs::read_dir(&db.path("/home"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["ada"]);
     }
 }

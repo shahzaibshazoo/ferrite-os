@@ -5,7 +5,7 @@ use core::mem::ManuallyDrop;
 use fe_ulib::abi::tty::ECHO;
 use fe_ulib::fs::File;
 use fe_ulib::io::{Read, Write};
-use fe_ulib::poll::{self, AsFd, OwnedFd, RawFd};
+use fe_ulib::poll::{self, OwnedFd, RawFd};
 use fe_ulib::prelude::*;
 use fe_ulib::signal::{self, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
 use fe_ulib::term::{self, Termios};
@@ -40,6 +40,12 @@ fn duplicate(fd: RawFd) -> Result<File> {
     borrowed.try_clone().map(File::from)
 }
 
+/// A handle to standard input that works on both Ferrite and Linux without
+/// opening `/dev/stdin`.
+pub fn stdin() -> Result<File> {
+    duplicate(0)
+}
+
 /// Switches the echo off until dropped.
 struct Hidden<'a> {
     file: &'a File,
@@ -64,12 +70,14 @@ impl Drop for Hidden<'_> {
 }
 
 /// Read one line, byte by byte so that nothing after it is taken. A line longer
-/// than a password can be is read to its end and returned as an empty one.
-pub fn read_line(from: &mut File, deadline: Option<Instant>) -> Result<Answer> {
+/// than [`MAX_PASSWORD`] is drained to its end and kept at `MAX_PASSWORD + 1`
+/// bytes so callers can report it as too long while verification still rejects
+/// it without extra work.
+pub fn read_line(from: &File, deadline: Option<Instant>) -> Result<Answer> {
     // The full size at once: growing would leave copies of a password behind.
     let mut line: Secret = Zeroizing::new(Vec::with_capacity(MAX_PASSWORD + 1));
-    let mut too_long = false;
     let mut byte = Zeroizing::new([0u8; 1]);
+    let mut reader = from;
     loop {
         if let Some(deadline) = deadline {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -81,19 +89,16 @@ pub fn read_line(from: &mut File, deadline: Option<Instant>) -> Result<Answer> {
                 Err(e) => return Err(e),
             }
         }
-        match from.read(byte.as_mut()) {
-            Ok(0) if line.is_empty() && !too_long => return Ok(Answer::End),
+        match reader.read(byte.as_mut()) {
+            Ok(0) if line.is_empty() => return Ok(Answer::End),
             Ok(0) => break,
             Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) if line.len() < MAX_PASSWORD => line.push(byte[0]),
-            Ok(_) => too_long = true,
+            Ok(_) if line.len() <= MAX_PASSWORD => line.push(byte[0]),
+            Ok(_) => {}
             Err(Errno::EINTR) if asked_to_stop() => return Ok(Answer::Interrupted),
             Err(Errno::EINTR | Errno::EAGAIN) => {}
             Err(e) => return Err(e),
         }
-    }
-    if too_long {
-        line.clear();
     }
     Ok(Answer::Line(line))
 }
@@ -156,7 +161,7 @@ impl Terminal {
                 None
             };
             self.output.write_all(prompt.as_bytes())?;
-            let answer = read_line(&mut self.input, deadline);
+            let answer = read_line(&self.input, deadline);
             drop(quiet);
             answer
         })();
@@ -178,10 +183,5 @@ impl Terminal {
     /// Ask for a password.
     pub fn ask_secret(&mut self, prompt: &str, deadline: Option<Instant>) -> Result<Answer> {
         self.ask_with(prompt, true, deadline)
-    }
-
-    /// The device, to tell terminals apart.
-    pub fn file(&self) -> &impl AsFd {
-        &self.input
     }
 }

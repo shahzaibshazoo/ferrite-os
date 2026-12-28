@@ -79,7 +79,8 @@ fn authenticate(
                 let _ = terminal.say("Login timed out.\n");
                 return Err(1);
             }
-            Ok(_) => continue,
+            Ok(Answer::End) => return Err(1),
+            Ok(Answer::Interrupted) => continue,
             Err(e) => {
                 eprintln!("login: {e}");
                 return Err(1);

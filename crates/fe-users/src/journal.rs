@@ -48,7 +48,7 @@ impl Database {
     /// that nobody can forge further lines.
     pub fn log(&self, program: &str, message: &str) -> Result<()> {
         let file = self.path(LOG);
-        fs::create_dir_all(path::parent(&file).unwrap_or("."))?;
+        crate::state::ensure_dir_all(path::parent(&file).unwrap_or("."), 0o755)?;
         if fs::metadata(&file).is_ok_and(|m| m.len() >= ROTATE_AT) {
             // Two programs may try at once, the second finds nothing to move.
             match fs::rename(&file, &format!("{file}.1")) {
@@ -57,13 +57,24 @@ impl Database {
             }
         }
         let time = DateTime::from_unix_nanos(SystemTime::now().unix_nanos()).format("%F %T");
-        let line = format!("{time} UTC {program}: {}\n", printable(message));
+        let line = format!(
+            "{time} UTC {}: {}\n",
+            printable(program),
+            printable(message)
+        );
         let mut out = fs::OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
             .custom_flags(open::NOFOLLOW)
             .open(&file)?;
+        let meta = out.metadata()?;
+        if !meta.is_file() {
+            return Err(crate::Error::Insecure);
+        }
+        if meta.mode() != 0o600 {
+            let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+        }
         // One write, so that lines of different programs do not mix.
         out.write_all(line.as_bytes())?;
         Ok(())
@@ -88,7 +99,7 @@ impl Database {
             return Ok(());
         }
         let dir = self.path(LAST);
-        fs::create_dir_all(&dir)?;
+        crate::state::ensure_dir_all(&dir, 0o755)?;
         let line = format!("{} {}\n", now_seconds(), printable(from));
         fs::write_atomic_mode(&path::join(&dir, name), line, 0o644)?;
         Ok(())

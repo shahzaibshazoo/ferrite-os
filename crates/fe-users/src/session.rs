@@ -27,18 +27,43 @@ pub struct Session {
     directory: String,
 }
 
-/// Whether the user can make `dir` the working directory.
+/// Whether the user can traverse `meta` as a directory.
+fn dir_traversable(meta: &fs::Metadata, uid: u32, gid: u32) -> bool {
+    if !meta.is_dir() {
+        return false;
+    }
+    if uid == 0 {
+        return true;
+    }
+    let bit = if meta.uid() == uid {
+        0o100
+    } else if meta.gid() == gid {
+        0o010
+    } else {
+        0o001
+    };
+    meta.mode() & bit != 0
+}
+
+/// Whether the user can make `dir` the working directory, checking execute
+/// bits on `dir` and every ancestor up to `/`.
 fn can_enter(dir: &str, uid: u32, gid: u32) -> bool {
-    fs::metadata(dir).is_ok_and(|m| {
-        let bit = if m.uid() == uid {
-            0o100
-        } else if m.gid() == gid {
-            0o010
-        } else {
-            0o001
+    let Ok(canonical) = fs::canonicalize(dir) else {
+        return false;
+    };
+    let mut cur = canonical.as_str();
+    loop {
+        let Ok(meta) = fs::metadata(cur) else {
+            return false;
         };
-        m.is_dir() && (uid == 0 || m.mode() & bit != 0)
-    })
+        if !dir_traversable(&meta, uid, gid) {
+            return false;
+        }
+        match path::parent(cur) {
+            Some(parent) if !parent.is_empty() && parent != cur => cur = parent,
+            _ => return true,
+        }
+    }
 }
 
 impl Database {
