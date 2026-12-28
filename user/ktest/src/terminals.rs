@@ -395,10 +395,7 @@ pub fn ctty_and_ro_ioctl() -> Check {
         )) as i32;
         let r = spawn_with_ctty(&program, fd);
         let _ = call(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
-        check!(
-            matches!(r, Err(Errno::EACCES | Errno::EPERM)),
-            "ctty with {label} returned {r:?}"
-        );
+        check!(r == Err(Errno::EACCES), "ctty with {label} returned {r:?}");
     }
 
     // Unprivileged user opening root's 0600 tty with flags=0 must not hijack it via ctty.
@@ -524,11 +521,7 @@ pub fn ctty_child(path: &str) -> i32 {
     };
     let r = spawn_with_ctty(&program, fd as i32);
     let _ = call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
-    if matches!(r, Err(Errno::EACCES | Errno::EPERM)) {
-        0
-    } else {
-        11
-    }
+    if r == Err(Errno::EACCES) { 0 } else { 11 }
 }
 
 pub fn winsize_leader_child() -> i32 {
