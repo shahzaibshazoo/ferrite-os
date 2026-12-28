@@ -2,9 +2,15 @@
 
 use crate::raw::call;
 use crate::{Check, check, ok};
-use fe_abi::fs::{POLLHUP, POLLIN, POLLOUT};
-use fe_abi::process::{SIGCONT, SIGHUP, SIGINT, SIGTTIN, SIGWINCH, WUNTRACED};
-use fe_abi::tty::{IOCTL_GET_WINSIZE, IOCTL_SET_WINSIZE, Termios, WinSize};
+use fe_abi::fs::{POLLHUP, POLLIN, POLLOUT, open};
+use fe_abi::process::{
+    FdMap, KEEP_ID, SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGTTIN, SIGTTOU, SIGWINCH,
+    SPAWN_NEW_SESSION, SpawnArgs, Str, WUNTRACED,
+};
+use fe_abi::tty::{
+    IOCTL_GET_FOREGROUND, IOCTL_GET_TERMIOS, IOCTL_GET_WINSIZE, IOCTL_SET_FOREGROUND,
+    IOCTL_SET_TERMIOS, IOCTL_SET_WINSIZE, Termios, WinSize,
+};
 use fe_abi::{Errno, nr};
 use fe_ulib::poll::{self, pollfd};
 use fe_ulib::prelude::*;
@@ -338,5 +344,231 @@ pub fn ioctl_child(path: &str) -> i32 {
     if r_set != Err(Errno::EBADF) {
         return 12;
     }
+    0
+}
+
+fn spawn_with_ctty(program: &str, fd: i32) -> Result<usize, Errno> {
+    let arg0 = Str::new(program);
+    let arg1 = Str::new("nothing-of-that-name");
+    let argv = [arg0, arg1];
+    let map = [FdMap {
+        parent: fd,
+        child: 0,
+    }];
+    let args = SpawnArgs {
+        path: Str::new(program),
+        argv: argv.as_ptr(),
+        argc: argv.len(),
+        envp: core::ptr::null(),
+        envc: 0,
+        fds: map.as_ptr(),
+        fd_count: map.len(),
+        cwd: Str::EMPTY,
+        uid: KEEP_ID,
+        gid: KEEP_ID,
+        flags: SPAWN_NEW_SESSION,
+        ctty: 0,
+        pgid: 0,
+        _pad: 0,
+    };
+    call(
+        nr::SPAWN,
+        [&args as *const SpawnArgs as usize, 0, 0, 0, 0, 0],
+    )
+}
+
+/// Finding 1 & 7: ctty requires both READ and WRITE; mutating TTY ioctls require WRITE and may_change.
+pub fn ctty_and_ro_ioctl() -> Check {
+    let pty = ok!(Pty::open());
+    let path = ok!(pty.path());
+    let program = env::args().next().unwrap_or_default();
+
+    // 1. Flag-0, READ-only, and WRITE-only descriptors must be rejected as ctty with EACCES.
+    for (label, flags) in [
+        ("flags=0", 0u32),
+        ("READ-only", open::READ),
+        ("WRITE-only", open::WRITE),
+    ] {
+        let fd = ok!(call(
+            nr::OPEN,
+            [path.as_ptr() as usize, path.len(), flags as usize, 0, 0, 0]
+        )) as i32;
+        let r = spawn_with_ctty(&program, fd);
+        let _ = call(nr::CLOSE, [fd as usize, 0, 0, 0, 0, 0]);
+        check!(
+            matches!(r, Err(Errno::EACCES | Errno::EPERM)),
+            "ctty with {label} returned {r:?}"
+        );
+    }
+
+    // Unprivileged user opening root's 0600 tty with flags=0 must not hijack it via ctty.
+    let status = ok!(Command::new(&program)
+        .args(["child-ctty", &path])
+        .uid(1234)
+        .gid(1234)
+        .status());
+    check!(status.code() == Some(0), "child-ctty failed: {status:?}");
+
+    // 2. O_RDONLY descriptor can run GET ioctls, but mutating TTY ioctls must fail with EBADF.
+    let ro_fd = ok!(call(
+        nr::OPEN,
+        [
+            path.as_ptr() as usize,
+            path.len(),
+            open::READ as usize,
+            0,
+            0,
+            0,
+        ]
+    ));
+    let mut ws = WinSize::default();
+    let mut ts = Termios::default();
+    let mut fg: i32 = 0;
+    let g_ws = call(
+        nr::IOCTL,
+        [
+            ro_fd,
+            IOCTL_GET_WINSIZE,
+            &mut ws as *mut WinSize as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    let g_ts = call(
+        nr::IOCTL,
+        [
+            ro_fd,
+            IOCTL_GET_TERMIOS,
+            &mut ts as *mut Termios as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    let g_fg = call(
+        nr::IOCTL,
+        [
+            ro_fd,
+            IOCTL_GET_FOREGROUND,
+            &mut fg as *mut i32 as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    let s_ws = call(
+        nr::IOCTL,
+        [
+            ro_fd,
+            IOCTL_SET_WINSIZE,
+            &ws as *const WinSize as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    let s_ts = call(
+        nr::IOCTL,
+        [
+            ro_fd,
+            IOCTL_SET_TERMIOS,
+            &ts as *const Termios as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    let s_fg = call(
+        nr::IOCTL,
+        [
+            ro_fd,
+            IOCTL_SET_FOREGROUND,
+            &fg as *const i32 as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    let _ = call(nr::CLOSE, [ro_fd, 0, 0, 0, 0, 0]);
+    check!(g_ws == Ok(0), "O_RDONLY GET_WINSIZE gave {g_ws:?}");
+    check!(g_ts == Ok(0), "O_RDONLY GET_TERMIOS gave {g_ts:?}");
+    check!(g_fg == Ok(0), "O_RDONLY GET_FOREGROUND gave {g_fg:?}");
+    check!(
+        s_ws == Err(Errno::EBADF),
+        "O_RDONLY SET_WINSIZE gave {s_ws:?}"
+    );
+    check!(
+        s_ts == Err(Errno::EBADF),
+        "O_RDONLY SET_TERMIOS gave {s_ts:?}"
+    );
+    check!(
+        s_fg == Err(Errno::EBADF),
+        "O_RDONLY SET_FOREGROUND gave {s_fg:?}"
+    );
+
+    // 3. Background process calling IOCTL_SET_WINSIZE must hit may_change() (SIGTTOU).
+    let mut leader_child = ok!(leader(&pty, "child-winsize-leader"));
+    let st = ok!(leader_child.wait());
+    check!(
+        st.code() == Some(0),
+        "winsize background check failed: {st:?}"
+    );
+    Ok(())
+}
+
+pub fn ctty_child(path: &str) -> i32 {
+    let program = env::args().next().unwrap_or_default();
+    let Ok(fd) = call(nr::OPEN, [path.as_ptr() as usize, path.len(), 0, 0, 0, 0]) else {
+        return 10;
+    };
+    let r = spawn_with_ctty(&program, fd as i32);
+    let _ = call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    if matches!(r, Err(Errno::EACCES | Errno::EPERM)) {
+        0
+    } else {
+        11
+    }
+}
+
+pub fn winsize_leader_child() -> i32 {
+    let run = || -> Check {
+        let program = env::args().next().unwrap_or_default();
+        let mut child = ok!(Command::new(&program)
+            .arg("child-winsize-bg")
+            .process_group(0)
+            .spawn());
+        let pid = child.id() as i32;
+        let news = ok!(process::waitpid(pid, WUNTRACED));
+        let stopped = news.and_then(|(_, s)| s.stopped_signal());
+        let _ = process::kill(pid, SIGKILL);
+        let _ = child.wait();
+        check!(stopped == Some(SIGTTOU), "expected SIGTTOU, got {news:?}");
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("winsize leader: {e}");
+            1
+        }
+    }
+}
+
+pub fn winsize_bg_child() -> i32 {
+    let Ok(tty) = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    else {
+        return 10;
+    };
+    let ws = WinSize {
+        rows: 40,
+        cols: 80,
+        xpixel: 0,
+        ypixel: 0,
+    };
+    let _ = term::set_size(&tty, ws);
     0
 }

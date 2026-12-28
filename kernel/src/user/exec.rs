@@ -16,7 +16,7 @@ use crate::sched;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use fe_abi::fs::PATH_MAX;
+use fe_abi::fs::{PATH_MAX, open};
 use fe_abi::process::*;
 use fe_abi::{Errno, Result, USER_END, USER_MMAP_BASE, USER_STACK_SIZE, USER_STACK_TOP};
 
@@ -375,10 +375,15 @@ pub fn spawn(c: &Call) -> Result<usize> {
         Arc::new(tree::vfs().chdir(&identity.cred, &origin, &cwd)?)
     };
     let terminal = if a.ctty >= 0 {
-        let object = files.get(a.ctty)?.object().clone();
+        let file = files.get(a.ctty)?;
+        let object = file.object().clone();
         if object.terminal().is_none() {
             return Err(Errno::ENOTTY);
         }
+        // Acquiring a controlling terminal grants /dev/tty access to the session, so both
+        // read and write access on the passed descriptor are required.
+        file.need(open::READ).map_err(|_| Errno::EACCES)?;
+        file.need(open::WRITE).map_err(|_| Errno::EACCES)?;
         Some(object)
     } else {
         None

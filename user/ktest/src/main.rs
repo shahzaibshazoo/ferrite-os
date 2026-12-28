@@ -79,6 +79,7 @@ const CHECKS: &[(&str, fn() -> Check)] = &[
     ("jobs", terminals::jobs),
     ("hang-up", terminals::hang_up),
     ("ioctl-rights", terminals::ioctl_rights),
+    ("ctty-rights", terminals::ctty_and_ro_ioctl),
     ("tcp", inet::tcp),
     ("net-errors", inet::errors),
     ("net-load", inet::load),
@@ -109,6 +110,9 @@ fn main() -> i32 {
             "pipe-quota" => files::pipe_quota_child(),
             "klog" => files::klog_child(),
             "ioctl" => terminals::ioctl_child(wanted.get(1).map_or("", |s| s)),
+            "ctty" => terminals::ctty_child(wanted.get(1).map_or("", |s| s)),
+            "winsize-leader" => terminals::winsize_leader_child(),
+            "winsize-bg" => terminals::winsize_bg_child(),
             _ => 2,
         };
     }

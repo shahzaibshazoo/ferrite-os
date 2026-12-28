@@ -57,7 +57,14 @@ pub trait File: Send + Sync {
     }
 
     /// `argument` is a pointer into `space` for all requests of `fe_abi::tty`.
-    fn ioctl(&self, _request: usize, _argument: usize, _space: &AddressSpace) -> Result<usize> {
+    /// `flags` holds the open access flags of the descriptor (`open::READ`, `open::WRITE`, ...).
+    fn ioctl(
+        &self,
+        _request: usize,
+        _argument: usize,
+        _space: &AddressSpace,
+        _flags: u32,
+    ) -> Result<usize> {
         Err(Errno::ENOTTY)
     }
 

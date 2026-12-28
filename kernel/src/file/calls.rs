@@ -414,7 +414,8 @@ pub fn current_dir(c: &Call) -> Result<usize> {
 pub fn ioctl(c: &Call) -> Result<usize> {
     let file = c.file(0)?;
     file.need(open::READ | open::WRITE)?;
-    file.object().ioctl(c.args[1], c.args[2], c.space())
+    file.object()
+        .ioctl(c.args[1], c.args[2], c.space(), file.flags())
 }
 
 /// POLL
