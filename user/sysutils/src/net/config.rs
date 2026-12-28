@@ -492,12 +492,39 @@ fn format_ifconfig(ifaces: &[NetIf]) -> Vec<String> {
     out
 }
 
+fn select_ifconfig_interfaces(
+    ifaces: Vec<NetIf>,
+    wanted: Option<&str>,
+    show_all: bool,
+) -> Result<Vec<NetIf>, String> {
+    match wanted {
+        Some(name) => {
+            let found: Vec<NetIf> = ifaces.into_iter().filter(|i| if_name(i) == name).collect();
+            if found.is_empty() {
+                Err(name.to_string())
+            } else {
+                Ok(found)
+            }
+        }
+        None => {
+            if show_all {
+                Ok(ifaces)
+            } else {
+                Ok(ifaces
+                    .into_iter()
+                    .filter(|i| i.flags & NETIF_UP != 0)
+                    .collect())
+            }
+        }
+    }
+}
+
 pub fn ifconfig(args: &[String]) -> i32 {
     let command = Command::new("ifconfig")
         .about(
             "Show network interfaces in a read-only view. Use 'ip addr set' to change addresses.",
         )
-        .flag('a', "all", "Show all interfaces")
+        .flag('a', "all", "Show all interfaces including down ones")
         .positional("IFACE", "Only this interface", 0, 1);
     let m = match common::parse(&command, args) {
         Ok(m) => m,
@@ -507,18 +534,9 @@ pub fn ifconfig(args: &[String]) -> i32 {
         Ok(list) => list,
         Err(e) => return common::fail("ifconfig", "cannot list interfaces", e),
     };
-    let selected: Vec<NetIf> = match m.positional(0) {
-        Some(wanted) => {
-            let found: Vec<NetIf> = ifaces
-                .into_iter()
-                .filter(|i| if_name(i) == wanted)
-                .collect();
-            if found.is_empty() {
-                return common::fail("ifconfig", wanted, "no such interface");
-            }
-            found
-        }
-        None => ifaces,
+    let selected = match select_ifconfig_interfaces(ifaces, m.positional(0), m.flag("all")) {
+        Ok(list) => list,
+        Err(wanted) => return common::fail("ifconfig", &wanted, "no such interface"),
     };
     for line in format_ifconfig(&selected) {
         println!("{line}");
@@ -534,6 +552,36 @@ pub fn magic_packet(mac: [u8; 6]) -> [u8; 102] {
         packet[at..at + 6].copy_from_slice(&mac);
     }
     packet
+}
+
+fn wol_send_all<F>(
+    macs: &[[u8; 6]],
+    count: usize,
+    dest_ip: Ipv4Addr,
+    port: u16,
+    mut send: F,
+) -> (i32, Vec<String>)
+where
+    F: FnMut(&[u8; 102]) -> fe_ulib::io::Result<()>,
+{
+    let mut code = 0;
+    let mut messages = Vec::new();
+    for &mac in macs {
+        let packet = magic_packet(mac);
+        let label = format_mac(mac);
+        let mut ok = true;
+        for _ in 0..count {
+            if let Err(e) = send(&packet) {
+                code = common::fail("wol", &label, e);
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            messages.push(format!("Sent magic packet to {label} via {dest_ip}:{port}"));
+        }
+    }
+    (code, messages)
 }
 
 pub fn wol(args: &[String]) -> i32 {
@@ -600,19 +648,11 @@ pub fn wol(args: &[String]) -> i32 {
     };
     let _ = socket.set_broadcast(true);
     let target = SocketAddrV4::new(dest_ip, port);
-    let mut code = 0;
-    for mac in macs {
-        let packet = magic_packet(mac);
-        let label = format_mac(mac);
-        for _ in 0..count {
-            if let Err(e) = socket.send_to(&packet, target) {
-                code = common::fail("wol", &label, e);
-                break;
-            }
-        }
-        if code == 0 {
-            println!("Sent magic packet to {label} via {dest_ip}:{port}");
-        }
+    let (code, messages) = wol_send_all(&macs, count, dest_ip, port, |pkt| {
+        socket.send_to(pkt, target).map(|_| ())
+    });
+    for msg in messages {
+        println!("{msg}");
     }
     code
 }
@@ -740,5 +780,48 @@ mod tests {
         let (n, _) = listener.recv_from(&mut buf).unwrap();
         assert_eq!(n, 102);
         assert_eq!(&buf[..102], &pkt);
+    }
+    #[test]
+    fn ifconfig_all_flag_controls_down_interfaces() {
+        let mut ifaces = sample_ifaces();
+        let mut down = NetIf::default();
+        down.name[..4].copy_from_slice(b"eth1");
+        down.flags = 0;
+        ifaces.push(down);
+
+        let default_view = select_ifconfig_interfaces(ifaces.clone(), None, false).unwrap();
+        assert_eq!(default_view.len(), 2);
+        assert!(default_view.iter().all(|i| if_name(i) != "eth1"));
+
+        let all_view = select_ifconfig_interfaces(ifaces.clone(), None, true).unwrap();
+        assert_eq!(all_view.len(), 3);
+        assert!(all_view.iter().any(|i| if_name(i) == "eth1"));
+
+        let named_view = select_ifconfig_interfaces(ifaces, Some("eth1"), false).unwrap();
+        assert_eq!(named_view.len(), 1);
+        assert_eq!(if_name(&named_view[0]), "eth1");
+    }
+
+    #[test]
+    fn wol_reports_later_mac_success_after_earlier_failure() {
+        let macs = [
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+            [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+        ];
+        let mut calls = 0usize;
+        let (code, messages) = wol_send_all(&macs, 1, Ipv4Addr::LOCALHOST, 9, |_| {
+            calls += 1;
+            if calls == 1 {
+                Err(fe_ulib::Errno::EIO)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(code, 1);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0],
+            "Sent magic packet to aa:bb:cc:dd:ee:ff via 127.0.0.1:9"
+        );
     }
 }

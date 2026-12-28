@@ -12,6 +12,7 @@ use crate::common;
 
 const DNS_PORT: u16 = 53;
 const CLASS_IN: u16 = 1;
+const HEADER_LEN: usize = 12;
 const NAME_WIRE_MAX: usize = 255;
 const STRAY_MAX: usize = 64;
 const MAX_RECORDS: usize = 256;
@@ -196,7 +197,7 @@ fn read_name(msg: &[u8], start: usize) -> Option<(String, usize)> {
             }
             0xC0 => {
                 let ptr = usize::from(read_u16(msg, at)? & 0x3FFF);
-                if ptr >= lowest {
+                if ptr < HEADER_LEN || ptr >= lowest {
                     return None;
                 }
                 end.get_or_insert(at + 2);
@@ -953,5 +954,32 @@ mod tests {
         .unwrap();
         assert_eq!(resp.answers[0].data, RData::Ptr("localhost.test".into()));
         tcp_server.join().unwrap();
+    }
+    #[test]
+    fn rejects_compression_pointer_into_dns_header() {
+        let qname = encode_name("example.test").unwrap();
+        // Byte 4 of the 12-byte DNS header is the high byte of QDCOUNT (0x00),
+        // which looks like a root label terminator if header pointers are not rejected.
+        let msg = build_reply(
+            0x4242,
+            0x8180,
+            &qname,
+            QType::A.code(),
+            &[(&[0xC0, 4], QType::A.code(), &[127, 0, 0, 1])],
+        );
+        let owner_at = 12 + qname.len() + 4;
+        assert!(read_name(&msg, owner_at).is_none());
+        assert!(parse_response(&msg, 0x4242).is_none());
+
+        // Pointer to byte 11 (last byte of header) must also be rejected.
+        let msg11 = build_reply(
+            0x4242,
+            0x8180,
+            &qname,
+            QType::A.code(),
+            &[(&[0xC0, 11], QType::A.code(), &[127, 0, 0, 1])],
+        );
+        assert!(read_name(&msg11, owner_at).is_none());
+        assert!(parse_response(&msg11, 0x4242).is_none());
     }
 }

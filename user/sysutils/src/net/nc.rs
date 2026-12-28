@@ -16,6 +16,9 @@ use crate::net::{parse_duration_secs, parse_port, resolve_one};
 
 const TCP_BUF: usize = 16 * 1024;
 const UDP_BUF: usize = 65_535;
+const MAX_UDP_PAYLOAD: usize = 65_507;
+const UDP_SEND_CHUNK: usize = 8192;
+const _: () = assert!(UDP_SEND_CHUNK <= MAX_UDP_PAYLOAD);
 const POLL_STEP: Duration = Duration::from_millis(200);
 const STDIN_FD: RawFd = 0;
 
@@ -372,38 +375,96 @@ fn relay_tcp_stdio(stream: &mut TcpStream, opts: &Options) -> io::Result<()> {
     res
 }
 
-fn relay_udp_stdio(
+fn send_udp_datagram(
+    socket: &UdpSocket,
+    chunk: &[u8],
+    target: SocketAddr,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    let deadline = timeout.map(|t| Instant::now() + t);
+    loop {
+        if interrupted() {
+            return Err(Errno::EINTR);
+        }
+        match socket.send_to(chunk, target) {
+            Ok(_) => return Ok(()),
+            Err(Errno::EINTR) => continue,
+            Err(Errno::EAGAIN) => {
+                let step = match deadline {
+                    Some(dl) => {
+                        let left = dl.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(Errno::ETIMEDOUT);
+                        }
+                        left.min(POLL_STEP)
+                    }
+                    None => POLL_STEP,
+                };
+                match poll::wait_writable(socket, Some(step)) {
+                    Ok(_) | Err(Errno::EINTR) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn send_udp_chunked(
+    socket: &UdpSocket,
+    data: &[u8],
+    target: SocketAddr,
+    crlf: bool,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
+    if crlf {
+        let expanded = expand_crlf(data);
+        for chunk in expanded.chunks(UDP_SEND_CHUNK) {
+            send_udp_datagram(socket, chunk, target, timeout)?;
+        }
+    } else {
+        for chunk in data.chunks(UDP_SEND_CHUNK) {
+            send_udp_datagram(socket, chunk, target, timeout)?;
+        }
+    }
+    Ok(())
+}
+
+fn relay_udp_fds(
     socket: &UdpSocket,
     initial_peer: Option<SocketAddr>,
+    in_fd: RawFd,
+    read_in: &mut impl FnMut(&mut [u8]) -> io::Result<usize>,
+    out: &mut impl FnMut(&[u8]) -> io::Result<()>,
     opts: &Options,
 ) -> io::Result<()> {
     socket.set_nonblocking(true)?;
-    let mut stdout = common::Stdout::new();
-    let mut buf = vec![0u8; UDP_BUF];
+    let mut recv_buf = vec![0u8; UDP_BUF];
+    let mut send_buf = vec![0u8; UDP_SEND_CHUNK];
     let mut peer = initial_peer;
     let mut stdin_open = true;
     let mut stdin_closed_at: Option<Instant> = None;
     let mut last_activity = Instant::now();
 
-    let result = loop {
+    loop {
         if interrupted() {
-            break Ok(());
+            return Ok(());
         }
         if let Some(limit) = opts.timeout
             && last_activity.elapsed() >= limit
         {
-            break Err(Errno::ETIMEDOUT);
+            return Err(Errno::ETIMEDOUT);
         }
         if let (Some(closed_at), Some(q)) = (stdin_closed_at, opts.quit_after)
             && closed_at.elapsed() >= q
         {
-            break Ok(());
+            return Ok(());
         }
 
         let mut fds = Vec::with_capacity(2);
         fds.push(poll::pollfd(socket, POLLIN));
         if stdin_open {
-            fds.push(poll::pollfd(&STDIN_FD, POLLIN));
+            fds.push(poll::pollfd(&in_fd, POLLIN));
         }
 
         let wait = match opts.timeout {
@@ -418,11 +479,11 @@ fn relay_udp_stdio(
             Ok(0) => continue,
             Ok(_) => {}
             Err(Errno::EINTR) => continue,
-            Err(e) => break Err(e),
+            Err(e) => return Err(e),
         }
 
         if fds[0].revents & (POLLIN | POLLHUP | POLLERR) != 0 {
-            match socket.recv_from(&mut buf) {
+            match socket.recv_from(&mut recv_buf) {
                 Ok((n, from)) => {
                     last_activity = Instant::now();
                     if peer.is_none() {
@@ -431,47 +492,52 @@ fn relay_udp_stdio(
                             eprintln!("nc: UDP peer {from}");
                         }
                     }
-                    if let Err(e) = stdout.write(&buf[..n.min(buf.len())]) {
-                        break Err(e);
-                    }
+                    out(&recv_buf[..n.min(recv_buf.len())])?;
                 }
                 Err(Errno::EAGAIN | Errno::EINTR) => {}
-                Err(e) => break Err(e),
+                Err(e) => return Err(e),
             }
         }
 
         if stdin_open && fds.len() > 1 && fds[1].revents & (POLLIN | POLLHUP | POLLERR) != 0 {
-            match io::stdin().read(&mut buf) {
+            match read_in(&mut send_buf) {
                 Ok(0) => {
                     stdin_open = false;
                     stdin_closed_at = Some(Instant::now());
                     if opts.quit_after == Some(Duration::ZERO) {
-                        break Ok(());
+                        return Ok(());
                     }
                 }
                 Ok(n) => {
                     last_activity = Instant::now();
                     if let Some(target) = peer {
-                        let slice = &buf[..n.min(buf.len())];
-                        let send_res = if opts.crlf {
-                            let expanded = expand_crlf(slice);
-                            socket.send_to(&expanded, target)
-                        } else {
-                            socket.send_to(slice, target)
-                        };
-                        if let Err(e) = send_res {
-                            break Err(e);
-                        }
+                        let slice = &send_buf[..n.min(send_buf.len())];
+                        send_udp_chunked(socket, slice, target, opts.crlf, opts.timeout)?;
                     }
                 }
                 Err(Errno::EAGAIN | Errno::EINTR) => {}
-                Err(e) => break Err(e),
+                Err(e) => return Err(e),
             }
         }
-    };
+    }
+}
 
+fn relay_udp_stdio(
+    socket: &UdpSocket,
+    initial_peer: Option<SocketAddr>,
+    opts: &Options,
+) -> io::Result<()> {
+    let mut stdout = common::Stdout::new();
+    let res = relay_udp_fds(
+        socket,
+        initial_peer,
+        STDIN_FD,
+        &mut |buf| io::stdin().read(buf),
+        &mut |chunk| stdout.write(chunk),
+        opts,
+    );
     let _ = stdout.finish();
-    result
+    res
 }
 
 fn accept_with_timeout(
@@ -778,5 +844,75 @@ mod tests {
             ])),
             1
         );
+    }
+    #[test]
+    fn udp_large_70k_stream_and_crlf_do_not_fail_with_emsgsize() {
+        use fe_ulib::poll::AsFd;
+        use fe_ulib::{env, fs, path};
+
+        for (crlf, fill_byte, expected_len) in
+            [(false, b'A', 70_000usize), (true, b'\n', 140_000usize)]
+        {
+            let tmp = path::join(
+                &env::temp_dir(),
+                &format!(
+                    "ferrite-nc-udp-{}-{}-{}",
+                    fe_ulib::process::id(),
+                    fe_ulib::rand::u64(),
+                    usize::from(crlf)
+                ),
+            );
+            fs::write(&tmp, vec![fill_byte; 70_000]).unwrap();
+            let mut input = fs::File::open(&tmp).unwrap();
+            let in_fd = input.as_raw_fd();
+
+            let srv = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let target = srv.local_addr().unwrap();
+            srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+            let recv_handle = thread::spawn(move || {
+                let mut total = 0usize;
+                let mut rbuf = vec![0u8; UDP_BUF];
+                while total < expected_len {
+                    match srv.recv_from(&mut rbuf) {
+                        Ok((n, _)) => total += n,
+                        Err(_) => break,
+                    }
+                }
+                total
+            });
+
+            let cli = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let opts = Options {
+                listen: false,
+                udp: true,
+                zero_io: false,
+                keep_listening: false,
+                verbose: false,
+                crlf,
+                source_addr: None,
+                local_port: None,
+                timeout: Some(Duration::from_secs(2)),
+                quit_after: Some(Duration::ZERO),
+                host: None,
+                port: None,
+            };
+            let mut out = Vec::new();
+            let res = relay_udp_fds(
+                &cli,
+                Some(target),
+                in_fd,
+                &mut |b| input.read(b),
+                &mut |chunk| {
+                    out.extend_from_slice(chunk);
+                    Ok(())
+                },
+                &opts,
+            );
+            let _ = fs::remove_file(&tmp);
+            res.unwrap();
+            let received = recv_handle.join().unwrap();
+            assert_eq!(received, expected_len);
+        }
     }
 }
