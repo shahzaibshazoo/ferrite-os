@@ -1784,61 +1784,65 @@ pub fn execute(paths: &WorkspacePaths, opts: &RunOptions) -> Result<(), XtaskErr
     }
 
     let mut session = QemuSession::spawn_qemu(&cfg, None, true, owns_qmp_socket)?;
+    run_managed_session(&mut session, opts)
+}
+
+/// Drives QMP actions, screenshot capture and timeout handling for a spawned [`QemuSession`].
+pub fn run_managed_session(session: &mut QemuSession, opts: &RunOptions) -> Result<(), XtaskError> {
+    let has_qmp_actions = opts.screenshot.is_some() || opts.keys.is_some() || opts.click.is_some();
     let start = Instant::now();
+    let configured_secs = opts.timeout_secs.unwrap_or(0);
     let deadline = opts.timeout_secs.map(|s| start + Duration::from_secs(s));
 
     if has_qmp_actions {
-        let qmp_timeout = remaining_or_default(deadline, Duration::from_secs(15))?;
+        let qmp_timeout = remaining_or_default(deadline, Duration::from_secs(15), configured_secs)?;
         let mut qmp = session.connect_qmp(qmp_timeout)?;
 
         if opts.screenshot.is_some() && opts.screenshot_delay_secs > 0 {
             sleep_with_watchdog(
-                &mut session,
+                session,
                 Duration::from_secs(opts.screenshot_delay_secs),
                 deadline,
+                configured_secs,
             )?;
         }
 
         if let Some(ref spec) = opts.keys {
-            let t = remaining_or_default(deadline, Duration::from_secs(10))?;
+            let t = remaining_or_default(deadline, Duration::from_secs(10), configured_secs)?;
             println!("run: sending QMP keys '{spec}'");
             qmp.send_keys(spec, t)?;
         }
 
         if let Some(point) = opts.click {
-            let t = remaining_or_default(deadline, Duration::from_secs(10))?;
+            let t = remaining_or_default(deadline, Duration::from_secs(10), configured_secs)?;
             println!("run: sending QMP click at {},{}", point.x, point.y);
             qmp.click(point, DEFAULT_SCREEN_WIDTH, DEFAULT_SCREEN_HEIGHT, t)?;
         }
 
         if let Some(ref shot_path) = opts.screenshot {
             if opts.keys.is_some() || opts.click.is_some() {
-                sleep_with_watchdog(&mut session, Duration::from_millis(250), deadline)?;
+                sleep_with_watchdog(
+                    session,
+                    Duration::from_millis(250),
+                    deadline,
+                    configured_secs,
+                )?;
             }
-            let t = remaining_or_default(deadline, Duration::from_secs(15))?;
+            let t = remaining_or_default(deadline, Duration::from_secs(15), configured_secs)?;
             qmp.screendump(shot_path, t)?;
             println!("run: saved screenshot to {}", shot_path.display());
         }
 
-        if opts.headless && opts.timeout_secs.is_none() {
+        if opts.headless && (opts.screenshot.is_some() || opts.timeout_secs.is_none()) {
+            let _ = qmp.quit(Duration::from_secs(2));
+            drop(qmp);
             let _ = session.shutdown_or_kill(Duration::from_secs(3));
             return Ok(());
         }
     }
 
     if let Some(dl) = deadline {
-        let remaining = dl.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let _ = session.shutdown_or_kill(Duration::from_secs(2));
-            return Err(XtaskError::Process {
-                program: "qemu-pi4".to_string(),
-                reason: format!(
-                    "emulator exceeded {}s timeout and was terminated",
-                    opts.timeout_secs.unwrap_or(0)
-                ),
-            });
-        }
-        let status = session.wait_exit(remaining)?;
+        let status = wait_until_deadline(session, dl, configured_secs)?;
         if !status.success() {
             return Err(XtaskError::Process {
                 program: "qemu-pi4".to_string(),
@@ -1850,6 +1854,7 @@ pub fn execute(paths: &WorkspacePaths, opts: &RunOptions) -> Result<(), XtaskErr
 
     loop {
         if let Some(status) = session.try_wait()? {
+            session.join_readers();
             if !status.success() {
                 return Err(XtaskError::Process {
                     program: "qemu-pi4".to_string(),
@@ -1862,9 +1867,32 @@ pub fn execute(paths: &WorkspacePaths, opts: &RunOptions) -> Result<(), XtaskErr
     }
 }
 
+fn wait_until_deadline(
+    session: &mut QemuSession,
+    deadline: Instant,
+    configured_secs: u64,
+) -> Result<ExitStatus, XtaskError> {
+    loop {
+        if let Some(status) = session.try_wait()? {
+            session.join_readers();
+            return Ok(status);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = session.shutdown_or_kill(Duration::from_secs(2));
+            return Err(XtaskError::Process {
+                program: "qemu-pi4".to_string(),
+                reason: format!("emulator exceeded {configured_secs}s timeout and was terminated"),
+            });
+        }
+        thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+}
+
 fn remaining_or_default(
     deadline: Option<Instant>,
     fallback: Duration,
+    configured_secs: u64,
 ) -> Result<Duration, XtaskError> {
     match deadline {
         Some(dl) => {
@@ -1872,7 +1900,9 @@ fn remaining_or_default(
             if rem.is_zero() {
                 Err(XtaskError::Process {
                     program: "qemu-pi4".to_string(),
-                    reason: "emulator timeout reached before QMP action completed".to_string(),
+                    reason: format!(
+                        "emulator exceeded {configured_secs}s timeout before QMP action completed"
+                    ),
                 })
             } else {
                 Ok(rem.min(fallback))
@@ -1886,6 +1916,7 @@ fn sleep_with_watchdog(
     session: &mut QemuSession,
     delay: Duration,
     deadline: Option<Instant>,
+    configured_secs: u64,
 ) -> Result<(), XtaskError> {
     let target = Instant::now() + delay;
     while Instant::now() < target {
@@ -1895,7 +1926,7 @@ fn sleep_with_watchdog(
             let _ = session.shutdown_or_kill(Duration::from_secs(2));
             return Err(XtaskError::Process {
                 program: "qemu-pi4".to_string(),
-                reason: "emulator timeout reached during delay".to_string(),
+                reason: format!("emulator exceeded {configured_secs}s timeout during delay"),
             });
         }
         if let Some(status) = session.try_wait()? {

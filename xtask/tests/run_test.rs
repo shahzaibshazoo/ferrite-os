@@ -22,8 +22,9 @@ use fe_util::json::{self, Value};
 use xtask::config::EXIT_USAGE;
 use xtask::paths::WorkspacePaths;
 use xtask::run::{
-    ClickPoint, QemuLaunchConfig, QemuSession, QmpClient, allocate_loopback_port, build_qemu_args,
-    resolve_qemu_binary, unique_qmp_socket_path, validate_screenshot_bytes,
+    ClickPoint, QemuLaunchConfig, QemuSession, QmpClient, RunOptions, allocate_loopback_port,
+    build_qemu_args, resolve_qemu_binary, run_managed_session, unique_qmp_socket_path,
+    validate_screenshot_bytes,
 };
 use xtask::test::{
     SerialCredentials, format_test_list, run_boot_check, run_command_with_timeout,
@@ -766,4 +767,107 @@ fn run_command_with_timeout_drains_large_stdout_and_stderr_without_deadlock() {
         output.len()
     );
     assert!(output.contains("AAAA"));
+}
+
+#[test]
+fn headless_screenshot_with_timeout_exits_cleanly_and_timeout_reports_configured_secs() {
+    let dir = temp_test_dir("run-shot-timeout");
+
+    // 1. Headless --screenshot with --timeout watchdog must save PNG, quit QEMU and return Ok(()).
+    let qemu_bin = resolve_qemu_binary().expect("qemu-pi4 binary available");
+    let sock_path = unique_qmp_socket_path(&dir, "shot").expect("qmp sock");
+    let shot_path = dir.join("headless-shot.png");
+    let mut cmd = ProcessCommand::new(&qemu_bin);
+    cmd.args([
+        "-M",
+        "raspi4b",
+        "-display",
+        "none",
+        "-serial",
+        "stdio",
+        "-S",
+        "-qmp",
+        &format!("unix:{},server=on,wait=off", sock_path.display()),
+    ]);
+    let mut session =
+        QemuSession::spawn_command(cmd, "qemu-pi4", Some(sock_path.clone()), true, None, false)
+            .expect("spawn headless qemu");
+
+    let shot_opts = RunOptions {
+        image: dir.join("none.img"),
+        kernel: dir.join("kernel8.img"),
+        initrd: dir.join("system.img"),
+        dtb: dir.join("dtb"),
+        append: None,
+        ssh_port: 0,
+        usb: false,
+        headless: true,
+        qmp: Some(sock_path),
+        screenshot: Some(shot_path.clone()),
+        screenshot_delay_secs: 0,
+        keys: None,
+        click: None,
+        timeout_secs: Some(4),
+    };
+    let start = Instant::now();
+    run_managed_session(&mut session, &shot_opts)
+        .expect("headless --screenshot with --timeout must succeed cleanly");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "headless --screenshot idled for {elapsed:?} instead of shutting down after capture"
+    );
+    let png_bytes = fs::read(&shot_path).expect("read screenshot");
+    let (w, h) = validate_screenshot_bytes(&png_bytes).expect("valid png");
+    assert!(w > 0 && h > 0);
+
+    // 2. When a session does hit --timeout after prior QMP work, error must report configured opts.timeout_secs.
+    let sock2 = unique_qmp_socket_path(&dir, "to").expect("qmp sock 2");
+    let listener = UnixListener::bind(&sock2).expect("bind mock qmp");
+    let server = thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut writer = stream.try_clone().expect("clone");
+            let mut reader = BufReader::new(stream);
+            let _ = writeln!(writer, r#"{{"QMP":{{"version":{{}},"capabilities":[]}}}}"#);
+            let _ = writer.flush();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let is_input = line.contains("input-send-event");
+                if is_input {
+                    thread::sleep(Duration::from_millis(350));
+                }
+                let _ = writeln!(writer, r#"{{"return":{{}}}}"#);
+                let _ = writer.flush();
+                line.clear();
+            }
+        }
+    });
+
+    let mut hang_session = spawn_mock_guest_with_qmp("hang", sock2.clone());
+    let timeout_opts = RunOptions {
+        image: dir.join("none.img"),
+        kernel: dir.join("kernel8.img"),
+        initrd: dir.join("system.img"),
+        dtb: dir.join("dtb"),
+        append: None,
+        ssh_port: 0,
+        usb: false,
+        headless: true,
+        qmp: Some(sock2.clone()),
+        screenshot: None,
+        screenshot_delay_secs: 0,
+        keys: Some("ret".to_string()),
+        click: None,
+        timeout_secs: Some(1),
+    };
+    let err = run_managed_session(&mut hang_session, &timeout_opts).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("exceeded 1s timeout"),
+        "expected configured 1s timeout in error, got: {msg}"
+    );
+    let _ = hang_session.kill_and_reap();
+    let _ = server.join();
+    let _ = fs::remove_file(&sock2);
+    let _ = fs::remove_dir_all(&dir);
 }
