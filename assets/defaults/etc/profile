@@ -1,0 +1,6 @@
+# System-wide login shell profile for Ferrite OS
+export PATH=/bin
+export EDITOR=/bin/edit
+export PAGER=/bin/less
+export LANG=C.UTF-8
+export TERM=${TERM:-xterm-256color}
