@@ -36,24 +36,13 @@ impl WcFlags {
 }
 
 /// Incremental UTF-8 streaming counter that works across chunk boundaries.
+#[derive(Default)]
 struct Counter {
     counts: Counts,
     in_word: bool,
     line_width: u64,
     carry: [u8; 4],
     carry_len: usize,
-}
-
-impl Default for Counter {
-    fn default() -> Self {
-        Self {
-            counts: Counts::default(),
-            in_word: false,
-            line_width: 0,
-            carry: [0; 4],
-            carry_len: 0,
-        }
-    }
 }
 
 impl Counter {

@@ -834,10 +834,7 @@ pub fn sort(args: &[String]) -> i32 {
         let mut stdout_writer = BufWriter::with_capacity(BLOCK, fe_ulib::io::stdout());
         let mut prev: Option<Vec<u8>> = None;
         while let Some(item) = heap.pop() {
-            let emit = match &prev {
-                Some(p) if cfg.unique && cfg.cmp_keys(p, &item.line) == Ordering::Equal => false,
-                _ => true,
-            };
+            let emit = !matches!(&prev, Some(p) if cfg.unique && cfg.cmp_keys(p, &item.line) == Ordering::Equal);
             if emit {
                 if let Some(ref mut buf) = merged_buf {
                     buf.extend_from_slice(&item.line);

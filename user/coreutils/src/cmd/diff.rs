@@ -441,8 +441,8 @@ fn render_unified(
         let lead_ctx = lead_old.min(lead_new).min(context);
         let old_start = lead_old - lead_ctx;
         let new_start = lead_new - lead_ctx;
-        for idx in old_start..lead_old {
-            ops.push((b' ', &old[idx]));
+        for line in &old[old_start..lead_old] {
+            ops.push((b' ', line));
         }
         for c in &changes[h_start..=h_end] {
             match c.tag {
@@ -468,8 +468,8 @@ fn render_unified(
         let tail_ctx = (old.len() - tail_old)
             .min(new.len() - tail_new)
             .min(context);
-        for idx in tail_old..tail_old + tail_ctx {
-            ops.push((b' ', &old[idx]));
+        for line in &old[tail_old..tail_old + tail_ctx] {
+            ops.push((b' ', line));
         }
 
         let old_count = (tail_old + tail_ctx) - old_start;
@@ -564,9 +564,9 @@ fn render_context(
             .iter()
             .any(|c| c.tag == Tag::Delete);
         if has_del {
-            for idx in old_start..lead_old {
+            for line in &old[old_start..lead_old] {
                 out.extend_from_slice(b"  ");
-                out.extend_from_slice(&old[idx].raw);
+                out.extend_from_slice(&line.raw);
                 out.push(b'\n');
             }
             let mut j = h_start;
@@ -580,7 +580,7 @@ fn render_context(
                         }
                     }
                     Tag::Delete => {
-                        let is_change = j + 1 <= h_end && changes[j + 1].tag == Tag::Insert;
+                        let is_change = j < h_end && changes[j + 1].tag == Tag::Insert;
                         let prefix = if is_change { b"! " } else { b"- " };
                         for idx in changes[j].old.clone() {
                             out.extend_from_slice(prefix);
@@ -592,9 +592,9 @@ fn render_context(
                 }
                 j += 1;
             }
-            for idx in tail_old..old_end {
+            for line in &old[tail_old..old_end] {
                 out.extend_from_slice(b"  ");
-                out.extend_from_slice(&old[idx].raw);
+                out.extend_from_slice(&line.raw);
                 out.push(b'\n');
             }
         }
@@ -609,9 +609,9 @@ fn render_context(
             .iter()
             .any(|c| c.tag == Tag::Insert);
         if has_ins {
-            for idx in new_start..lead_new {
+            for line in &new[new_start..lead_new] {
                 out.extend_from_slice(b"  ");
-                out.extend_from_slice(&new[idx].raw);
+                out.extend_from_slice(&line.raw);
                 out.push(b'\n');
             }
             let mut j = h_start;
@@ -637,9 +637,9 @@ fn render_context(
                 }
                 j += 1;
             }
-            for idx in tail_new..new_end {
+            for line in &new[tail_new..new_end] {
                 out.extend_from_slice(b"  ");
-                out.extend_from_slice(&new[idx].raw);
+                out.extend_from_slice(&line.raw);
                 out.push(b'\n');
             }
         }
@@ -845,50 +845,48 @@ fn diff_dirs(dir1: &str, dir2: &str, opts: DiffOpts) -> i32 {
         let p2 = join(dir2, name);
         match (set1.contains(name), set2.contains(name)) {
             (true, false) => {
-                if opts.new_file {
-                    if let Ok(m1) = fs::metadata(&p1)
-                        && m1.is_file()
-                    {
-                        match read_all(&p1) {
-                            Ok(d1) => {
-                                let (differ, out) = diff_bytes(&d1, b"", &p1, &p2, opts);
-                                if differ {
-                                    put(&out);
-                                    status = status.max(1);
-                                }
-                            }
-                            Err(e) => {
-                                warn!("diff", "{p1}: {e}");
-                                status = 2;
+                if opts.new_file
+                    && let Ok(m1) = fs::metadata(&p1)
+                    && m1.is_file()
+                {
+                    match read_all(&p1) {
+                        Ok(d1) => {
+                            let (differ, out) = diff_bytes(&d1, b"", &p1, &p2, opts);
+                            if differ {
+                                put(&out);
+                                status = status.max(1);
                             }
                         }
-                        continue;
+                        Err(e) => {
+                            warn!("diff", "{p1}: {e}");
+                            status = 2;
+                        }
                     }
+                    continue;
                 }
                 let msg = format!("Only in {dir1}: {name}\n");
                 put(msg.as_bytes());
                 status = status.max(1);
             }
             (false, true) => {
-                if opts.new_file {
-                    if let Ok(m2) = fs::metadata(&p2)
-                        && m2.is_file()
-                    {
-                        match read_all(&p2) {
-                            Ok(d2) => {
-                                let (differ, out) = diff_bytes(b"", &d2, &p1, &p2, opts);
-                                if differ {
-                                    put(&out);
-                                    status = status.max(1);
-                                }
-                            }
-                            Err(e) => {
-                                warn!("diff", "{p2}: {e}");
-                                status = 2;
+                if opts.new_file
+                    && let Ok(m2) = fs::metadata(&p2)
+                    && m2.is_file()
+                {
+                    match read_all(&p2) {
+                        Ok(d2) => {
+                            let (differ, out) = diff_bytes(b"", &d2, &p1, &p2, opts);
+                            if differ {
+                                put(&out);
+                                status = status.max(1);
                             }
                         }
-                        continue;
+                        Err(e) => {
+                            warn!("diff", "{p2}: {e}");
+                            status = 2;
+                        }
                     }
+                    continue;
                 }
                 let msg = format!("Only in {dir2}: {name}\n");
                 put(msg.as_bytes());

@@ -403,27 +403,25 @@ fn follow_loop(
                         let replaced = entry.file.is_none()
                             || meta.dev() != entry.dev
                             || meta.ino() != entry.ino;
-                        if replaced {
-                            if let Ok(new_file) = File::open(&entry.path) {
-                                if entry.file.is_some() {
-                                    warn!(
-                                        "tail",
-                                        "{} has been replaced, following end of new file",
-                                        quote(&entry.path)
-                                    );
-                                } else if entry.missing_reported {
-                                    warn!(
-                                        "tail",
-                                        "{} has appeared, following new file",
-                                        quote(&entry.path)
-                                    );
-                                }
-                                entry.file = Some(new_file);
-                                entry.pos = 0;
-                                entry.dev = meta.dev();
-                                entry.ino = meta.ino();
-                                entry.missing_reported = false;
+                        if replaced && let Ok(new_file) = File::open(&entry.path) {
+                            if entry.file.is_some() {
+                                warn!(
+                                    "tail",
+                                    "{} has been replaced, following end of new file",
+                                    quote(&entry.path)
+                                );
+                            } else if entry.missing_reported {
+                                warn!(
+                                    "tail",
+                                    "{} has appeared, following new file",
+                                    quote(&entry.path)
+                                );
                             }
+                            entry.file = Some(new_file);
+                            entry.pos = 0;
+                            entry.dev = meta.dev();
+                            entry.ino = meta.ino();
+                            entry.missing_reported = false;
                         }
                     }
                     Err(e) => {
@@ -646,18 +644,18 @@ pub fn tail(args: &[String]) -> i32 {
         {
             match tail_seekable(f, mode, delim, flush) {
                 Ok(pos) => {
-                    if follow_mode != FollowMode::None {
-                        if let Input::File(owned) = input {
-                            follow_entries.push(FollowEntry {
-                                path: path.clone(),
-                                is_stdin: false,
-                                file: Some(owned),
-                                pos,
-                                dev: meta.dev(),
-                                ino: meta.ino(),
-                                missing_reported: false,
-                            });
-                        }
+                    if follow_mode != FollowMode::None
+                        && let Input::File(owned) = input
+                    {
+                        follow_entries.push(FollowEntry {
+                            path: path.clone(),
+                            is_stdin: false,
+                            file: Some(owned),
+                            pos,
+                            dev: meta.dev(),
+                            ino: meta.ino(),
+                            missing_reported: false,
+                        });
                     }
                 }
                 Err(e) => {
