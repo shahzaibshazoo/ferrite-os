@@ -1734,19 +1734,49 @@ mod tests {
         let mut sys = MockSystem::new("svc_real_proc").with_real_processes();
         let mut log = InitLog::new(false);
 
+        let cur_uid = fe_ulib::process::getuid();
+        let cur_gid = fe_ulib::process::getgid();
+        let svc_user = if cur_uid == 0 {
+            "root"
+        } else {
+            fs::create_dir_all(&sys.resolve("/etc")).unwrap();
+            let db = Database::at(sys.root());
+            db.init().unwrap();
+            let mut req = fe_users::NewUser::new("tester");
+            req.uid = Some(cur_uid);
+            req.create_home = false;
+            db.add_user(&req).unwrap();
+            if cur_gid != cur_uid {
+                let passwd_path = sys.resolve("/etc/passwd");
+                let content = fs::read_to_string(&passwd_path).unwrap();
+                let fixed = content.replace(
+                    &format!("tester:x:{cur_uid}:{cur_uid}:"),
+                    &format!("tester:x:{cur_uid}:{cur_gid}:"),
+                );
+                fs::write(&passwd_path, fixed).unwrap();
+            }
+            "tester"
+        };
+
         // Helper 1: prints enough output to rotate a small 512-byte test cap and exits cleanly.
         write_service(
             &sys,
             "chatter",
-            "exec = /bin/sh -c \"i=0; while [ $i -lt 40 ]; do echo line-$i-0123456789abcdef; i=$((i+1)); done\"\n\
-             restart = never\n",
+            &format!(
+                "exec = /bin/sh -c \"i=0; while [ $i -lt 40 ]; do echo line-$i-0123456789abcdef; i=$((i+1)); done\"\n\
+                 user = {svc_user}\n\
+                 restart = never\n"
+            ),
         );
         // Helper 2: sleeps until SIGTERM.
         write_service(
             &sys,
             "sleeper",
-            "exec = /bin/sh -c \"echo sleeper-ready; sleep 30\"\n\
-             restart = on-failure\n",
+            &format!(
+                "exec = /bin/sh -c \"echo sleeper-ready; sleep 30\"\n\
+                 user = {svc_user}\n\
+                 restart = on-failure\n"
+            ),
         );
 
         let mut sup = Supervisor::with_log_limit(&SystemSettings::default(), 512);

@@ -792,23 +792,38 @@ mod tests {
         let mut log = InitLog::new(false);
         fs::create_dir_all(&sys.resolve("/etc")).unwrap();
         fs::create_dir_all(&sys.resolve(SERVICES_DIR)).unwrap();
-        fs::write(
-            &sys.resolve("/etc/services/worker.conf"),
-            "exec = /bin/sh -c \"echo worker-started; sleep 30\"\nrestart = on-failure\n",
-        )
-        .unwrap();
-
-        // Register current host UID as an admin user in our test root so peer_uid authorizes.
+        // Register current host UID as an admin user in our test root so peer_uid authorizes
+        // and the supervised worker spawns under the current UID/GID without requiring root.
         let cur_uid = process::getuid();
+        let cur_gid = process::getgid();
         let db = Database::at(sys.root());
         db.init().unwrap();
-        if cur_uid != 0 {
+        let svc_user = if cur_uid == 0 {
+            "root"
+        } else {
             let mut req = NewUser::new("tester");
             req.admin = true;
             req.uid = Some(cur_uid);
             req.create_home = false;
             db.add_user(&req).unwrap();
-        }
+            if cur_gid != cur_uid {
+                let passwd_path = sys.resolve("/etc/passwd");
+                let content = fs::read_to_string(&passwd_path).unwrap();
+                let fixed = content.replace(
+                    &format!("tester:x:{cur_uid}:{cur_uid}:"),
+                    &format!("tester:x:{cur_uid}:{cur_gid}:"),
+                );
+                fs::write(&passwd_path, fixed).unwrap();
+            }
+            "tester"
+        };
+        fs::write(
+            &sys.resolve("/etc/services/worker.conf"),
+            format!(
+                "exec = /bin/sh -c \"echo worker-started; sleep 30\"\nuser = {svc_user}\nrestart = on-failure\n"
+            ),
+        )
+        .unwrap();
 
         let mut sup = Supervisor::new(&SystemSettings::default());
         sup.load_services(&sys, &mut log);
