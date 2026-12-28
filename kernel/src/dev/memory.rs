@@ -79,8 +79,8 @@ impl File for Messages {
         POLLOUT | if news { POLLIN } else { 0 }
     }
 
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [Some(log::queue()), None]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [Some(log::queue()), None, None]
     }
 }
 

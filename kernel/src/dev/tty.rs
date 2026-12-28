@@ -361,8 +361,8 @@ impl File for TerminalEnd {
     fn poll(&self) -> u16 {
         self.0.pty.lock().terminal_poll()
     }
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [Some(&self.0.readers), Some(&self.0.writers)]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [Some(&self.0.readers), Some(&self.0.writers), None]
     }
     fn terminal(&self) -> Option<&dyn Terminal> {
         Some(self)
@@ -425,8 +425,8 @@ impl File for MasterEnd {
     fn poll(&self) -> u16 {
         self.0.pty.lock().master_poll()
     }
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [Some(&self.0.master), None]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [Some(&self.0.master), None, None]
     }
 }
 

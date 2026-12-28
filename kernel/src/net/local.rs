@@ -2,7 +2,7 @@
 
 use super::Socket;
 use crate::file::File;
-use crate::file::pipe::Pipe;
+use crate::file::pipe::{self, Pipe};
 use crate::sync::{Once, Sleep, SleepLock, SpinLock, WaitQueue};
 use crate::time::now_ns;
 use crate::user;
@@ -381,11 +381,15 @@ impl File for LocalSocket {
         }
     }
 
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
         match self.role.get() {
-            None => [None, None],
-            Some(Role::Listener(l)) => [Some(&l.arrived), None],
-            Some(Role::Stream(e)) => [Some(&e.input.filled), Some(&e.output.drained)],
+            None => [None, None, None],
+            Some(Role::Listener(l)) => [Some(&l.arrived), None, None],
+            Some(Role::Stream(e)) => [
+                Some(&e.input.filled),
+                Some(&e.output.drained),
+                Some(pipe::quota_queue()),
+            ],
         }
     }
 

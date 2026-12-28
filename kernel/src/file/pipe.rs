@@ -25,6 +25,10 @@ static GROW_LOCK: SpinLock<()> = SpinLock::new(());
 /// Woken when any pipe releases per-user quota (on empty drain, reader close, transfer, or drop).
 static QUOTA_FREED: WaitQueue = WaitQueue::new();
 
+pub(crate) fn quota_queue() -> &'static WaitQueue {
+    &QUOTA_FREED
+}
+
 fn charge_user(owner: Option<u32>, delta: usize) -> Result<()> {
     let Some(uid) = owner else { return Ok(()) };
     if delta == 0 {
@@ -439,8 +443,8 @@ impl File for Reader {
         (if data { POLLIN } else { 0 }) | if more { 0 } else { POLLHUP }
     }
 
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [Some(&self.0.filled), None]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [Some(&self.0.filled), None, None]
     }
 }
 
@@ -467,8 +471,8 @@ impl File for Writer {
         }
     }
 
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [Some(&self.0.drained), Some(&QUOTA_FREED)]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [Some(&self.0.drained), Some(&QUOTA_FREED), None]
     }
 }
 

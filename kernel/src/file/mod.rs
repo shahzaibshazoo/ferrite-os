@@ -74,8 +74,8 @@ pub trait File: Send + Sync {
     }
 
     /// Queues that are woken after each change of what `poll` returns. Objects that are always ready have none.
-    fn queues(&self) -> [Option<&WaitQueue>; 2] {
-        [None, None]
+    fn queues(&self) -> [Option<&WaitQueue>; 3] {
+        [None, None, None]
     }
 
     fn socket(&self) -> Option<&dyn Socket> {
