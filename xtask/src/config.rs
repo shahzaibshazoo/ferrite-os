@@ -48,6 +48,13 @@ pub const VALID_THEMES: &[&str] = &[
     "high-contrast",
 ];
 
+/// Built-in user and system group names created by `fe_users::Database::init`.
+///
+/// These names cannot be used for the initial administrator account because
+/// `Database::add_user` creates a primary group matching the username and
+/// fails with `Exists` on any pre-existing system user or group.
+pub const RESERVED_USERNAMES: &[&str] = &["root", "admin", "video"];
+
 /// Recognized keys in `/boot/setup.conf`.
 pub const SETUP_CONF_KEYS: &[&str] = &[
     "user",
@@ -265,7 +272,7 @@ impl DisplayResolution {
 /// to `/boot/setup.conf.done` and removes `/boot/setup.conf`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SetupConf {
-    /// Primary administrator username (`[a-z][a-z0-9_-]{0,31}`, not `"root"`).
+    /// Primary administrator username (`[a-z][a-z0-9_-]{0,31}`, not in [`RESERVED_USERNAMES`]).
     pub user: String,
     /// Argon2id PHC hash (`$argon2id$v=19$m=...,t=...,p=...$salt$hash`).
     pub password_hash: Option<String>,
@@ -388,7 +395,7 @@ impl SetupConf {
         if !valid_username(&self.user) {
             return Err(XtaskError::config(
                 "setup.conf user",
-                "must match [a-z][a-z0-9_-]{0,31} and cannot be root",
+                "must match [a-z][a-z0-9_-]{0,31} and cannot be a reserved name (root, admin, video)",
             ));
         }
         if self.password_hash.is_some() && self.password.is_some() {
@@ -590,7 +597,7 @@ impl ImageConfig {
                 if !valid_username(&setup.user) {
                     return Err(XtaskError::config(
                         "setup.conf user",
-                        "must match [a-z][a-z0-9_-]{0,31} and cannot be root",
+                        "must match [a-z][a-z0-9_-]{0,31} and cannot be a reserved name (root, admin, video)",
                     ));
                 }
             } else {
@@ -633,9 +640,11 @@ pub fn parse_byte_size(text: &str) -> Result<u64, XtaskError> {
         .ok_or_else(|| XtaskError::config("size", "size overflows 64 bits"))
 }
 
-/// Checks whether a username matches `fe-users` rules and is not `"root"`.
+/// Checks whether a username matches `fe-users` rules and is not a reserved
+/// system account or group name created by `fe_users::Database::init`
+/// (`root`, `admin`, `video`).
 pub fn valid_username(name: &str) -> bool {
-    if name == "root" || name.is_empty() || name.len() > 32 {
+    if RESERVED_USERNAMES.contains(&name) || name.is_empty() || name.len() > 32 {
         return false;
     }
     let mut bytes = name.bytes();
@@ -1318,6 +1327,27 @@ mod tests {
             short_junk,
         ] {
             assert!(!valid_ssh_public_key(bad), "expected rejection for: {bad}");
+        }
+    }
+
+    #[test]
+    fn valid_username_rejects_all_database_init_reserved_names() {
+        for reserved in ["root", "admin", "video"] {
+            assert!(
+                !valid_username(reserved),
+                "expected reserved name '{reserved}' to be rejected"
+            );
+            let conf = format!("user = {reserved}\npassword_hash = {SAMPLE_HASH}\n");
+            assert!(
+                SetupConf::parse(&conf).is_err(),
+                "expected setup.conf with user '{reserved}' to be rejected"
+            );
+        }
+        for allowed in ["alice", "bob", "admin1", "video0", "rooter"] {
+            assert!(
+                valid_username(allowed),
+                "expected username '{allowed}' to be accepted"
+            );
         }
     }
 }

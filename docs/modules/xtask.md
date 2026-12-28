@@ -71,7 +71,7 @@ Format: plain UTF-8 `key = value` lines with `#` comments parsed by `fe-util::co
 
 | Key | Required | Default | Validation and semantics |
 |---|---|---|---|
-| `user` | Yes | None | Primary administrator username matching `[a-z][a-z0-9_-]{0,31}` and not `root` |
+| `user` | Yes | None | Primary administrator username matching `[a-z][a-z0-9_-]{0,31}` and not a reserved system user or group name created by `fe_users::Database::init` (`root`, `admin`, `video`) |
 | `password_hash` | One of `password_hash`, `password` or `ssh_key` | None | Argon2id PHC string `$argon2id$v=19$m=<mem>,t=<passes>,p=<lanes>$<salt>$<hash>` within `fe-users` bounds (`p` in `1..=4`, `m` in `8*p..=65536`, `t` in `1..=8`, unpadded base64 salt 8..=64 B and hash 16..=64 B) |
 | `password` | Never written by `xtask` | None | Accepted only when `init` parses hand-authored files (8 chars to 512 bytes, no control chars, mutually exclusive with `password_hash`). `xtask` rejects writing plaintext passwords |
 | `ssh_key` | One of `password_hash`, `password` or `ssh_key` | None | Single-line OpenSSH public key accepted by `fe-ssh` (`ssh-ed25519` with 32-byte key, `ecdsa-sha2-nistp256` with `nistp256` curve and 65-byte uncompressed `0x04` point, or `ssh-rsa` with odd exponent >= 3 and 2048 to 8192 bit modulus, max 4096 bytes) installed to `/home/<user>/.ssh/authorized_keys` (dir `0700`, file `0600`) |
