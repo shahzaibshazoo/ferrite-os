@@ -648,8 +648,109 @@ pub fn parse_shadow_hash(shadow: &str, user: &str) -> Result<String, XtaskError>
     })
 }
 
-/// Computes an Argon2id PHC hash using `fe-users` via the workspace `accounts`
-/// host helper against an isolated temporary root directory.
+/// Builds a small host helper linked directly against `libfe_users.rlib` so
+/// Argon2id hashing via `fe-users` works even before `user/accounts` compiles.
+fn ensure_fe_users_hasher_binary(paths: &WorkspacePaths) -> Result<PathBuf, XtaskError> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = ProcessCommand::new(&cargo)
+        .current_dir(&paths.repo_root)
+        .args(["build", "-p", "fe-users", "--message-format=json"])
+        .env("CARGO_TARGET_DIR", &paths.target_dir)
+        .output()
+        .map_err(|e| XtaskError::io("cargo build -p fe-users", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(XtaskError::Process {
+            program: "cargo".to_string(),
+            reason: format!("building fe-users helper failed: {}", stderr.trim()),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut fe_users_rlib: Option<PathBuf> = None;
+    let mut dep_dirs: Vec<PathBuf> = Vec::new();
+    for line in stdout.lines() {
+        if !line.contains("\"compiler-artifact\"") {
+            continue;
+        }
+        let Some(files_idx) = line.find("\"filenames\":[") else {
+            continue;
+        };
+        let rest = &line[files_idx + "\"filenames\":[".len()..];
+        let Some(end_idx) = rest.find(']') else {
+            continue;
+        };
+        for raw in rest[..end_idx].split(',') {
+            let trimmed = raw.trim().trim_matches('"');
+            if !trimmed.ends_with(".rlib") {
+                continue;
+            }
+            let rlib_path = PathBuf::from(trimmed);
+            if rlib_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n == "libfe_users.rlib" || n.starts_with("libfe_users-"))
+            {
+                fe_users_rlib = Some(rlib_path.clone());
+            }
+            if let Some(parent) = rlib_path.parent()
+                && !dep_dirs.iter().any(|d| d == parent)
+            {
+                dep_dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+
+    let rlib = fe_users_rlib.ok_or_else(|| XtaskError::Message {
+        subject: "fe-users".to_string(),
+        reason: "cargo build -p fe-users did not report libfe_users.rlib".to_string(),
+    })?;
+
+    let tmp_base = paths.tmp_dir();
+    fs::create_dir_all(&tmp_base).map_err(|e| XtaskError::io(tmp_base.display().to_string(), e))?;
+    let src_path = tmp_base.join("fe-users-hasher.rs");
+    let bin_path = tmp_base.join("fe-users-hasher");
+    let helper_src = concat!(
+        "use std::io::Read;\n",
+        "fn main() {\n",
+        "    let root = std::env::var(\"FERRITE_HASH_ROOT\").expect(\"FERRITE_HASH_ROOT\");\n",
+        "    let mut pw = String::new();\n",
+        "    std::io::stdin().read_to_string(&mut pw).expect(\"read stdin\");\n",
+        "    while pw.ends_with(['\\n', '\\r']) { pw.pop(); }\n",
+        "    let db = fe_users::Database::at(&root);\n",
+        "    db.set_password(\"root\", pw.as_bytes()).expect(\"set_password\");\n",
+        "}\n"
+    );
+    fs::write(&src_path, helper_src)
+        .map_err(|e| XtaskError::io(src_path.display().to_string(), e))?;
+
+    let mut cmd = ProcessCommand::new(&rustc);
+    cmd.args(["--edition", "2024"]);
+    for dir in &dep_dirs {
+        cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+    }
+    cmd.arg("--extern")
+        .arg(format!("fe_users={}", rlib.display()))
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path);
+    let rc_out = cmd
+        .output()
+        .map_err(|e| XtaskError::io("rustc fe-users-hasher", e))?;
+    if !rc_out.status.success() {
+        let stderr = String::from_utf8_lossy(&rc_out.stderr);
+        return Err(XtaskError::Process {
+            program: "rustc".to_string(),
+            reason: format!("compiling fe-users-hasher failed: {}", stderr.trim()),
+        });
+    }
+    Ok(bin_path)
+}
+
+/// Computes an Argon2id PHC hash using `fe-users` (via the workspace `accounts`
+/// host binary when it builds, or a small host helper linked directly to
+/// `libfe_users.rlib`) against an isolated temporary root directory.
 pub fn hash_password_with_fe_users(
     paths: &WorkspacePaths,
     password: &str,
@@ -660,7 +761,6 @@ pub fn hash_password_with_fe_users(
             "password must be 8 characters to 512 bytes with no control characters",
         ));
     }
-    let accounts_bin = ensure_host_accounts_binary(paths)?;
     let tmp_base = paths.tmp_dir();
     fs::create_dir_all(&tmp_base).map_err(|e| XtaskError::io(tmp_base.display().to_string(), e))?;
     let temp_root = tmp_base.join(format!(
@@ -685,29 +785,39 @@ pub fn hash_password_with_fe_users(
     fs::set_permissions(&shadow_path, fs::Permissions::from_mode(0o600))
         .map_err(|e| XtaskError::io("temp shadow", e))?;
 
-    let mut child = ProcessCommand::new(&accounts_bin)
-        .args(["passwd", "--stdin", "root"])
-        .env("FERRITE_ACCOUNTS_ROOT", &temp_root)
-        .env("FERRITE_ACCOUNTS_UID", "0")
+    let mut cmd = if let Ok(accounts_bin) = ensure_host_accounts_binary(paths) {
+        let mut c = ProcessCommand::new(&accounts_bin);
+        c.args(["passwd", "--stdin", "root"])
+            .env("FERRITE_ACCOUNTS_ROOT", &temp_root)
+            .env("FERRITE_ACCOUNTS_UID", "0");
+        c
+    } else {
+        let helper_bin = ensure_fe_users_hasher_binary(paths)?;
+        let mut c = ProcessCommand::new(&helper_bin);
+        c.env("FERRITE_HASH_ROOT", &temp_root);
+        c
+    };
+
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| XtaskError::io(accounts_bin.display().to_string(), e))?;
+        .map_err(|e| XtaskError::io("fe-users password helper", e))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(password.as_bytes())
             .and_then(|()| stdin.write_all(b"\n"))
-            .map_err(|e| XtaskError::io("accounts stdin", e))?;
+            .map_err(|e| XtaskError::io("password helper stdin", e))?;
     }
     let output = child
         .wait_with_output()
-        .map_err(|e| XtaskError::io(accounts_bin.display().to_string(), e))?;
+        .map_err(|e| XtaskError::io("fe-users password helper", e))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(XtaskError::Process {
-            program: "accounts".to_string(),
+            program: "fe-users".to_string(),
             reason: format!("password hashing failed: {}", stderr.trim()),
         });
     }
@@ -1111,5 +1221,42 @@ mod tests {
         assert_eq!(parse_shadow_hash(&shadow, "root").unwrap(), SAMPLE_HASH);
         assert!(parse_shadow_hash("root:!:19000:\n", "root").is_err());
         assert!(parse_shadow_hash("alice:!:19000:\n", "root").is_err());
+    }
+
+    #[test]
+    fn sparse_file_block_device_skips_unwritten_zero_sectors() {
+        let path = std::env::temp_dir().join(format!(
+            "ferrite-sparse-dev-test-{}-{}.img",
+            std::process::id(),
+            random_nonzero_u32()
+        ));
+        let dev = FileBlockDevice::create(&path, 8 * SECTOR_SIZE, true).unwrap();
+        let zeros = vec![0u8; 2 * SECTOR_SIZE as usize];
+        dev.write_blocks(0, &zeros).unwrap();
+        {
+            let guard = dev.state.lock().unwrap();
+            let bitmap = guard.written_bitmap.as_ref().unwrap();
+            assert!(!any_sector_written(bitmap, 0, 8));
+        }
+
+        let mut payload = vec![0u8; SECTOR_SIZE as usize];
+        payload[0] = 0x55;
+        payload[511] = 0xAA;
+        dev.write_blocks(3, &payload).unwrap();
+        {
+            let guard = dev.state.lock().unwrap();
+            let bitmap = guard.written_bitmap.as_ref().unwrap();
+            assert!(any_sector_written(bitmap, 3, 1));
+            assert!(!any_sector_written(bitmap, 0, 3));
+            assert!(!any_sector_written(bitmap, 4, 4));
+        }
+
+        let mut read_back = vec![0xFFu8; SECTOR_SIZE as usize];
+        dev.read_blocks(0, &mut read_back).unwrap();
+        assert!(read_back.iter().all(|&b| b == 0));
+        dev.read_blocks(3, &mut read_back).unwrap();
+        assert_eq!(read_back, payload);
+
+        let _ = fs::remove_file(&path);
     }
 }

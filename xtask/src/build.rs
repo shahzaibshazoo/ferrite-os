@@ -765,12 +765,22 @@ fn run_cargo(paths: &WorkspacePaths, args: &[String], label: &str) -> Result<(),
 pub fn ensure_host_accounts_binary(paths: &WorkspacePaths) -> Result<PathBuf, XtaskError> {
     let bin = paths.target_dir.join("debug").join("accounts");
     if !bin.is_file() {
-        let args = vec![
-            "build".to_string(),
-            "--package".to_string(),
-            "accounts".to_string(),
-        ];
-        run_cargo(paths, &args, "compiling host accounts helper")?;
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let output = ProcessCommand::new(&cargo)
+            .current_dir(&paths.repo_root)
+            .args(["build", "--package", "accounts"])
+            .env("CARGO_TARGET_DIR", &paths.target_dir)
+            .output()
+            .map_err(|e| XtaskError::io("cargo build --package accounts", e))?;
+        if !output.status.success() {
+            return Err(XtaskError::Process {
+                program: "cargo".to_string(),
+                reason: format!(
+                    "compiling host accounts helper exited with {}",
+                    output.status
+                ),
+            });
+        }
     }
     if !bin.is_file() {
         return Err(XtaskError::Message {
