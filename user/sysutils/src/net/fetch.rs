@@ -47,6 +47,9 @@ struct Url {
 impl Url {
     fn parse(raw: &str) -> Result<Url, String> {
         let trimmed = raw.trim();
+        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(String::from("URL contains control characters"));
+        }
         let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
             return Err(format!(
                 "missing scheme in URL '{}'",
@@ -104,8 +107,10 @@ impl Url {
         {
             return Err(format!("invalid host '{}'", common::sanitize(host)));
         }
-        if path_part.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err(String::from("URL path contains control characters"));
+        if path_part.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(String::from(
+                "URL path contains whitespace or control characters",
+            ));
         }
         Ok(Url {
             scheme,
@@ -128,6 +133,11 @@ impl Url {
         if loc.is_empty() {
             return Err(String::from("empty Location header"));
         }
+        if loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(String::from(
+                "redirect Location contains control characters",
+            ));
+        }
         if loc.contains("://") {
             return Url::parse(loc);
         }
@@ -144,9 +154,9 @@ impl Url {
             };
             format!("{dir}{}", loc.split('#').next().unwrap_or(loc))
         };
-        if new_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        if new_path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return Err(String::from(
-                "redirect Location contains control characters",
+                "redirect Location contains whitespace or control characters",
             ));
         }
         Ok(Url {
@@ -164,9 +174,9 @@ impl Url {
         let base = path::file_name(trimmed).unwrap_or("");
         let clean: String = base
             .chars()
-            .filter(|&c| !common::unsafe_char(c) && c != '/' && c != '\\')
+            .filter(|&c| !common::unsafe_char(c) && c != '/' && c != '\\' && c != '\0')
             .collect();
-        if clean.is_empty() || clean == "." || clean == ".." {
+        if clean.is_empty() || clean.starts_with('.') {
             String::from("index.html")
         } else {
             clean
@@ -467,6 +477,13 @@ impl BodyWriter {
     }
 }
 
+fn progress_percent(done: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    ((u128::from(done.min(total)) * 100) / u128::from(total)).min(100) as u64
+}
+
 struct Progress {
     enabled: bool,
     start: Instant,
@@ -506,7 +523,7 @@ impl Progress {
         let rate = (self.transferred as f64) / secs;
         let rate_str = format!("{}/s", human_size(rate as u64));
         if let Some(total) = self.total_bytes.filter(|&t| t > 0) {
-            let pct = ((done.min(total) * 100) / total).min(100);
+            let pct = progress_percent(done, total);
             let width = 20usize;
             let filled = ((pct as usize) * width) / 100;
             let mut bar = String::with_capacity(width);
@@ -909,17 +926,14 @@ fn parse_content_range(value: &str) -> Option<(Option<u64>, Option<u64>)> {
     Some((Some(start), total))
 }
 
-fn validate_header(raw: &str) -> Result<(String, String), String> {
-    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-        return Err(String::from("header must not contain CR, LF or NUL"));
+fn validate_header_value(field: &str, value: &str) -> Result<(), String> {
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("{field} must not contain control characters"));
     }
-    let Some((name, val)) = raw.split_once(':') else {
-        return Err(format!(
-            "header '{}' needs 'Name: Value'",
-            common::sanitize(raw)
-        ));
-    };
-    let name = name.trim();
+    Ok(())
+}
+
+fn validate_header_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || !name
             .bytes()
@@ -927,7 +941,39 @@ fn validate_header(raw: &str) -> Result<(String, String), String> {
     {
         return Err(format!("invalid header name '{}'", common::sanitize(name)));
     }
+    Ok(())
+}
+
+fn validate_header(raw: &str) -> Result<(String, String), String> {
+    validate_header_value("header", raw)?;
+    let Some((name, val)) = raw.split_once(':') else {
+        return Err(format!(
+            "header '{}' needs 'Name: Value'",
+            common::sanitize(raw)
+        ));
+    };
+    let name = name.trim();
+    validate_header_name(name)?;
     Ok((name.to_string(), val.trim().to_string()))
+}
+
+fn validate_user_agent(raw: &str) -> Result<String, String> {
+    validate_header_value("user-agent", raw)?;
+    Ok(raw.to_string())
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+}
+
+fn safe_remote_filename(url: &Url) -> Result<String, String> {
+    let name = url.default_filename();
+    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\', '\0']) {
+        return Err(String::from("refusing unsafe remote filename"));
+    }
+    Ok(name)
 }
 
 fn has_header(headers: &[(String, String)], name: &str) -> bool {
@@ -957,7 +1003,20 @@ fn print_headers(head: &ResponseHead, to_stderr: bool) {
 
 fn execute(cfg: &RequestConfig, test_sink: Option<&mut Vec<u8>>) -> Result<u16, String> {
     let mut url = Url::parse(&cfg.url)?;
+    validate_user_agent(&cfg.user_agent)?;
+    if cfg.method.is_empty() || !cfg.method.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(format!(
+            "invalid HTTP method '{}'",
+            common::sanitize(&cfg.method)
+        ));
+    }
+    for (k, v) in &cfg.headers {
+        validate_header_name(k)?;
+        validate_header_value("header", v)?;
+    }
+    let remote_name = safe_remote_filename(&url)?;
     let mut method = cfg.method.clone();
+    let mut headers = cfg.headers.clone();
     let mut body = cfg.body.clone();
     let deadline = cfg.max_time.map(|d| Instant::now() + d);
 
@@ -968,10 +1027,10 @@ fn execute(cfg: &RequestConfig, test_sink: Option<&mut Vec<u8>>) -> Result<u16, 
             (OutputTarget::File(p), ResumeMode::Auto) => {
                 fs::metadata(p).ok().map(|m| m.len()).filter(|&n| n > 0)
             }
-            (OutputTarget::RemoteName, ResumeMode::Auto) => {
-                let p = url.default_filename();
-                fs::metadata(&p).ok().map(|m| m.len()).filter(|&n| n > 0)
-            }
+            (OutputTarget::RemoteName, ResumeMode::Auto) => fs::metadata(&remote_name)
+                .ok()
+                .map(|m| m.len())
+                .filter(|&n| n > 0),
             _ => None,
         };
 
@@ -1005,32 +1064,29 @@ fn execute(cfg: &RequestConfig, test_sink: Option<&mut Vec<u8>>) -> Result<u16, 
             url.path_and_query,
             url.host_header()
         );
-        if !has_header(&cfg.headers, "user-agent") {
+        if !has_header(&headers, "user-agent") {
             req_text.push_str(&format!("User-Agent: {}\r\n", cfg.user_agent));
         }
-        if !has_header(&cfg.headers, "accept") {
+        if !has_header(&headers, "accept") {
             req_text.push_str("Accept: */*\r\n");
         }
-        if cfg.accept_gzip
-            && resume_offset.is_none()
-            && !has_header(&cfg.headers, "accept-encoding")
-        {
+        if cfg.accept_gzip && resume_offset.is_none() && !has_header(&headers, "accept-encoding") {
             req_text.push_str("Accept-Encoding: gzip\r\n");
         }
         if let Some(offset) = resume_offset
-            && !has_header(&cfg.headers, "range")
+            && !has_header(&headers, "range")
         {
             req_text.push_str(&format!("Range: bytes={offset}-\r\n"));
         }
         if let Some(ref payload) = body {
-            if !has_header(&cfg.headers, "content-type") {
+            if !has_header(&headers, "content-type") {
                 req_text.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
             }
-            if !has_header(&cfg.headers, "content-length") {
+            if !has_header(&headers, "content-length") {
                 req_text.push_str(&format!("Content-Length: {}\r\n", payload.len()));
             }
         }
-        for (k, v) in &cfg.headers {
+        for (k, v) in &headers {
             req_text.push_str(&format!("{k}: {v}\r\n"));
         }
         req_text.push_str("\r\n");
@@ -1068,7 +1124,14 @@ fn execute(cfg: &RequestConfig, test_sink: Option<&mut Vec<u8>>) -> Result<u16, 
                 return Err(format!("too many redirects (limit {})", cfg.max_redirects));
             }
             redirects += 1;
-            url = url.resolve_redirect(loc)?;
+            let next_url = url.resolve_redirect(loc)?;
+            if next_url.scheme != url.scheme
+                || !next_url.host.eq_ignore_ascii_case(&url.host)
+                || next_url.port != url.port
+            {
+                headers.retain(|(k, _)| !is_sensitive_header(k));
+            }
+            url = next_url;
             if matches!(head.status, 301..=303) && method == "POST" {
                 method = String::from("GET");
                 body = None;
@@ -1135,10 +1198,7 @@ fn execute(cfg: &RequestConfig, test_sink: Option<&mut Vec<u8>>) -> Result<u16, 
                 OutputTarget::Stdout => BodyWriter::Stdout(common::Stdout::new()),
                 OutputTarget::Discard => BodyWriter::Discard,
                 OutputTarget::File(p) => open_output_file(p, append_mode)?,
-                OutputTarget::RemoteName => {
-                    let fname = url.default_filename();
-                    open_output_file(&fname, append_mode)?
-                }
+                OutputTarget::RemoteName => open_output_file(&remote_name, append_mode)?,
             }
         };
 
@@ -1160,7 +1220,8 @@ fn execute(cfg: &RequestConfig, test_sink: Option<&mut Vec<u8>>) -> Result<u16, 
             0
         };
         let mut progress = Progress::new(cfg.show_progress && !cfg.quiet, base, total_size);
-        let mut sink = BodySink::new(writer, head.is_gzip());
+        let decode_gzip = cfg.accept_gzip && !append_mode && head.is_gzip();
+        let mut sink = BodySink::new(writer, decode_gzip);
 
         let body_res = if head.is_chunked() {
             read_chunked_body(&mut sock, &mut sink, &mut progress)
@@ -1414,10 +1475,12 @@ pub fn fetch(args: &[String]) -> i32 {
         quiet: matches.flag("quiet"),
         verbose: matches.flag("verbose"),
         show_progress,
-        user_agent: matches
-            .value("user-agent")
-            .unwrap_or("ferrite-fetch/1.0")
-            .to_string(),
+        user_agent: match validate_user_agent(
+            matches.value("user-agent").unwrap_or("ferrite-fetch/1.0"),
+        ) {
+            Ok(ua) => ua,
+            Err(e) => return common::usage("fetch", e),
+        },
         connect_timeout,
         io_timeout,
         max_time,
@@ -1568,10 +1631,12 @@ pub fn wget(args: &[String]) -> i32 {
         quiet,
         verbose: matches.flag("server-response"),
         show_progress,
-        user_agent: matches
-            .value("user-agent")
-            .unwrap_or("ferrite-wget/1.0")
-            .to_string(),
+        user_agent: match validate_user_agent(
+            matches.value("user-agent").unwrap_or("ferrite-wget/1.0"),
+        ) {
+            Ok(ua) => ua,
+            Err(e) => return common::usage("wget", e),
+        },
         connect_timeout: timeout,
         io_timeout: timeout,
         max_time: None,
@@ -1778,10 +1843,12 @@ pub fn curl(args: &[String]) -> i32 {
         quiet: silent,
         verbose: matches.flag("verbose"),
         show_progress,
-        user_agent: matches
-            .value("user-agent")
-            .unwrap_or("ferrite-curl/1.0")
-            .to_string(),
+        user_agent: match validate_user_agent(
+            matches.value("user-agent").unwrap_or("ferrite-curl/1.0"),
+        ) {
+            Ok(ua) => ua,
+            Err(e) => return common::usage("curl", e),
+        },
         connect_timeout,
         io_timeout: DEFAULT_IO_TIMEOUT,
         max_time,
@@ -2235,5 +2302,262 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn progress_large_totals_do_not_overflow() {
+        let done = 200_000_000_000_000_000u64;
+        let total = 200_000_000_000_000_002u64;
+        assert_eq!(progress_percent(done, total), 99);
+        assert_eq!(progress_percent(total, total), 100);
+        assert_eq!(progress_percent(u64::MAX, u64::MAX), 100);
+        assert_eq!(progress_percent(0, 0), 0);
+        let mut prog = Progress::new(true, done, Some(total));
+        prog.draw();
+    }
+
+    #[test]
+    fn rejects_header_injection_and_raw_spaces_in_url_and_location() {
+        assert!(validate_header("X-Ctrl: bad\x07val").is_err());
+        assert!(Url::parse("http://127.0.0.1/path with space").is_err());
+        let base = Url::parse("http://127.0.0.1/start").unwrap();
+        assert!(base.resolve_redirect("/next path").is_err());
+        assert!(
+            base.resolve_redirect("http://127.0.0.1/other path")
+                .is_err()
+        );
+
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let (port, srv) = spawn_one_shot(resp);
+        let mut cfg = base_cfg(format!("http://127.0.0.1:{port}/ua"));
+        cfg.user_agent = String::from("bad-ua\r\nX-Injected: yes");
+        assert!(execute(&cfg, None).is_err());
+        assert_eq!(
+            fetch(&[
+                String::from("-A"),
+                String::from("bad\r\nInject: 1"),
+                format!("http://127.0.0.1:{port}/ua"),
+            ]),
+            2
+        );
+        assert_eq!(
+            wget(&[
+                String::from("-U"),
+                String::from("bad\nInject: 1"),
+                format!("http://127.0.0.1:{port}/ua"),
+            ]),
+            2
+        );
+        assert_eq!(
+            curl(&[
+                String::from("-A"),
+                String::from("bad\x7fagent"),
+                format!("http://127.0.0.1:{port}/ua"),
+            ]),
+            2
+        );
+        // Clean up listener thread by making one valid connection if still waiting.
+        let _ = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn remote_name_redirect_never_writes_dotfile() {
+        assert!(
+            !Url::parse("http://127.0.0.1/.evil_dotfile")
+                .unwrap()
+                .default_filename()
+                .starts_with('.')
+        );
+
+        struct DirGuard {
+            prev: String,
+            dir: String,
+        }
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = env::set_current_dir(&self.prev);
+                let _ = fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let prev = env::current_dir().unwrap();
+        let dir = path::join(
+            &env::temp_dir(),
+            &format!(
+                "ferrite-fetch-dot-{}-{}",
+                fe_ulib::process::id(),
+                fe_ulib::rand::u64()
+            ),
+        );
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = DirGuard {
+            prev,
+            dir: dir.clone(),
+        };
+        env::set_current_dir(&dir).unwrap();
+
+        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /safe.txt ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: /.evil_dotfile\r\nContent-Length: 0\r\n\r\n",
+                    );
+                } else {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\npayload");
+                }
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/safe.txt");
+        let safe_path = path::join(&dir, "safe.txt");
+        let evil_path = path::join(&dir, ".evil_dotfile");
+
+        assert_eq!(
+            fetch(&[String::from("-q"), String::from("-O"), url.clone()]),
+            0
+        );
+        assert!(fs::metadata(&evil_path).is_err());
+        assert_eq!(fs::read(&safe_path).unwrap(), b"payload");
+        let _ = fs::remove_file(&safe_path);
+
+        assert_eq!(wget(&[String::from("-q"), url.clone()]), 0);
+        assert!(fs::metadata(&evil_path).is_err());
+        assert_eq!(fs::read(&safe_path).unwrap(), b"payload");
+        let _ = fs::remove_file(&safe_path);
+
+        assert_eq!(
+            curl(&[
+                String::from("-s"),
+                String::from("-L"),
+                String::from("-O"),
+                url,
+            ]),
+            0
+        );
+        assert!(fs::metadata(&evil_path).is_err());
+        assert_eq!(fs::read(&safe_path).unwrap(), b"payload");
+
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn cross_origin_redirect_strips_sensitive_headers() {
+        let resp_b = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let (port_b, srv_b) = spawn_one_shot(resp_b);
+        let resp_a = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port_b}/target\r\nContent-Length: 0\r\n\r\n"
+        )
+        .into_bytes();
+        let (port_a, srv_a) = spawn_one_shot(resp_a);
+
+        let mut cfg = base_cfg(format!("http://127.0.0.1:{port_a}/start"));
+        cfg.headers.push((
+            String::from("Authorization"),
+            String::from("Bearer topsecret"),
+        ));
+        cfg.headers.push((
+            String::from("Proxy-Authorization"),
+            String::from("Basic c2VjcmV0"),
+        ));
+        cfg.headers
+            .push((String::from("Cookie"), String::from("sid=xyz123")));
+        cfg.headers
+            .push((String::from("X-Keep"), String::from("present")));
+
+        let mut got = Vec::new();
+        let status = execute(&cfg, Some(&mut got)).unwrap();
+        let seen_a = srv_a.join().unwrap();
+        let seen_b = srv_b.join().unwrap();
+
+        assert_eq!(status, 200);
+        assert_eq!(got, b"ok");
+        assert!(seen_a.contains("Authorization: Bearer topsecret"));
+        assert!(seen_a.contains("Proxy-Authorization: Basic c2VjcmV0"));
+        assert!(seen_a.contains("Cookie: sid=xyz123"));
+        assert!(seen_a.contains("X-Keep: present"));
+
+        let lower_b = seen_b.to_ascii_lowercase();
+        assert!(!lower_b.contains("authorization:"));
+        assert!(!lower_b.contains("proxy-authorization:"));
+        assert!(!lower_b.contains("cookie:"));
+        assert!(seen_b.contains("X-Keep: present"));
+    }
+
+    #[test]
+    fn no_gzip_and_resume_preserve_raw_gzip_bytes() {
+        let payload = b"raw-gzip-preservation-test-payload-0123456789";
+        let gz = gzip_compress(payload);
+        let mut resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            gz.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(&gz);
+
+        let (port, srv) = spawn_one_shot(resp.clone());
+        let mut cfg = base_cfg(format!("http://127.0.0.1:{port}/raw.gz"));
+        cfg.accept_gzip = false;
+        let mut got = Vec::new();
+        let status = execute(&cfg, Some(&mut got)).unwrap();
+        let _ = srv.join();
+        assert_eq!(status, 200);
+        assert_eq!(got, gz);
+
+        let dir = path::join(
+            &env::temp_dir(),
+            &format!(
+                "ferrite-fetch-gz-{}-{}",
+                fe_ulib::process::id(),
+                fe_ulib::rand::u64()
+            ),
+        );
+        fs::create_dir_all(&dir).unwrap();
+        let out_file = path::join(&dir, "raw.gz");
+        let (p2, s2) = spawn_one_shot(resp);
+        let code = fetch(&[
+            String::from("-q"),
+            String::from("--no-gzip"),
+            String::from("-o"),
+            out_file.clone(),
+            format!("http://127.0.0.1:{p2}/raw.gz"),
+        ]);
+        let _ = s2.join();
+        assert_eq!(code, 0);
+        assert_eq!(fs::read(&out_file).unwrap(), gz);
+
+        // Partial 206 resume with Content-Encoding: gzip must append raw bytes.
+        let split = 10usize;
+        let resume_file = path::join(&dir, "resume.gz");
+        fs::write(&resume_file, &gz[..split]).unwrap();
+        let mut resp_206 = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Encoding: gzip\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\n\r\n",
+            split,
+            gz.len() - 1,
+            gz.len(),
+            gz.len() - split
+        )
+        .into_bytes();
+        resp_206.extend_from_slice(&gz[split..]);
+        let (p3, s3) = spawn_one_shot(resp_206);
+        let code_r = fetch(&[
+            String::from("-q"),
+            String::from("-c"),
+            String::from("-o"),
+            resume_file.clone(),
+            format!("http://127.0.0.1:{p3}/resume.gz"),
+        ]);
+        let _ = s3.join();
+        assert_eq!(code_r, 0);
+        assert_eq!(fs::read(&resume_file).unwrap(), gz);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
