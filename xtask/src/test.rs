@@ -1218,6 +1218,36 @@ pub fn provision_ssh_key_if_unconfigured(
     Ok(true)
 }
 
+fn resolve_or_provision_ssh_key(
+    disk: &Path,
+    user: &str,
+    run_dir: &Path,
+    key_env: Option<&Path>,
+) -> Result<PathBuf, XtaskError> {
+    if let Some(p) = key_env {
+        if !p.is_file() {
+            return Err(XtaskError::config(
+                ENV_TEST_SSH_KEY,
+                format!("key file not found at {}", p.display()),
+            ));
+        }
+        return Ok(p.to_path_buf());
+    }
+
+    let (priv_path, pub_path) = generate_ephemeral_ed25519_key(run_dir, "test_ed25519")?;
+    let pub_text = fs::read_to_string(&pub_path)
+        .map_err(|e| XtaskError::io(pub_path.display().to_string(), e))?;
+    if !provision_ssh_key_if_unconfigured(disk, user, &pub_text)? {
+        return Err(XtaskError::config(
+            ENV_TEST_SSH_KEY,
+            format!(
+                "disk image is already configured with /boot/{SETUP_CONF_NAME} or /boot/{SETUP_CONF_DONE_NAME}, set {ENV_TEST_SSH_KEY} to a matching private key"
+            ),
+        ));
+    }
+    Ok(priv_path)
+}
+
 struct LiveTestContext<'a> {
     paths: &'a WorkspacePaths,
     opts: &'a TestOptions,
@@ -1376,24 +1406,11 @@ impl<'a> LiveTestContext<'a> {
 
         let user = resolve_ssh_test_user(env::var(ENV_TEST_USER).ok().as_deref())?;
 
+        let key_env = env::var_os(ENV_TEST_SSH_KEY)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
         let priv_key =
-            if let Some(key_env) = env::var_os(ENV_TEST_SSH_KEY).filter(|v| !v.is_empty()) {
-                let p = PathBuf::from(key_env);
-                if !p.is_file() {
-                    return Err(XtaskError::config(
-                        ENV_TEST_SSH_KEY,
-                        format!("key file not found at {}", p.display()),
-                    ));
-                }
-                p
-            } else {
-                let (priv_path, pub_path) =
-                    generate_ephemeral_ed25519_key(&self.run_dir, "test_ed25519")?;
-                let pub_text = fs::read_to_string(&pub_path)
-                    .map_err(|e| XtaskError::io(pub_path.display().to_string(), e))?;
-                let _ = provision_ssh_key_if_unconfigured(&disk, &user, &pub_text)?;
-                priv_path
-            };
+            resolve_or_provision_ssh_key(&disk, &user, &self.run_dir, key_env.as_deref())?;
 
         let cfg = self.base_launch_config(Some(disk), port, None);
         let log_path = self.run_dir.join("ssh-serial.log");
@@ -1979,5 +1996,139 @@ mod tests {
             .expect("scp -- terminator");
         assert_eq!(scp_strings[scp_dash + 1], "/tmp/src.bin");
         assert_eq!(scp_strings[scp_dash + 2], "alice@127.0.0.1:/tmp/dst.bin");
+    }
+
+    fn create_test_fat32_mbr_image(img: &Path) {
+        let total_blocks = (40 * 1024 * 1024) / SECTOR_SIZE;
+        let part_start = 2048u64;
+        let part_blocks = (36 * 1024 * 1024) / SECTOR_SIZE;
+        let f = File::create(img).expect("create disk");
+        f.set_len(total_blocks * SECTOR_SIZE).expect("size disk");
+        drop(f);
+
+        let whole = FileSliceBlockDevice::open_whole(img).expect("open whole");
+        write_mbr(
+            &whole,
+            &[MbrPartition {
+                bootable: true,
+                kind: MBR_TYPE_FAT32_LBA,
+                start: part_start,
+                blocks: part_blocks,
+            }],
+            Some(0x1234_5678),
+        )
+        .expect("write mbr");
+
+        let part = FileSliceBlockDevice::open_range(img, part_start, part_blocks).expect("part");
+        mkfs(
+            std::sync::Arc::new(part),
+            &MkfsOptions {
+                label: "BOOT",
+                ..MkfsOptions::default()
+            },
+        )
+        .expect("mkfs fat32");
+    }
+
+    #[test]
+    fn test_ssh_rejects_already_configured_image_without_key_env() {
+        let dir = env::temp_dir().join(format!(
+            "ferrite-ssh-configured-{}-{}",
+            std::process::id(),
+            TEST_RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let repo = dir.join("repo");
+        let target = dir.join("target");
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&repo).expect("repo");
+        fs::create_dir_all(&target).expect("target");
+        fs::create_dir_all(&run_dir).expect("run");
+
+        let img = target.join("ferrite.img");
+        create_test_fat32_mbr_image(&img);
+        let (_priv_k, pub_k) = generate_ephemeral_ed25519_key(&dir, "preexisting").expect("keygen");
+        let pub_text = fs::read_to_string(&pub_k).expect("read pub");
+        assert!(
+            provision_ssh_key_if_unconfigured(&img, "ferritetest", &pub_text)
+                .expect("initial provision")
+        );
+
+        let paths = WorkspacePaths::new(&repo, &target);
+        let opts = TestOptions {
+            image: img,
+            list: false,
+            timeout_secs: 2,
+            keep_artifacts: false,
+            tests: vec!["ssh".to_string()],
+        };
+        let ctx = LiveTestContext {
+            paths: &paths,
+            opts: &opts,
+            qemu_bin: PathBuf::from("/nonexistent-qemu-must-not-run"),
+            run_dir,
+            explicit_selection: true,
+        };
+
+        let err = ctx.test_ssh(Duration::from_secs(2)).unwrap_err();
+        match &err {
+            XtaskError::Config { field, reason } => {
+                assert_eq!(field, ENV_TEST_SSH_KEY);
+                assert!(
+                    reason.contains("already configured") && reason.contains(ENV_TEST_SSH_KEY),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected Config error for {ENV_TEST_SSH_KEY}, got: {other}"),
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_or_provision_ssh_key_handles_done_marker_and_explicit_key() {
+        let dir = env::temp_dir().join(format!(
+            "ferrite-ssh-done-{}-{}",
+            std::process::id(),
+            TEST_RUN_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&run_dir).expect("run dir");
+        let img = dir.join("done.img");
+        create_test_fat32_mbr_image(&img);
+
+        // Write /boot/setup.conf.done onto the FAT32 boot partition.
+        let part_start = 2048u64;
+        let part_blocks = (36 * 1024 * 1024) / SECTOR_SIZE;
+        let part = FileSliceBlockDevice::open_range(&img, part_start, part_blocks).expect("part");
+        let fat = Fat::<TestLock>::mount(std::sync::Arc::new(part), MountOptions::default())
+            .expect("mount fat");
+        let root = fat.root();
+        let ino = fat
+            .create(
+                root,
+                SETUP_CONF_DONE_NAME,
+                NewNode {
+                    mode: 0o600,
+                    uid: 0,
+                    gid: 0,
+                    now: 0,
+                },
+            )
+            .expect("create setup.conf.done");
+        fat.write(ino, 0, b"user = alice\n", 0)
+            .expect("write setup.conf.done");
+        fat.sync().expect("sync");
+        fat.unmount().expect("unmount");
+
+        let err = resolve_or_provision_ssh_key(&img, "alice", &run_dir, None).unwrap_err();
+        assert!(matches!(err, XtaskError::Config { ref field, .. } if field == ENV_TEST_SSH_KEY));
+
+        let existing_key = dir.join("existing_ed25519");
+        fs::write(&existing_key, b"fake-key").expect("write key");
+        let resolved = resolve_or_provision_ssh_key(&img, "alice", &run_dir, Some(&existing_key))
+            .expect("explicit key accepted");
+        assert_eq!(resolved, existing_key);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
