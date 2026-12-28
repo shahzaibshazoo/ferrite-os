@@ -53,7 +53,7 @@ if let Some(user) = db.authenticate("ada", &secret)? {
   `Database::set_password_hash`.
 * `Database::authenticate` runs the same Argon2id work and constant-time comparison for unknown
   users, locked accounts, damaged hashes and wrong passwords.
-* Account files are replaced atomically under a stale-safe lock file. Damaged lines are skipped on
+* Account files are replaced atomically under `/etc/.accounts.lock`. Locks held by a living process are never stolen regardless of age; only locks whose recorded PID is dead (`ESRCH`) or persistently corrupt are recovered. Damaged lines are skipped on
   lookup and preserved unchanged on write.
 * Home directories are created with mode `0700` and chowned last. Removal refuses symbolic links
   and paths outside `/home/<name>`, moving the tree into a private staging directory before
