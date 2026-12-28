@@ -1,12 +1,13 @@
 //! Signal handling and `trap` actions.
-//!
-//! Owned by Track 5. Trap registration and dispatch return explicit errors
-//! until implemented.
 
 use alloc::collections::BTreeMap;
 use fe_ulib::prelude::*;
+use fe_ulib::signal::{
+    self, NSIG, SIGABRT, SIGCHLD, SIGHUP, SIGINT, SIGKILL, SIGQUIT, SIGSTOP, SIGTERM, SIGTSTP,
+    SIGTTIN, SIGTTOU,
+};
 
-use crate::shell::{Exec, Shell};
+use crate::shell::{Exec, Flow, Shell};
 
 /// Pseudo-signal number for the `EXIT` trap.
 pub const TRAP_EXIT: i32 = 0;
@@ -24,6 +25,14 @@ pub enum TrapAction {
 #[derive(Debug, Default, Clone)]
 pub struct Traps {
     actions: BTreeMap<i32, TrapAction>,
+}
+
+fn is_valid_signal(sig: i32) -> bool {
+    sig == TRAP_EXIT || (sig > 0 && sig < NSIG)
+}
+
+fn is_untrappable(sig: i32) -> bool {
+    sig == SIGKILL || sig == SIGSTOP
 }
 
 impl Traps {
@@ -48,9 +57,9 @@ impl Traps {
         if sig == TRAP_EXIT {
             return Some("EXIT");
         }
-        if sig > 0 && sig < fe_ulib::signal::NSIG {
-            let name = fe_ulib::signal::signal_name(sig);
-            if !name.is_empty() && name != "?" {
+        if sig > 0 && sig < NSIG {
+            let name = signal::signal_name(sig);
+            if !name.is_empty() && name != "?" && name != "UNKNOWN" {
                 return Some(name);
             }
         }
@@ -60,40 +69,208 @@ impl Traps {
     /// Parse a signal specification such as `EXIT`, `0`, `INT`, `SIGINT`, or
     /// `TERM`.
     pub fn parse_signal(spec: &str) -> Option<i32> {
-        let _ = spec;
-        None
+        if spec.is_empty() {
+            return None;
+        }
+        if spec.bytes().all(|b| b.is_ascii_digit()) {
+            let sig: i32 = spec.parse().ok()?;
+            return (sig == TRAP_EXIT || Self::signal_name(sig).is_some()).then_some(sig);
+        }
+        let upper = spec.to_ascii_uppercase();
+        let trimmed = upper.strip_prefix("SIG").unwrap_or(&upper);
+        match trimmed {
+            "EXIT" => return Some(TRAP_EXIT),
+            "CLD" => return Some(SIGCHLD),
+            "IOT" => return Some(SIGABRT),
+            _ => {}
+        }
+        (1..NSIG).find(|&sig| Self::signal_name(sig) == Some(trimmed))
     }
 
     /// Install a trap action for `sig`.
     pub fn set(&mut self, sig: i32, action: TrapAction) -> Result<(), String> {
-        let _ = (sig, action);
-        Err("traps are not implemented yet".into())
+        if !is_valid_signal(sig) {
+            return Err(format!("{sig}: invalid signal specification"));
+        }
+        if is_untrappable(sig) {
+            let name = Self::signal_name(sig).unwrap_or("signal");
+            return Err(format!("{name}: cannot trap signal"));
+        }
+        self.actions.insert(sig, action);
+        Ok(())
     }
 
     /// Reset `sig` back to its default disposition.
     pub fn clear(&mut self, sig: i32) -> Result<(), String> {
-        let _ = sig;
-        Err("traps are not implemented yet".into())
+        if !is_valid_signal(sig) {
+            return Err(format!("{sig}: invalid signal specification"));
+        }
+        self.actions.remove(&sig);
+        Ok(())
+    }
+
+    /// Signal numbers currently set to `TrapAction::Ignore` (excluding `EXIT`).
+    pub(crate) fn ignored_signals(&self) -> Vec<i32> {
+        self.actions
+            .iter()
+            .filter_map(|(&sig, action)| {
+                (sig != TRAP_EXIT && *action == TrapAction::Ignore).then_some(sig)
+            })
+            .collect()
+    }
+
+    /// Record inherited ignored signals inside a subshell.
+    pub(crate) fn install_ignored(&mut self, signals: &[i32]) {
+        for &sig in signals {
+            if sig > 0 && sig < NSIG && !is_untrappable(sig) {
+                self.actions.insert(sig, TrapAction::Ignore);
+            }
+        }
     }
 }
 
 impl Shell {
     /// Install or clear a trap action and update OS signal disposition.
     pub fn set_trap(&mut self, sig: i32, action: Option<TrapAction>) -> Exec<()> {
-        let _ = (sig, action);
-        Err(self.fatal("trap: traps are not implemented yet", 1))
+        if !is_valid_signal(sig) {
+            return Err(self.fatal(&format!("trap: {sig}: invalid signal specification"), 1));
+        }
+        if is_untrappable(sig) && action.is_some() {
+            let name = Traps::signal_name(sig).unwrap_or("signal");
+            return Err(self.fatal(&format!("trap: {name}: cannot trap signal"), 1));
+        }
+
+        if sig != TRAP_EXIT {
+            let os_res = match &action {
+                Some(TrapAction::Ignore) => signal::ignore(sig),
+                Some(TrapAction::Run(_)) => signal::notify(sig),
+                None => {
+                    if self.interactive() && matches!(sig, SIGQUIT | SIGTSTP | SIGTTIN | SIGTTOU) {
+                        signal::ignore(sig)
+                    } else if self.interactive() && sig == SIGINT {
+                        signal::notify(sig)
+                    } else {
+                        signal::default(sig)
+                    }
+                }
+            };
+            if let Err(e) = os_res {
+                return Err(self.fatal(&format!("trap: signal {sig}: {e}"), 1));
+            }
+        }
+
+        let res = match action {
+            Some(act) => self.traps.set(sig, act),
+            None => self.traps.clear(sig),
+        };
+        if let Err(msg) = res {
+            return Err(self.fatal(&format!("trap: {msg}"), 1));
+        }
+        Ok(())
     }
 
     /// Check pending signals from `fe_ulib::signal::take` and run matching
     /// trap actions.
     pub fn run_pending_traps(&mut self) -> Exec<()> {
-        Err(self.fatal("traps are not implemented yet", 1))
+        while let Some(sig) = signal::take() {
+            if self.running_traps.contains(&sig) {
+                continue;
+            }
+            match self.traps.get(sig).cloned() {
+                Some(TrapAction::Run(cmd)) => {
+                    let saved_status = self.status;
+                    self.running_traps.insert(sig);
+                    let res = self.run_source(&cmd, None);
+                    self.running_traps.remove(&sig);
+                    match res {
+                        Ok(_) => {
+                            self.status = saved_status;
+                        }
+                        Err(flow) => return Err(flow),
+                    }
+                }
+                Some(TrapAction::Ignore) => {}
+                None => {
+                    if sig == SIGINT {
+                        if self.interactive() {
+                            self.status = 128 + SIGINT;
+                            return Err(Flow::Interrupt);
+                        }
+                        return Err(Flow::Exit(128 + SIGINT));
+                    }
+                    if matches!(sig, SIGTERM | SIGHUP | SIGQUIT) && !self.interactive() {
+                        return Err(Flow::Exit(128 + sig));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
-    /// Run the `EXIT` trap before the shell terminates.
-    pub fn run_exit_trap(&mut self) {
-        if self.traps.get(TRAP_EXIT).is_some() {
-            self.error("exit trap is not implemented yet");
+    /// Run the `EXIT` trap before the shell terminates and return the final
+    /// exit status per POSIX.
+    ///
+    /// An explicit `exit N` (or fatal abort) inside the `EXIT` trap overrides
+    /// the shell exit code, while returning normally preserves the pre-trap
+    /// exit status.
+    pub fn run_exit_trap(&mut self) -> i32 {
+        let saved = self.status;
+        if self.running_traps.contains(&TRAP_EXIT) {
+            return saved;
         }
+        let Some(TrapAction::Run(cmd)) = self.traps.get(TRAP_EXIT).cloned() else {
+            return saved;
+        };
+        self.running_traps.insert(TRAP_EXIT);
+        let result = self.run_source(&cmd, None);
+        self.running_traps.remove(&TRAP_EXIT);
+        let final_code = match result {
+            Err(Flow::Exit(code)) | Err(Flow::Abort(code)) => code,
+            Ok(_)
+            | Err(Flow::Return(_))
+            | Err(Flow::Break(_))
+            | Err(Flow::Continue(_))
+            | Err(Flow::Interrupt) => saved,
+        };
+        self.status = final_code;
+        final_code
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_signal_names_and_numbers() {
+        assert_eq!(Traps::parse_signal("EXIT"), Some(TRAP_EXIT));
+        assert_eq!(Traps::parse_signal("exit"), Some(TRAP_EXIT));
+        assert_eq!(Traps::parse_signal("0"), Some(TRAP_EXIT));
+        assert_eq!(Traps::parse_signal("INT"), Some(SIGINT));
+        assert_eq!(Traps::parse_signal("SIGINT"), Some(SIGINT));
+        assert_eq!(Traps::parse_signal("sigterm"), Some(SIGTERM));
+        assert_eq!(Traps::parse_signal("15"), Some(SIGTERM));
+        assert_eq!(Traps::parse_signal("HUP"), Some(SIGHUP));
+        assert_eq!(Traps::parse_signal("NOPE"), None);
+        assert_eq!(Traps::parse_signal("999"), None);
+        assert_eq!(Traps::signal_name(TRAP_EXIT), Some("EXIT"));
+        assert_eq!(Traps::signal_name(SIGINT), Some("INT"));
+        assert_eq!(Traps::signal_name(5), None);
+    }
+
+    #[test]
+    fn set_and_clear_validate_signals() {
+        let mut traps = Traps::default();
+        assert!(traps.is_empty());
+        traps
+            .set(TRAP_EXIT, TrapAction::Run("true".into()))
+            .unwrap();
+        assert_eq!(traps.get(TRAP_EXIT), Some(&TrapAction::Run("true".into())));
+        traps.set(SIGINT, TrapAction::Ignore).unwrap();
+        assert_eq!(traps.ignored_signals(), vec![SIGINT]);
+        assert!(traps.set(SIGKILL, TrapAction::Ignore).is_err());
+        assert!(traps.set(SIGSTOP, TrapAction::Ignore).is_err());
+        traps.clear(TRAP_EXIT).unwrap();
+        assert_eq!(traps.get(TRAP_EXIT), None);
     }
 }
