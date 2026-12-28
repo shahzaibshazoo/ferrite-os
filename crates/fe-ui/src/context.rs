@@ -236,6 +236,11 @@ impl WidgetRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct RowLayoutMemory {
+    column_count: usize,
+}
+
 /// Persistent cross-frame widget state, focus tracking, and interaction memory.
 #[derive(Default)]
 pub struct StateStore {
@@ -554,18 +559,51 @@ impl<'a> Ui<'a> {
         self.row_with(layout, f)
     }
 
+    /// Returns the active layout container's primary flow direction.
+    pub fn layout_direction(&self) -> Direction {
+        self.current_cursor().direction()
+    }
+
     /// Lays out children horizontally with explicit [`StackLayout`] parameters.
     pub fn row_with(&mut self, layout: StackLayout, f: impl FnOnce(&mut Ui<'_>)) -> RectF {
         let avail = self.available_rect();
-        let row_h = self
-            .theme()
-            .metrics
-            .control_height
-            .min(avail.h.max(self.theme().metrics.control_height));
-        let box_rect = RectF::new(avail.x, avail.y, avail.w, row_h.max(avail.h.min(row_h)));
-        let content = self.run_sub_layout(box_rect, layout, f);
-        let actual_h = content.h.max(self.theme().metrics.control_height);
-        self.allocate(Size::new(avail.w, actual_h))
+        let parent_dir = self.current_cursor().direction();
+        let slot_idx = self.current_cursor().item_count();
+        let row_id = self.make_id(("row_layout", slot_idx));
+        let expected_cols = self
+            .state
+            .get::<RowLayoutMemory>(row_id)
+            .map_or(0, |m| m.column_count);
+
+        let mut cursor = LayoutCursor::new_auto_cross(avail, layout);
+        cursor.set_expected_columns(expected_cols);
+        self.layout_stack.push(cursor);
+        f(self);
+        let finished = self
+            .layout_stack
+            .pop()
+            .expect("pushed layout cursor exists");
+        let content = finished.content_size();
+        let seen_cols = finished.seen_columns();
+
+        if seen_cols != expected_cols {
+            *self
+                .state
+                .get_or_insert_with(row_id, RowLayoutMemory::default) = RowLayoutMemory {
+                column_count: seen_cols,
+            };
+            if seen_cols > 1 {
+                self.request_repaint();
+            }
+        }
+
+        let total_w = content.w + layout.padding.horizontal();
+        let total_h = content.h + layout.padding.vertical();
+        let alloc_w = match parent_dir {
+            Direction::Horizontal => total_w.min(avail.w),
+            Direction::Vertical => avail.w,
+        };
+        self.allocate(Size::new(alloc_w, total_h))
     }
 
     /// Lays out children vertically with default theme spacing.
@@ -577,8 +615,35 @@ impl<'a> Ui<'a> {
     /// Lays out children vertically with explicit [`StackLayout`] parameters.
     pub fn column_with(&mut self, layout: StackLayout, f: impl FnOnce(&mut Ui<'_>)) -> RectF {
         let avail = self.available_rect();
-        let content = self.run_sub_layout(avail, layout, f);
-        self.allocate(Size::new(avail.w, content.h))
+        let parent_dir = self.current_cursor().direction();
+        match parent_dir {
+            Direction::Vertical => {
+                let content = self.run_sub_layout(avail, layout, f);
+                let total_h = content.h + layout.padding.vertical();
+                self.allocate(Size::new(avail.w, total_h))
+            }
+            Direction::Horizontal => {
+                let row_gap = self.current_cursor().gap();
+                let (col_idx, expected_cols) = self.current_cursor_mut().next_column_share();
+                let col_avail_w = if expected_cols > 1 {
+                    let remaining = expected_cols.saturating_sub(col_idx).max(1);
+                    let gaps = row_gap * (remaining.saturating_sub(1) as f32);
+                    ((avail.w - gaps) / remaining as f32).max(0.0)
+                } else {
+                    avail.w
+                };
+                let col_box = RectF::new(avail.x, avail.y, col_avail_w, avail.h);
+                let content = self.run_sub_layout(col_box, layout, f);
+                let content_w = content.w + layout.padding.horizontal();
+                let total_h = content.h + layout.padding.vertical();
+                let alloc_w = if expected_cols > 1 {
+                    col_avail_w.max(content_w).min(avail.w)
+                } else {
+                    content_w.min(avail.w)
+                };
+                self.allocate(Size::new(alloc_w, total_h))
+            }
+        }
     }
 
     /// Runs `f` inside an explicit logical `rect` with `layout`.

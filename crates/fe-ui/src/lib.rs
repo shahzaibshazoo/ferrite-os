@@ -390,4 +390,102 @@ mod tests {
         assert!(grid_cells[1].x > grid_cells[0].right());
         assert!(grid_cells[2].y > grid_cells[0].bottom());
     }
+
+    #[test]
+    fn row_preserves_tall_child_height_and_shares_width_across_columns() {
+        struct RowColsApp {
+            row_rect: RectF,
+            col1_rect: RectF,
+            col2_rect: RectF,
+            tall_canvas_rect: RectF,
+            greedy_col1: RectF,
+            greedy_col2: RectF,
+        }
+
+        impl Default for RowColsApp {
+            fn default() -> Self {
+                Self {
+                    row_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+                    col1_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+                    col2_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+                    tall_canvas_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+                    greedy_col1: RectF::new(0.0, 0.0, 0.0, 0.0),
+                    greedy_col2: RectF::new(0.0, 0.0, 0.0, 0.0),
+                }
+            }
+        }
+
+        impl App for RowColsApp {
+            fn update(&mut self, ui: &mut Ui<'_>) {
+                self.row_rect = ui.row(|ui| {
+                    self.col1_rect = ui.column(|ui| {
+                        ui.button("Left A");
+                        ui.button("Left B");
+                        ui.button("Left C");
+                    });
+                    self.col2_rect = ui.column(|ui| {
+                        ui.button("Right A");
+                        self.tall_canvas_rect = ui.canvas(Size::new(80.0, 72.0), |_, _, _| {}).rect;
+                    });
+                });
+                ui.row(|ui| {
+                    self.greedy_col1 = ui.column(|ui| {
+                        ui.label("CPU");
+                        ui.progress_bar(0.4);
+                    });
+                    self.greedy_col2 = ui.column(|ui| {
+                        ui.label("Memory");
+                        ui.progress_bar(0.7);
+                    });
+                });
+            }
+        }
+
+        let cfg = TestConfig::new(500.0, 400.0).fonts(test_fonts());
+        let mut app = TestApp::new(RowColsApp::default(), cfg).expect("test app builds");
+        // Run one follow-up step so multi-column rows with greedy widgets converge.
+        app.step();
+
+        let state = app.app();
+        // Three stacked 30px buttons + 2*8px gaps = 106px, must not be cut to 30px.
+        assert!(
+            state.col1_rect.h >= 100.0,
+            "first column height truncated: {:?}",
+            state.col1_rect
+        );
+        assert!(
+            state.row_rect.h >= 100.0,
+            "row height truncated: {:?}",
+            state.row_rect
+        );
+        assert!(
+            state.tall_canvas_rect.h >= 70.0,
+            "canvas inside row column truncated: {:?}",
+            state.tall_canvas_rect
+        );
+        assert!(
+            state.col1_rect.w > 0.0 && state.col2_rect.w > 0.0,
+            "columns inside row must have non-zero width: {:?}, {:?}",
+            state.col1_rect,
+            state.col2_rect
+        );
+        assert!(
+            state.col2_rect.x >= state.col1_rect.right(),
+            "second column overlaps first: {:?}, {:?}",
+            state.col1_rect,
+            state.col2_rect
+        );
+        assert!(
+            state.greedy_col1.w > 0.0 && state.greedy_col2.w > 0.0,
+            "greedy columns inside row must share non-zero width: {:?}, {:?}",
+            state.greedy_col1,
+            state.greedy_col2
+        );
+        assert!(
+            state.greedy_col2.x >= state.greedy_col1.right(),
+            "greedy columns overlap: {:?}, {:?}",
+            state.greedy_col1,
+            state.greedy_col2
+        );
+    }
 }

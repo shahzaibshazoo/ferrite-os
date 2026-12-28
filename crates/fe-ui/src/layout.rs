@@ -273,11 +273,14 @@ pub struct LayoutCursor {
     direction: Direction,
     gap: f32,
     cross_align: CrossAlign,
+    auto_cross: bool,
     cursor_x: f32,
     cursor_y: f32,
     max_x: f32,
     max_y: f32,
     item_count: usize,
+    expected_columns: usize,
+    seen_columns: usize,
 }
 
 impl LayoutCursor {
@@ -289,17 +292,55 @@ impl LayoutCursor {
             direction: layout.direction,
             gap: layout.gap.max(0.0),
             cross_align: layout.cross_align,
+            auto_cross: false,
             cursor_x: inner.x,
             cursor_y: inner.y,
             max_x: inner.x,
             max_y: inner.y,
             item_count: 0,
+            expected_columns: 0,
+            seen_columns: 0,
         }
+    }
+
+    /// Starts an auto-sized container cursor whose cross axis grows to fit children naturally.
+    pub(crate) fn new_auto_cross(bounds: RectF, layout: StackLayout) -> LayoutCursor {
+        let mut cursor = LayoutCursor::new(bounds, layout);
+        cursor.auto_cross = true;
+        cursor
     }
 
     /// Returns the total inner bounds of this cursor.
     pub fn bounds(&self) -> RectF {
         self.bounds
+    }
+
+    /// Returns the primary flow direction of this cursor.
+    pub fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// Returns the spacing between consecutive children in logical pixels.
+    pub fn gap(&self) -> f32 {
+        self.gap
+    }
+
+    pub(crate) fn item_count(&self) -> usize {
+        self.item_count
+    }
+
+    pub(crate) fn set_expected_columns(&mut self, count: usize) {
+        self.expected_columns = count;
+    }
+
+    pub(crate) fn next_column_share(&mut self) -> (usize, usize) {
+        let idx = self.seen_columns;
+        self.seen_columns += 1;
+        (idx, self.expected_columns)
+    }
+
+    pub(crate) fn seen_columns(&self) -> usize {
+        self.seen_columns
     }
 
     /// Returns the remaining unallocated rectangle along the primary axis.
@@ -353,17 +394,21 @@ impl LayoutCursor {
             }
             Direction::Horizontal => {
                 let x = self.cursor_x + gap;
-                let (y, final_h) = match self.cross_align {
-                    CrossAlign::Start => (self.bounds.y, h.min(self.bounds.h)),
-                    CrossAlign::Center => {
-                        let ch = h.min(self.bounds.h);
-                        (self.bounds.y + (self.bounds.h - ch) * 0.5, ch)
+                let (y, final_h) = if self.auto_cross {
+                    (self.bounds.y, h)
+                } else {
+                    match self.cross_align {
+                        CrossAlign::Start => (self.bounds.y, h.min(self.bounds.h)),
+                        CrossAlign::Center => {
+                            let ch = h.min(self.bounds.h);
+                            (self.bounds.y + (self.bounds.h - ch) * 0.5, ch)
+                        }
+                        CrossAlign::End => {
+                            let ch = h.min(self.bounds.h);
+                            (self.bounds.bottom() - ch, ch)
+                        }
+                        CrossAlign::Stretch => (self.bounds.y, self.bounds.h),
                     }
-                    CrossAlign::End => {
-                        let ch = h.min(self.bounds.h);
-                        (self.bounds.bottom() - ch, ch)
-                    }
-                    CrossAlign::Stretch => (self.bounds.y, self.bounds.h),
                 };
                 self.cursor_x = x + w;
                 RectF::new(x, y, w, final_h)

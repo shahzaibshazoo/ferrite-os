@@ -956,8 +956,12 @@ impl Ui<'_> {
         let pad = Edges::all(metrics.space_3);
         let inner_layout = StackLayout::column(metrics.space_2).padding(pad);
         let content_size = self.with_rect(avail, inner_layout, f);
+        let card_w = match self.layout_direction() {
+            crate::geom::Direction::Horizontal => (content_size.w + pad.horizontal()).min(avail.w),
+            crate::geom::Direction::Vertical => avail.w,
+        };
         let card_rect = self.allocate(Size::new(
-            avail.w,
+            card_w,
             (content_size.h + pad.vertical()).max(metrics.control_height),
         ));
         let mut p = self.painter();
