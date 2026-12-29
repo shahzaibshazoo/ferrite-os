@@ -8,10 +8,12 @@ description = "The Ferrite kernel"
 [dependencies]
 fe-abi = { workspace = true }
 fe-bcm = { workspace = true }
+fe-dwc2 = { workspace = true }
 fe-ext2 = { workspace = true }
 fe-fat = { workspace = true }
 fe-genet = { workspace = true }
 fe-hal = { workspace = true }
+fe-lan7515 = { workspace = true }
 fe-net = { workspace = true }
 fe-pcie = { workspace = true }
 fe-sd = { workspace = true }

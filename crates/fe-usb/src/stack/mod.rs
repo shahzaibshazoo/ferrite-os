@@ -159,6 +159,7 @@ struct Device<L: RawMutex> {
     hub: Option<Box<Hub>>,
     hid: Vec<HidPort>,
     storage: Vec<Arc<Transport<L>>>,
+    net_adapter: Option<(u8, u8)>,
 }
 
 /// The USB stack. See the crate documentation for the threads it needs.
@@ -582,6 +583,9 @@ impl<L: RawMutex + Send + Sync + 'static> UsbStack<L> {
         }
         for t in &d.storage {
             t.kill();
+        }
+        if d.net_adapter.is_some() && d.id != 0 {
+            self.sink.net_adapter_removed(d.id);
         }
         // 0 when the controller has forgotten the device already.
         if d.id != 0 {

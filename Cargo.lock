@@ -505,6 +505,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fe-dwc2"
+version = "0.1.0"
+dependencies = [
+ "fe-abi",
+ "fe-hal",
+ "fe-usb",
+]
+
+[[package]]
 name = "fe-ext2"
 version = "0.1.0"
 dependencies = [
@@ -557,6 +566,15 @@ name = "fe-image"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
+]
+
+[[package]]
+name = "fe-lan7515"
+version = "0.1.0"
+dependencies = [
+ "fe-abi",
+ "fe-hal",
+ "fe-usb",
 ]
 
 [[package]]
@@ -867,10 +885,12 @@ dependencies = [
  "chacha20",
  "fe-abi",
  "fe-bcm",
+ "fe-dwc2",
  "fe-ext2",
  "fe-fat",
  "fe-genet",
  "fe-hal",
+ "fe-lan7515",
  "fe-net",
  "fe-pcie",
  "fe-sd",

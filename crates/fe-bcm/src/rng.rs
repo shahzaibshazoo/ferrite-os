@@ -11,6 +11,12 @@ use fe_hal::{Env, Level, Mmio, Mutex, RawMutex};
 use crate::Error;
 
 const CTRL: usize = 0x00;
+const BCM2835_CTRL: usize = 0x00;
+const BCM2835_STATUS: usize = 0x04;
+const BCM2835_DATA: usize = 0x08;
+const BCM2835_INT_MASK: usize = 0x10;
+const BCM2835_CTRL_EN: u32 = 1;
+const BCM2835_INT_MASK_BIT: u32 = 1;
 const SOFT_RESET: usize = 0x04;
 const RBG_SOFT_RESET: usize = 0x08;
 const TOTAL_BIT_COUNT: usize = 0x0C;
@@ -51,21 +57,37 @@ enum Poll {
     Failed { generation: u32 },
 }
 
-/// `regs` starts at physical address 0xFE104000.
+/// Hardware RNG register layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RngKind {
+    /// Broadcom RNG200 on BCM2711 (Raspberry Pi 4).
+    Rng200,
+    /// Legacy Broadcom BCM2835/BCM2837 RNG (Raspberry Pi 3).
+    Bcm2835,
+}
+
+/// Hardware random number generator (`0xFE104000` on Pi 4, `0x3F104000` on Pi 3).
 pub struct Rng<M: Mmio, L: RawMutex> {
     regs: M,
     env: &'static dyn Env,
+    kind: RngKind,
     /// Resets so far. The lock also keeps the check of the FIFO count and the
     /// read of the data together.
     resets: Mutex<L, u32>,
 }
 
 impl<M: Mmio, L: RawMutex> Rng<M, L> {
-    /// Does not touch the hardware, see [`Rng::start`].
+    /// Does not touch the hardware, see [`Rng::start`]. Defaults to BCM2711 RNG200.
     pub fn new(regs: M, env: &'static dyn Env) -> Rng<M, L> {
+        Self::with_kind(regs, env, RngKind::Rng200)
+    }
+
+    /// Creates a hardware RNG driver with the specified SoC register model.
+    pub fn with_kind(regs: M, env: &'static dyn Env, kind: RngKind) -> Rng<M, L> {
         Rng {
             regs,
             env,
+            kind,
             resets: Mutex::new(0),
         }
     }
@@ -79,7 +101,10 @@ impl<M: Mmio, L: RawMutex> Rng<M, L> {
     /// Switches the generator off.
     pub fn stop(&self) {
         let _guard = self.resets.lock();
-        self.regs.modify32(CTRL, CTRL_RBG_MASK, 0);
+        match self.kind {
+            RngKind::Rng200 => self.regs.modify32(CTRL, CTRL_RBG_MASK, 0),
+            RngKind::Bcm2835 => self.regs.write32(BCM2835_CTRL, 0),
+        }
     }
 
     /// How often the generator was reset, including by [`Rng::start`].
@@ -91,36 +116,60 @@ impl<M: Mmio, L: RawMutex> Rng<M, L> {
     /// since then: a second reset would start the warm up again.
     fn restart(&self, seen: Option<u32>) {
         let mut resets = self.resets.lock();
-        if seen.is_some_and(|generation| generation != *resets) {
+        if seen.is_some_and(|s| *resets != s) {
             return;
         }
-        *resets = resets.saturating_add(1);
+        *resets = resets.wrapping_add(1);
         let r = &self.regs;
-        r.modify32(CTRL, CTRL_RBG_MASK, 0);
-        r.write32(INT_STATUS, u32::MAX);
-        r.modify32(RBG_SOFT_RESET, 1, 1);
-        r.modify32(SOFT_RESET, 1, 1);
-        r.modify32(SOFT_RESET, 1, 0);
-        r.modify32(RBG_SOFT_RESET, 1, 0);
-        self.env.delay_us(RESET_US);
-        // The threshold has to be written before the enable bit: QEMU restarts
-        // its bit counter from it.
-        r.write32(BIT_COUNT_THRESHOLD, WARM_UP_BITS);
-        r.write32(FIFO_COUNT, FIFO_THRESHOLD);
-        r.write32(CTRL, CTRL_DIVIDER | CTRL_RBG_MASK);
+        match self.kind {
+            RngKind::Rng200 => {
+                r.modify32(CTRL, CTRL_RBG_MASK, 0);
+                r.modify32(SOFT_RESET, 1, 1);
+                r.modify32(RBG_SOFT_RESET, 1, 1);
+                self.env.delay_us(RESET_US);
+                r.modify32(SOFT_RESET, 1, 0);
+                r.modify32(RBG_SOFT_RESET, 1, 0);
+                self.env.delay_us(RESET_US);
+                // The threshold has to be written before the enable bit: QEMU restarts
+                // its bit counter from it.
+                r.write32(BIT_COUNT_THRESHOLD, WARM_UP_BITS);
+                r.write32(FIFO_COUNT, FIFO_THRESHOLD);
+                r.write32(CTRL, CTRL_DIVIDER | CTRL_RBG_MASK);
+            }
+            RngKind::Bcm2835 => {
+                r.write32(BCM2835_CTRL, 0);
+                r.write32(BCM2835_INT_MASK, BCM2835_INT_MASK_BIT);
+                r.write32(BCM2835_STATUS, WARM_UP_BITS);
+                r.write32(BCM2835_CTRL, BCM2835_CTRL_EN);
+            }
+        }
     }
 
     fn poll(&self) -> Poll {
         let resets = self.resets.lock();
         let generation = *resets;
-        if self.regs.read32(INT_STATUS) & FAILED != 0 {
-            return Poll::Failed { generation };
+        match self.kind {
+            RngKind::Rng200 => {
+                if self.regs.read32(INT_STATUS) & FAILED != 0 {
+                    return Poll::Failed { generation };
+                }
+                let bits = self.regs.read32(TOTAL_BIT_COUNT);
+                if bits <= START_BITS || self.regs.read32(FIFO_COUNT) & 0xFF == 0 {
+                    return Poll::Empty { bits, generation };
+                }
+                Poll::Word(self.regs.read32(FIFO_DATA))
+            }
+            RngKind::Bcm2835 => {
+                let status = self.regs.read32(BCM2835_STATUS);
+                if (status >> 24) == 0 {
+                    return Poll::Empty {
+                        bits: status & 0x00FF_FFFF,
+                        generation,
+                    };
+                }
+                Poll::Word(self.regs.read32(BCM2835_DATA))
+            }
         }
-        let bits = self.regs.read32(TOTAL_BIT_COUNT);
-        if bits <= START_BITS || self.regs.read32(FIFO_COUNT) & 0xFF == 0 {
-            return Poll::Empty { bits, generation };
-        }
-        Poll::Word(self.regs.read32(FIFO_DATA))
     }
 
     /// A word if one is ready and the generator is healthy. Never waits, so it
@@ -199,5 +248,82 @@ impl<M: Mmio, L: RawMutex> Rng<M, L> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use fe_hal::mock::{MockEnv, TestLock};
+    use std::sync::Mutex as StdMutex;
+
+    struct MockBcm2835Rng {
+        ctrl: StdMutex<u32>,
+        status: StdMutex<u32>,
+        int_mask: StdMutex<u32>,
+        counter: StdMutex<u32>,
+    }
+
+    impl MockBcm2835Rng {
+        fn new() -> Self {
+            Self {
+                ctrl: StdMutex::new(0),
+                status: StdMutex::new(0),
+                int_mask: StdMutex::new(0),
+                counter: StdMutex::new(0xA5A5_0000),
+            }
+        }
+    }
+
+    impl Mmio for MockBcm2835Rng {
+        fn read32(&self, offset: usize) -> u32 {
+            match offset {
+                BCM2835_CTRL => *self.ctrl.lock().unwrap(),
+                BCM2835_STATUS => {
+                    let en = *self.ctrl.lock().unwrap() & BCM2835_CTRL_EN != 0;
+                    if en {
+                        (4u32 << 24) | *self.status.lock().unwrap()
+                    } else {
+                        0
+                    }
+                }
+                BCM2835_DATA => {
+                    let mut c = self.counter.lock().unwrap();
+                    *c = c.wrapping_add(1);
+                    *c
+                }
+                BCM2835_INT_MASK => *self.int_mask.lock().unwrap(),
+                _ => 0,
+            }
+        }
+
+        fn write32(&self, offset: usize, value: u32) {
+            match offset {
+                BCM2835_CTRL => *self.ctrl.lock().unwrap() = value,
+                BCM2835_STATUS => *self.status.lock().unwrap() = value,
+                BCM2835_INT_MASK => *self.int_mask.lock().unwrap() = value,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn bcm2835_rng_start_and_fill() {
+        let env: &'static MockEnv = MockEnv::leak();
+        let rng = Rng::<_, TestLock>::with_kind(MockBcm2835Rng::new(), env, RngKind::Bcm2835);
+        rng.start().unwrap();
+        let mut buf = [0u8; 8];
+        rng.fill(&mut buf, 100_000).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(buf[0..4].try_into().unwrap()),
+            0xA5A5_0002
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+            0xA5A5_0003
+        );
+        rng.stop();
+        assert_eq!(rng.try_read_word(), None);
     }
 }

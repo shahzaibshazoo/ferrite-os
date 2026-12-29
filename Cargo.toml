@@ -12,8 +12,10 @@ fe-abi = { path = "crates/fe-abi" }
 fe-ai = { path = "crates/fe-ai" }
 fe-hal = { path = "crates/fe-hal" }
 fe-image = { path = "crates/fe-image" }
+fe-lan7515 = { path = "crates/fe-lan7515" }
 fe-bcm = { path = "crates/fe-bcm" }
 fe-display = { path = "crates/fe-display" }
+fe-dwc2 = { path = "crates/fe-dwc2" }
 fe-ext2 = { path = "crates/fe-ext2" }
 fe-fat = { path = "crates/fe-fat" }
 fe-font = { path = "crates/fe-font" }

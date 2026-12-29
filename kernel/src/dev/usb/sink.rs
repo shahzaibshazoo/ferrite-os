@@ -1,7 +1,10 @@
 //! Connects `fe-usb` events to `/dev/input`, `/dev/usb*` block devices and `/proc`.
 
 use crate::dev::{block, input};
-use crate::sync::{SleepLock, SpinLock};
+use crate::env::ENV;
+use crate::net::inet;
+use crate::sched;
+use crate::sync::{RawSpin, SleepLock, SpinLock};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -9,7 +12,11 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use fe_abi::input::InputEvent;
 use fe_hal::BlockDevice;
-use fe_usb::{DeviceInfo, DiskId, DiskInfo, InputCaps, InputId, InputInfo, Sink, host::Speed};
+use fe_lan7515::{Config as LanConfig, Lan7515};
+use fe_usb::{
+    DeviceInfo, DiskId, DiskInfo, InputCaps, InputId, InputInfo, Sink, UsbNetAdapter,
+    host::{DeviceId, Speed},
+};
 
 /// Last device snapshot for `/proc/usb` and `/proc/bus/usb/devices`.
 static DEVICES: SleepLock<Vec<DeviceInfo>> = SleepLock::new(Vec::new());
@@ -18,6 +25,7 @@ static DEVICES: SleepLock<Vec<DeviceInfo>> = SleepLock::new(Vec::new());
 pub(crate) struct UsbSink {
     inputs: SpinLock<BTreeMap<InputId, InputInfo>>,
     disks: SpinLock<BTreeMap<DiskId, String>>,
+    net_adapters: SpinLock<BTreeMap<DeviceId, alloc::sync::Arc<Lan7515<RawSpin>>>>,
 }
 
 impl UsbSink {
@@ -25,6 +33,7 @@ impl UsbSink {
         UsbSink {
             inputs: SpinLock::new(BTreeMap::new()),
             disks: SpinLock::new(BTreeMap::new()),
+            net_adapters: SpinLock::new(BTreeMap::new()),
         }
     }
 }
@@ -117,6 +126,50 @@ impl Sink for UsbSink {
         let next = devices.to_vec();
         let mut guard = DEVICES.lock();
         *guard = next;
+    }
+
+    fn net_adapter_added(&self, adapter: UsbNetAdapter) {
+        if !fe_lan7515::is_supported(adapter.vendor, adapter.product) {
+            return;
+        }
+        let mac = inet::board_mac();
+        let cfg = LanConfig {
+            dev: adapter.dev,
+            bulk_in: adapter.bulk_in,
+            bulk_out: adapter.bulk_out,
+            mac,
+        };
+        match Lan7515::<RawSpin>::new(&ENV, adapter.host, cfg) {
+            Ok(nic) => {
+                let nic = alloc::sync::Arc::new(nic);
+                self.net_adapters.lock().insert(adapter.dev, nic.clone());
+                inet::attach_usb_net(nic.clone());
+                let rx_nic = nic;
+                if sched::spawn("[usb-net-rx]", sched::Class::Fair, move || {
+                    while !rx_nic.is_detached() {
+                        if rx_nic.poll_rx(100_000) > 0 {
+                            inet::notify_rx();
+                        } else {
+                            sched::sleep_ns(1_000_000);
+                        }
+                    }
+                })
+                .is_err()
+                {
+                    warn!("usb: no memory for USB Ethernet RX thread");
+                }
+            }
+            Err(e) => {
+                warn!("usb: LAN7515 init failed: {e:?}");
+            }
+        }
+    }
+
+    fn net_adapter_removed(&self, dev: DeviceId) {
+        if let Some(nic) = self.net_adapters.lock().remove(&dev) {
+            nic.detach();
+            inet::detach_usb_net();
+        }
     }
 }
 

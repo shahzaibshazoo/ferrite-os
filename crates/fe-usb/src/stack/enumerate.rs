@@ -238,6 +238,7 @@ impl<L: RawMutex + Send + Sync + 'static> UsbStack<L> {
             hub: None,
             hid: Vec::new(),
             storage: Vec::new(),
+            net_adapter: None,
         });
         if device.info.class == 0 {
             device.info.class = config.interfaces.first().map_or(0, |i| i.class);
@@ -258,10 +259,28 @@ impl<L: RawMutex + Send + Sync + 'static> UsbStack<L> {
         // Decide what to drive, so that the controller gets all endpoints at once.
         let mut hid: Vec<HidPlan<'_>> = Vec::new();
         let mut storage = Vec::new();
+        let mut net_adapter: Option<(u8, u8)> = None;
+        let is_lan7515 =
+            dd.vendor == 0x0424 && matches!(dd.product, 0x7800 | 0x7801 | 0x7850 | 0x7500);
         let mut used: Vec<u8> = Vec::new();
         let mut endpoints = Vec::new();
         for i in &config.interfaces {
             if used.contains(&i.number) {
+                continue;
+            }
+            if is_lan7515
+                && net_adapter.is_none()
+                && let Some((input, output)) = bulk_pair(i, speed)
+                && !endpoints.iter().any(|e: &EndpointConfig| {
+                    e.address == input.address || e.address == output.address
+                })
+            {
+                endpoints.extend([input, output]);
+                net_adapter = Some((input.address, output.address));
+                used.push(i.number);
+                if i.alternate != 0 {
+                    device.alternates.push((i.number, i.alternate));
+                }
                 continue;
             }
             if is_storage(i) && storage.len() < MAX_STORAGE {
@@ -308,6 +327,7 @@ impl<L: RawMutex + Send + Sync + 'static> UsbStack<L> {
             self.command(id, 0x01, SET_INTERFACE, alternate as u16, number as u16)?;
         }
         device.endpoints = endpoints;
+        device.net_adapter = net_adapter;
 
         let name = device.info.name.clone();
         let mut failed = None;
@@ -368,7 +388,18 @@ impl<L: RawMutex + Send + Sync + 'static> UsbStack<L> {
                 )));
             }
         }
+        if let Some((bulk_in, bulk_out)) = d.net_adapter {
+            self.sink.net_adapter_added(crate::UsbNetAdapter {
+                host: self.host.clone(),
+                dev: d.id,
+                vendor: d.descriptor.vendor,
+                product: d.descriptor.product,
+                bulk_in,
+                bulk_out,
+            });
+        }
         let storage = !d.storage.is_empty();
+        let has_net = d.net_adapter.is_some();
         if let Some(Some(d)) = self.devices.get_mut(slot) {
             let mut driver = core::mem::take(&mut d.info.driver);
             let mut add = |word: &str| {
@@ -386,6 +417,9 @@ impl<L: RawMutex + Send + Sync + 'static> UsbStack<L> {
             }
             if storage {
                 add("storage");
+            }
+            if has_net {
+                add("lan7515");
             }
             d.info.driver = driver;
             let i = &d.info;

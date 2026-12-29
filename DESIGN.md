@@ -235,3 +235,43 @@ Local machine learning inference runs in pure Rust (`crates/fe-ai`, `#![no_std]`
 | `assistant` | `user/assistant` | Desktop `fe-ui` chat and model-status assistant (`/usr/share/applications/assistant.conf`) |
 
 All network listeners in `aid` bind strictly to `127.0.0.1` (default port `11434`) and local Unix socket `/run/aid.sock`. Requests for missing models return HTTP 404 or 503 with an explicit error message rather than synthetic responses.
+
+## 12. Second board: Raspberry Pi 3 Model B+ (BCM2837B0)
+
+Board selection reads the flattened device tree root `compatible` and `model` properties at boot (`kernel/src/board/mod.rs`). Matching `3-model-b-plus`, `3-model-b`, `bcm2837`, or `Pi 3` selects `BoardId::Pi3BPlus` (`kernel/src/board/pi3bplus.rs`); matching `bcm2711`, `4-model-b`, or `Pi 4` (or an absent device tree) selects `BoardId::Pi4`.
+
+### Peripheral map (ARM physical addresses)
+
+| Block | BCM2837B0 physical address | Notes |
+|---|---|---|
+| Peripheral block | `0x3F00_0000..0x4000_0000` | Mapped `KERNEL_DEVICE` (early boot L2 + kernel map) |
+| BCM2836 local peripherals | `0x4000_0000..0x4000_1000` | Core timers, mailboxes, GPU IRQ routing |
+| BCM2835 GPU interrupt controller | `0x3F00_B200` | Basic IRQs 0..7, GPU IRQs 0..63 |
+| VideoCore mailbox | `0x3F00_B880` | Basic IRQ 1 -> virtual IRQ 65 |
+| Watchdog / PM | `0x3F10_0000` | Reset and power off |
+| Clock manager | `0x3F10_1000` | PWM clock control |
+| Hardware RNG (BCM2835 legacy) | `0x3F10_4000` | `RngKind::Bcm2835` |
+| GPIO | `0x3F20_0000` | `PullMode::Bcm2835` (`GPPUD`/`GPPUDCLK`), ACT LED GPIO 29, header GPIO 0..27 |
+| PL011 UART0 | `0x3F20_1000` | GPU IRQ 57 -> virtual IRQ 153 |
+| AUX mini UART (`/dev/ttyS1`) | `0x3F21_5040` | GPU IRQ 29 -> virtual IRQ 125 |
+| SPI0 / PWM0 / I2C1 | `0x3F20_4000` / `0x3F20_C000` / `0x3F80_4000` | GPU IRQs 54 / none / 53 -> virtual IRQs 150 / 149 |
+| Arasan EMMC (SD card) | `0x3F30_0000` | GPU IRQ 62 -> virtual IRQ 158 |
+| Synopsys DWC2 USB 2.0 host | `0x3F98_0000` | GPU IRQ 9 -> virtual IRQ 105, bus DMA alias `0xC000_0000` |
+
+### Interrupt numbering on BCM2836 + BCM2835
+
+| Virtual IRQ range | Source |
+|---|---|
+| `0..15` | Inter-core IPIs via BCM2836 Core Mailbox 0 (`SGI_RESCHEDULE = 0`, `SGI_STOP = 1`) |
+| `27` | Per-core ARM virtual timer (`CNTVIRQ`) |
+| `30` | Per-core ARM non-secure physical timer (`CNTPNSIRQ`, profiler) |
+| `64..71` | BCM2835 Basic IRQs `0..7` (offset 64; mailbox = 65) |
+| `96..127` | BCM2835 GPU IRQs `0..31` (offset 96; DWC2 USB = 105, AUX = 125) |
+| `128..159` | BCM2835 GPU IRQs `32..63` (offset 96; GPIO = 145..148, I2C1 = 149, SPI0 = 150, UART0 = 153, SD = 158) |
+
+### USB and Ethernet driver crates
+
+| Crate | Path | Trait | Role |
+|---|---|---|---|
+| `fe-dwc2` | `crates/fe-dwc2` | `fe_usb::host::HostController` | Synopsys DWC2 USB 2.0 host controller (control, bulk, interrupt, split transactions, DMA) |
+| `fe-lan7515` | `crates/fe-lan7515` | `fe_hal::net::NetDevice` | Microchip LAN7515/LAN78xx USB Gigabit Ethernet (`0424:7800`, `7801`, `7850`, `7500`) |

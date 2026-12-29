@@ -48,16 +48,16 @@ pub fn is_emulated() -> bool {
 /// Drives the green activity LED without taking any lock (no-op if board has no GPIO LED).
 pub fn act_led_set(on: bool) {
     let desc = crate::board::current();
-    if desc.act_led_pin.is_some() {
-        ActivityLed::new(window(desc.gpio_phys)).set(on);
+    if let Some(pin) = desc.act_led_pin {
+        ActivityLed::with_pin(window(desc.gpio_phys), u32::from(pin)).set(on);
     }
 }
 
 /// Blinks the green activity LED `count` times (safe from panic context, no locks).
 pub fn act_led_blink(count: u32, delay_us: impl FnMut(u64)) {
     let desc = crate::board::current();
-    if desc.act_led_pin.is_some() {
-        ActivityLed::new(window(desc.gpio_phys)).blink_code(count, delay_us);
+    if let Some(pin) = desc.act_led_pin {
+        ActivityLed::with_pin(window(desc.gpio_phys), u32::from(pin)).blink_code(count, delay_us);
     }
 }
 
@@ -91,7 +91,7 @@ pub fn init() {
         ) as u32,
         serial: number(firmware.as_ref().and_then(|m| m.board_serial().ok())),
         mailbox: firmware,
-        rng: Rng::new(window(desc.rng_phys), &ENV),
+        rng: Rng::with_kind(window(desc.rng_phys), &ENV, desc.rng_kind),
         thermal: desc.thermal_phys.map(|addr| Thermal::new(window(addr))),
         watchdog: Watchdog::new(window(desc.watchdog_phys)),
     });
