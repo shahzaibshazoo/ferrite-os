@@ -285,3 +285,15 @@ fn many_random_resizes_keep_the_text() {
         }
     }
 }
+
+#[test]
+fn resize_to_one_column_remaps_combining_marks_and_cursor_past_wide() {
+    let mut t = Terminal::new(4, 6);
+    feed(&mut t, "漢e\u{301}x");
+    // Cursor is at col 4 (after 'x').
+    t.resize(8, 1);
+    // Row 0: replacement for '漢', Row 1: 'e' with combining acute, Row 2: 'x'.
+    assert_eq!(t.view_row(0).text(), "\u{fffd}");
+    assert_eq!(t.view_row(1).text(), "e\u{301}");
+    assert_eq!(t.view_row(2).text(), "x");
+}

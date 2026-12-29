@@ -61,10 +61,11 @@ impl Column {
                 return;
             }
             Escape::TextEnd => {
-                self.escape = if byte == b'\\' {
-                    Escape::None
-                } else {
-                    Escape::Text
+                self.escape = match byte {
+                    b'\\' | 0x18 | 0x1A => Escape::None,
+                    0x1B => Escape::TextEnd,
+                    b'[' => Escape::Control,
+                    _ => Escape::Text,
                 };
                 return;
             }
@@ -101,7 +102,7 @@ impl Column {
         match self.escape {
             Escape::None => self.value = self.value.saturating_add(width),
             // Only ASCII continues an escape sequence, so this one is broken off.
-            Escape::Start => self.escape = Escape::None,
+            Escape::Start | Escape::Control => self.escape = Escape::None,
             _ => {}
         }
     }
@@ -269,5 +270,15 @@ mod tests {
         assert!(!out.echo(b"\n", true));
         assert!(out.echo(b"\n", false));
         assert_eq!(out.len(), OUTPUT_MAX + ECHO_RESERVE);
+    }
+
+    #[test]
+    fn escape_edge_cases_do_not_get_stuck() {
+        // Double ESC before backslash still terminates an OSC string.
+        assert_eq!(column(b"\x1b]0;title\x1b\x1b\\ab"), 2);
+        // ESC [ inside an OSC string aborts the string into a CSI sequence.
+        assert_eq!(column(b"\x1b]0;title\x1b[1mab"), 2);
+        // Non-ASCII inside a CSI sequence aborts it cleanly.
+        assert_eq!(column(b"\x1b[1\xc3\xa9ab"), 2);
     }
 }

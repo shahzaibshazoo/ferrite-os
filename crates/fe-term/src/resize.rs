@@ -267,7 +267,7 @@ fn rewrap(
             line = next;
         };
         if cols < 2 {
-            narrow(&mut cells);
+            narrow(&mut cells, &mut combining, &mut offsets);
         }
 
         let first_out = out.len();
@@ -329,7 +329,39 @@ fn rewrap(
 }
 
 /// A screen of one column cannot show wide characters.
-fn narrow(cells: &mut Vec<Cell>) {
+fn narrow(
+    cells: &mut Vec<Cell>,
+    combining: &mut Vec<(usize, char)>,
+    offsets: &mut [Option<usize>; 5],
+) {
+    let old_len = cells.len();
+    let mut map = Vec::with_capacity(old_len + 1);
+    let mut kept = 0usize;
+    for cell in cells.iter() {
+        map.push(kept);
+        if !cell.is_spacer() {
+            kept += 1;
+        }
+    }
+    map.push(kept);
+
+    combining.retain_mut(|(at, _)| {
+        if *at < old_len && !cells[*at].is_spacer() {
+            *at = map[*at];
+            true
+        } else {
+            false
+        }
+    });
+    for offset in offsets.iter_mut().flatten() {
+        let old = (*offset).min(old_len);
+        *offset = if old < old_len && cells[old].is_spacer() {
+            map[old].saturating_sub(1)
+        } else {
+            map[old]
+        };
+    }
+
     cells.retain(|c| !c.is_spacer());
     for cell in cells {
         if cell.is_wide() {

@@ -418,9 +418,21 @@ impl Terminal {
         let cols = self.cols;
         let row = &mut self.grid[r];
         if selective {
-            row.split(from);
-            row.split(to.min(cols));
-            for col in from..to.min(cols) {
+            let end = to.min(cols);
+            let can_split = |row: &Row, c: usize| {
+                c > 0
+                    && c < row.cells.len()
+                    && row.cells[c].is_spacer()
+                    && !row.cells[c].style.attrs.contains(Attrs::PROTECTED)
+                    && !row.cells[c - 1].style.attrs.contains(Attrs::PROTECTED)
+            };
+            if can_split(row, from) {
+                row.split(from);
+            }
+            if can_split(row, end) {
+                row.split(end);
+            }
+            for col in from..end {
                 if !row.cells[col].style.attrs.contains(Attrs::PROTECTED) {
                     row.cells[col] = fill;
                     row.remove_marks(col, col + 1);

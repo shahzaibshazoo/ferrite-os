@@ -375,3 +375,37 @@ fn raw_data_survives_the_close_of_the_master() {
     let step = p.terminal_read(&mut op, &mut buf, 2).unwrap().value;
     assert_eq!(step, ReadStep::Done(0));
 }
+
+#[test]
+fn resume_flushes_held_echo_units_atomically_in_order() {
+    let mut p = pty();
+    let mut modes = p.termios();
+    modes.iflag |= IXON;
+    let _ = p.set_termios(modes);
+
+    // Fill output so only 1 byte remains in the echo reserve.
+    let fill = vec![b'x'; OUTPUT_MAX];
+    assert_eq!(p.terminal_write(&fill).unwrap().value, OUTPUT_MAX);
+    // Stop output, then type a newline (needs 2 bytes with ONLCR) followed by 'a' (1 byte).
+    send(&mut p, &[0x13]);
+    // Fill output up to OUTPUT_MAX + ECHO_RESERVE - 1 via resume-free path? Instead
+    // pause, queue ECHO_RESERVE - 1 single-byte echoes, then a newline, then 'z'.
+    let pad = vec![b'a'; ECHO_RESERVE - 1];
+    send(&mut p, &pad);
+    // Resume flushes all pad bytes cleanly (ECHO_RESERVE - 1 bytes), leaving 1 byte free.
+    send(&mut p, &[0x11]);
+    // Pause again and type newline (2 bytes under ONLCR) then 'z' (1 byte).
+    send(&mut p, &[0x13, b'\n', b'z', 0x11]);
+    let mut all = Vec::new();
+    let mut buf = [0u8; 8192];
+    while let Ok(out) = p.master_read(&mut buf) {
+        if out.value == 0 {
+            break;
+        }
+        all.extend_from_slice(&buf[..out.value]);
+    }
+    // Newline could not fit in the single remaining reserve byte, so 'z' must not
+    // jump ahead of it.
+    assert_eq!(all.len(), OUTPUT_MAX + ECHO_RESERVE - 1);
+    assert!(!all.ends_with(b"z"));
+}

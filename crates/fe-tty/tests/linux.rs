@@ -150,10 +150,46 @@ fn unhex(text: &str) -> Vec<u8> {
         .collect()
 }
 
+fn host_pty_supports_echoctl() -> Option<bool> {
+    let probe = r#"
+import os, pty, select, termios
+m, s = pty.openpty()
+a = termios.tcgetattr(s)
+a[3] |= termios.ECHO | termios.ECHOCTL | termios.ICANON
+termios.tcsetattr(s, termios.TCSANOW, a)
+os.write(m, b'')
+out = b''
+while select.select([m], [], [], 0.05)[0]:
+    out += os.read(m, 64)
+os.close(m)
+os.close(s)
+print('ok' if out == b'^A' else 'no')
+"#;
+    let output = Command::new("python3")
+        .args(["-I", "-c", probe])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim() == "ok")
+}
+
 fn linux(cases: &[&Case], wait: f64) -> Option<Vec<Seen>> {
     if !cfg!(target_os = "linux") {
         eprintln!("skipped: not Linux");
         return None;
+    }
+    match host_pty_supports_echoctl() {
+        None => {
+            eprintln!("skipped: python3 not found or PTY unavailable");
+            return None;
+        }
+        Some(false) => {
+            eprintln!("skipped: host PTY does not implement ECHOCTL");
+            return None;
+        }
+        Some(true) => {}
     }
     let child = Command::new("python3")
         .args(["-I", "-c", SCRIPT, &wait.to_string()])

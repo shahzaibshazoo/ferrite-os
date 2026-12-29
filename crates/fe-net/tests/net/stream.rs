@@ -663,3 +663,68 @@ fn works_on_a_small_stack() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn accept_enforces_max_sockets() {
+    let mut net = Net::new(Faults::NONE);
+    let server = net.add_with(Config {
+        max_sockets: 2,
+        ..Config::default()
+    });
+    let client = net.add_fixed(1);
+    fix(&server, 2);
+    net.run(1_000);
+
+    let l = listener(&server, 80, 4);
+    let c1 = client.stack.socket(SOCK_STREAM).unwrap();
+    let _ = client.stack.connect(c1, &ip(2, 80));
+    let mut s1 = None;
+    assert!(net.until(5 * SECOND, || {
+        if let Ok((s, _)) = server.stack.accept(l) {
+            s1 = Some(s);
+            true
+        } else {
+            false
+        }
+    }));
+    // Server now holds 2 user sockets (listener + s1) == max_sockets.
+    let c2 = client.stack.socket(SOCK_STREAM).unwrap();
+    let _ = client.stack.connect(c2, &ip(2, 80));
+    net.run(SECOND);
+    assert_eq!(server.stack.accept(l), Err(Errno::ENFILE));
+    // Closing s1 frees a slot so the waiting connection can be accepted.
+    server.stack.close(s1.unwrap()).unwrap();
+    let (s2, _) = server.stack.accept(l).unwrap();
+    server.stack.close(s2).unwrap();
+    server.stack.close(l).unwrap();
+    client.stack.close(c1).unwrap();
+    client.stack.close(c2).unwrap();
+}
+
+#[test]
+fn leftover_bytes_stay_accounted_until_read_or_closed() {
+    let (mut net, a, b) = Net::pair(Faults::NONE);
+    let (c, s) = connection(&mut net, &a, &b, ip(2, 80));
+    let payload = pattern(16 << 10, 7);
+    let mut sent = 0;
+    assert!(net.until(5 * SECOND, || {
+        sent += a.stack.send(c, &payload[sent..]).unwrap_or(0);
+        sent == payload.len()
+    }));
+    a.stack.close(c).unwrap();
+    // Close our write half too so the connection finishes and detaches while unread data stays in leftover.
+    b.stack.shutdown(s, SHUT_WR).unwrap();
+    net.run(180 * SECOND);
+    assert_eq!(b.stack.memory_used(), payload.len());
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = b.stack.recv(s, &mut buf) {
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+    }
+    assert_eq!(got, payload);
+    assert_eq!(b.stack.memory_used(), 0);
+    b.stack.close(s).unwrap();
+}

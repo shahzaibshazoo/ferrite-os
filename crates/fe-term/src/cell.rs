@@ -318,6 +318,7 @@ impl Row {
                 col: col as u16,
                 ch,
             });
+            self.touch(col + 1);
         }
     }
 
