@@ -3,7 +3,9 @@
 //! info panel, Trash deletion, wallpaper setting, Save As, damaged files, and
 //! Core Light / Core Dark / 1024x600 / 1.5x visual screenshots.
 
-use fe_abi::input::{KEY_1, KEY_F, KEY_F11, KEY_H, KEY_I, KEY_R, KEY_RIGHT, KEY_S, KEY_V};
+use fe_abi::input::{
+    KEY_1, KEY_DELETE, KEY_F, KEY_F11, KEY_H, KEY_I, KEY_R, KEY_RIGHT, KEY_S, KEY_V,
+};
 use fe_image::{Format, Image, JpegOptions, PngCompression, Subsampling};
 use fe_theme::{Accent, Theme, ThemeId};
 use fe_ui::testing::{TestApp, TestConfig};
@@ -449,4 +451,68 @@ fn natural_sort_trash_collision_and_bounded_read() {
     assert!(
         viewer::ops::read_bounded_file(&sb.root.join("img2.png").to_string_lossy(), 8).is_err()
     );
+}
+
+#[test]
+fn async_trash_while_navigated_away_resyncs_index_and_slideshow_pauses_in_modal() {
+    let sb = Sandbox::new("r3_trash_slide");
+    let img = gradient_image(32, 24, false);
+    let png = fe_image::encode(&img, Format::Png).unwrap();
+    for name in ["1.png", "2.png", "3.png", "4.png"] {
+        fs::write(sb.pics.join(name), &png).unwrap();
+    }
+
+    let first = sb.pics.join("1.png").to_string_lossy().into_owned();
+    let cfg = ViewerConfig {
+        slideshow_ms: 1000,
+        ..ViewerConfig::default()
+    };
+    let launch = LaunchArgs {
+        initial_path: Some(first),
+        ..LaunchArgs::default()
+    };
+    let app = ViewerApp::new(cfg, launch, Some(sb.home.to_string_lossy().into_owned()));
+    let tcfg = TestConfig::new(1024.0, 640.0);
+    let mut ta = TestApp::new(app, tcfg).expect("TestApp");
+    Sandbox::wait_idle(&mut ta, Duration::from_secs(5));
+    assert_eq!(ta.app().folder_len(), 4);
+    assert_eq!(ta.app().current_index(), Some(0));
+
+    // Queue asynchronous trash of 1.png and 2.png while navigating immediately to 4.png (index 3).
+    let p1 = sb.pics.join("1.png").to_string_lossy().into_owned();
+    let p2 = sb.pics.join("2.png").to_string_lossy().into_owned();
+    let p3 = sb.pics.join("3.png").to_string_lossy().into_owned();
+    let p4 = sb.pics.join("4.png").to_string_lossy().into_owned();
+    ta.app_mut().trash_path(p1);
+    ta.app_mut().trash_path(p2);
+    ta.app_mut().next_image();
+    ta.app_mut().next_image();
+    ta.app_mut().next_image();
+    assert_eq!(ta.app().current_index(), Some(3));
+    assert_eq!(ta.app().active_path(), Some(p4.as_str()));
+
+    Sandbox::wait_idle(&mut ta, Duration::from_secs(5));
+    assert_eq!(ta.app().folder_len(), 2);
+    // Index must resync to 4.png's new position (1) instead of staying stale at 3.
+    assert_eq!(ta.app().current_index(), Some(1));
+
+    // prev_image() must cleanly select 3.png without out-of-bounds panic.
+    ta.app_mut().prev_image();
+    Sandbox::wait_idle(&mut ta, Duration::from_secs(5));
+    assert_eq!(ta.app().current_index(), Some(0));
+    assert_eq!(ta.app().active_path(), Some(p3.as_str()));
+
+    // Start slideshow, open ConfirmTrash modal with Delete key, and advance past slideshow interval.
+    ta.app_mut().toggle_slideshow();
+    assert!(ta.app().is_slideshow());
+    ta.press_key(KEY_DELETE, Modifiers::NONE);
+    ta.step();
+    for _ in 0..8 {
+        ta.advance_time(Duration::from_millis(250));
+        ta.step();
+    }
+    // Slideshow must pause while ConfirmTrash modal is open (still showing 3.png).
+    assert_eq!(ta.app().active_path(), Some(p3.as_str()));
+    assert!(sb.pics.join("3.png").exists());
+    assert!(sb.pics.join("4.png").exists());
 }

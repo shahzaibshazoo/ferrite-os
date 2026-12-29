@@ -233,7 +233,8 @@ impl PaintConfig {
                     opened = Some((candidate, f));
                     break;
                 }
-                Err(_) => continue,
+                Err(fe_abi::Errno::EEXIST) => continue,
+                Err(_) => return Err(String::from("Could not create settings file.")),
             }
         }
         let (tmp, mut f) = opened.ok_or_else(|| String::from("Could not create settings file."))?;

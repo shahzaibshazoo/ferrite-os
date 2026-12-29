@@ -366,7 +366,10 @@ impl ViewerApp {
         }
         let prev = self
             .current_idx
-            .map(|i| if i == 0 { len - 1 } else { i - 1 })
+            .map(|i| {
+                let cur = i.min(len - 1);
+                if cur == 0 { len - 1 } else { cur - 1 }
+            })
             .unwrap_or(0);
         let p = self.folder_paths[prev].clone();
         self.select_index(prev, &p);
@@ -509,12 +512,17 @@ impl ViewerApp {
             self.set_toast(e.clone(), true);
             return Err(e);
         };
+        self.trash_path(target);
+        Ok(())
+    }
+
+    /// Queues moving an explicit image path to FreeDesktop Trash on the worker thread.
+    pub fn trash_path(&mut self, target: String) {
         self.set_toast(format!("Moving '{}' to Trash...", basename(&target)), false);
         self.worker.submit(DecodeRequest::Trash {
             path: target,
             home_dir: self.home_dir.clone(),
         });
-        Ok(())
     }
 
     /// Queues encoding and saving the active image on the worker thread.
@@ -670,6 +678,11 @@ impl ViewerApp {
                                 let next_path = self.folder_paths[next_idx].clone();
                                 self.select_index(next_idx, &next_path);
                             }
+                        } else {
+                            self.current_idx = self
+                                .active_path
+                                .as_ref()
+                                .and_then(|ap| self.folder_paths.iter().position(|p| p == ap));
                         }
                     }
                     Err(err) => self.set_toast(err, true),
@@ -772,6 +785,11 @@ impl ViewerApp {
         self.folder_paths.len()
     }
 
+    /// Returns the index of the active image within the current folder, if any.
+    pub fn current_index(&self) -> Option<usize> {
+        self.current_idx
+    }
+
     /// Active zoom factor.
     pub fn zoom(&self) -> f32 {
         self.zoom
@@ -863,8 +881,9 @@ impl ViewerApp {
             ui.request_repaint_after(Duration::from_millis(next_wait));
         }
 
-        // Advance slideshow timer.
-        if self.slideshow_active && self.folder_paths.len() > 1 {
+        // Advance slideshow timer (paused while any modal dialog is open).
+        if self.slideshow_active && self.dialog == ActiveDialog::None && self.folder_paths.len() > 1
+        {
             let interval = u64::from(self.config.slideshow_ms.max(1000));
             self.slideshow_elapsed_ms = self.slideshow_elapsed_ms.saturating_add(dt_ms);
             if self.slideshow_elapsed_ms >= interval {
@@ -1860,7 +1879,7 @@ impl ViewerApp {
                 });
                 if confirm {
                     self.dialog = ActiveDialog::None;
-                    let _ = self.trash_active();
+                    self.trash_path(path);
                 } else if cancel {
                     self.dialog = ActiveDialog::None;
                 }

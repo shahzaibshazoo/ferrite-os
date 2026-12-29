@@ -378,7 +378,13 @@ pub fn save_image_atomic(
                 opened = Some((candidate, f));
                 break;
             }
-            Err(_) => continue,
+            Err(fe_abi::Errno::EEXIST) => continue,
+            Err(_) => {
+                return Err(format!(
+                    "Could not create '{}'. Check folder permissions.",
+                    path
+                ));
+            }
         }
     }
     let (tmp, mut f) =

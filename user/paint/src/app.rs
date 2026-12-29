@@ -1120,7 +1120,7 @@ impl PaintApp {
             "Undo",
             46.0,
             false,
-            self.canvas.can_undo(),
+            self.canvas.can_undo() || self.selection.is_some(),
         ) {
             self.undo();
         }
@@ -2429,7 +2429,12 @@ impl PaintApp {
                     },
                 );
                 if do_save {
-                    let final_path = ensure_extension(&path, format);
+                    let trimmed = path.trim();
+                    if trimmed.is_empty() {
+                        self.set_error(String::from("Please enter a destination file path."));
+                        return;
+                    }
+                    let final_path = ensure_extension(trimmed, format);
                     self.config.jpeg_quality = jpeg_quality;
                     self.persist_config();
                     self.dialog = ActiveDialog::None;
@@ -2662,6 +2667,15 @@ impl PaintApp {
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+impl Drop for PaintApp {
+    fn drop(&mut self) {
+        if self.config_dirty_ms.is_some() {
+            self.config_dirty_ms = None;
+            self.persist_config();
         }
     }
 }

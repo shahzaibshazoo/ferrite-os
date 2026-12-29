@@ -483,7 +483,11 @@ pub fn resolve_absolute_path(file_path: &str) -> String {
 
 /// Reads up to `max_bytes` from a regular file using a bounded streaming loop (no TOCTOU/OOM).
 pub fn read_bounded_file(file_path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(file_path).map_err(|_| format!("Could not open '{file_path}'."))?;
+    let mut file =
+        fs::File::open(file_path).map_err(|_| format!("Could not open '{file_path}'."))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| format!("Could not inspect '{file_path}'."))?;
     if meta.is_dir() {
         return Err(format!("'{file_path}' is a folder, not an image file."));
     }
@@ -497,8 +501,6 @@ pub fn read_bounded_file(file_path: &str, max_bytes: usize) -> Result<Vec<u8>, S
             max_bytes / (1024 * 1024)
         ));
     }
-    let mut file =
-        fs::File::open(file_path).map_err(|_| format!("Could not read '{file_path}'."))?;
     let mut out = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(1024 * 1024));
     let mut chunk = [0u8; 32 * 1024];
     loop {
