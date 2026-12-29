@@ -5,7 +5,16 @@ edition.workspace = true
 publish = false
 description = "Welcome tour and help"
 
+[lib]
+name = "help"
+path = "src/lib.rs"
+
+[[bin]]
+name = "help"
+path = "src/main.rs"
+
 [dependencies]
+fe-abi = { workspace = true }
 fe-util = { workspace = true }
 fe-ulib = { workspace = true }
 fe-ui = { workspace = true }
