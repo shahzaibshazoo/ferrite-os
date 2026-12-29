@@ -605,6 +605,28 @@ pub(crate) fn set_priority(pid: i32, nice: i32) -> Result<()> {
     plain(nr::SETPRIORITY, pid as usize, nice as usize, 0).map(drop)
 }
 
+pub(crate) fn set_sched(tid: i32, class: u32, budget_us: u32, period_us: u32) -> Result<()> {
+    // SAFETY: pure register arguments, no memory pointers.
+    unsafe {
+        syscall(
+            nr::SET_SCHED,
+            [
+                tid as usize,
+                class as usize,
+                budget_us as usize,
+                period_us as usize,
+                0,
+            ],
+        )
+    }
+    .map(drop)
+}
+
+pub(crate) fn ioctl_raw(fd: i32, request: usize, arg: usize) -> Result<usize> {
+    // SAFETY: caller ensures `arg` satisfies the contract of `request`.
+    unsafe { syscall(nr::IOCTL, [fd as usize, request, arg, 0, 0]) }
+}
+
 // Threads
 
 /// What a new thread needs, handed to it in x0.

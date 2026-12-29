@@ -4,6 +4,7 @@ pub mod block;
 pub mod board;
 pub mod input;
 mod memory;
+pub mod pins;
 pub mod power;
 pub mod screen;
 pub mod sd;

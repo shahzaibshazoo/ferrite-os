@@ -15,7 +15,7 @@ use crate::lock::Lock;
 use crate::password;
 use crate::record::{Group, Record, Shadow, Table, User, parse_id};
 use crate::{DEFAULT_SHELL, valid_full_name, valid_name, valid_shell};
-use crate::{Error, GID_ADMIN, GID_VIDEO, Result};
+use crate::{Error, GID_ADMIN, GID_GPIO, GID_VIDEO, Result};
 
 const PASSWD: &str = "/etc/passwd";
 const GROUP: &str = "/etc/group";
@@ -365,7 +365,12 @@ impl Database {
         crate::state::ensure_dir_all(&self.path("/etc"), 0o755)?;
         let lock = self.lock()?;
         let mut groups: Table<Group> = self.table(GROUP)?;
-        for (name, gid) in [("root", 0), ("admin", GID_ADMIN), ("video", GID_VIDEO)] {
+        for (name, gid) in [
+            ("root", 0),
+            ("admin", GID_ADMIN),
+            ("video", GID_VIDEO),
+            ("gpio", GID_GPIO),
+        ] {
             if !groups.mentions(name) && !groups.records().any(|g| g.gid == gid) {
                 groups.put(Group {
                     name: name.into(),
@@ -820,9 +825,9 @@ fn proc_status_matches_live_uid(status: &str, uid: u32) -> bool {
 }
 
 /// Account and group names reserved for system entries created by [`Database::init`].
-const RESERVED_USER_NAMES: [&str; 3] = ["root", "admin", "video"];
+const RESERVED_USER_NAMES: [&str; 4] = ["root", "admin", "video", "gpio"];
 /// Group numbers reserved for system entries created by [`Database::init`].
-const RESERVED_SYSTEM_GIDS: [u32; 3] = [0, GID_ADMIN, GID_VIDEO];
+const RESERVED_SYSTEM_GIDS: [u32; 4] = [0, GID_ADMIN, GID_VIDEO, GID_GPIO];
 
 fn validate_new_user(new: &NewUser) -> Result<()> {
     if !valid_name(new.name) || RESERVED_USER_NAMES.contains(&new.name) {

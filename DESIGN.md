@@ -206,3 +206,19 @@ Motion is short and purposeful, 120 to 160 ms, ease out, and off when `reduce_mo
 
 Your report lists the exact commands you ran and what they printed at the end, the interface other modules need to know, and everything that is
 missing or uncertain. Visual work is checked by looking: render to PNG in a test or example, open the image, and fix what looks wrong before you report.
+
+## 10. Pins, buses and realtime scheduling
+
+Hardware I/O on the 40-pin Raspberry Pi header is exposed through character devices in `/dev` owned by `root:gpio` (`GID_GPIO = 45`, mode `0660`). Only GPIO 0 to 27 (the 40-pin header) are exposed to userspace. GPIO 28 to 57 remain reserved for board peripherals (Ethernet, audio, ACT LED, SD routing, boot flash, camera and display). Any userspace request for a pin number >= 28 returns `EINVAL`.
+
+| Device | Controller | Header pins | Access |
+|---|---|---|---|
+| `/dev/gpio` | BCM GPIO 0 to 27 | 40-pin header | `IOCTL_GPIO_*`, `read` and `poll` for `GpioEvent` |
+| `/dev/i2c1` | BCM BSC1 master | GPIO 2 (SDA1), GPIO 3 (SCL1) | `IOCTL_I2C_SET_SPEED`, `IOCTL_I2C_TRANSFER` |
+| `/dev/spi0` | BCM SPI0 master | GPIO 7..11 (CE1, CE0, MISO, MOSI, SCLK) | `IOCTL_SPI_CONFIG`, `IOCTL_SPI_TRANSFER` |
+| `/dev/pwm0` | BCM PWM0 (ch 0, 1) | GPIO 12/18 (ch 0), GPIO 13/19 (ch 1) | `IOCTL_PWM_CONFIG`, `IOCTL_PWM_STATUS` |
+| `/dev/ttyS1` | BCM AUX mini UART | GPIO 14 (TXD1), GPIO 15 (RXD1) | `read`, `write`, `poll`, `IOCTL_SERIAL_CONFIG` |
+
+Every header pin has at most one owner at a time, bound to an open `/dev/gpio` descriptor. Claiming an already-owned pin fails with `EBUSY`. Closing the descriptor automatically disables edge detection on its claimed pins, returns them to input mode, and releases ownership.
+
+System call `SET_SCHED` (`101`) allows processes running as `root` or in group `gpio` to place a thread into `SCHED_REALTIME` with a bounded CPU budget (`budget_us` in `100..=50_000`, `period_us` in `1_000..=1_000_000`, `budget_us * 100 <= period_us * 80`). When a realtime user thread consumes its budget within the current period, the scheduler demotes it to `SCHED_FAIR` until the next period starts so user code cannot starve the kernel or interactive sessions.

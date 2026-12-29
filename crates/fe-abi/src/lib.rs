@@ -13,6 +13,7 @@ pub mod fs;
 pub mod input;
 pub mod net;
 pub mod nr;
+pub mod pins;
 pub mod process;
 pub mod sys;
 pub mod tty;
@@ -81,5 +82,15 @@ mod tests {
         assert_eq!(size_of::<net::SockAddr>(), 64);
         assert_eq!(size_of::<process::ProcInfo>(), 96);
         assert_eq!(size_of::<sys::FbInfo>(), 24);
+        assert_eq!(size_of::<pins::GpioPinInfo>(), 36);
+        assert_eq!(size_of::<pins::GpioClaim>(), 32);
+        assert_eq!(size_of::<pins::GpioConfig>(), 20);
+        assert_eq!(size_of::<pins::GpioWrite>(), 8);
+        assert_eq!(size_of::<pins::GpioEvent>(), 16);
+        assert_eq!(size_of::<pins::I2cTransfer>(), 32);
+        assert_eq!(size_of::<pins::SpiConfig>(), 16);
+        assert_eq!(size_of::<pins::SpiTransfer>(), 24);
+        assert_eq!(size_of::<pins::PwmConfig>(), 24);
+        assert_eq!(size_of::<pins::SerialConfig>(), 16);
     }
 }

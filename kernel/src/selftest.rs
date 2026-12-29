@@ -17,7 +17,7 @@ const MS: u64 = 1_000_000;
 
 pub fn run() {
     crate::panic::set_wait(0);
-    let tests: [(&str, fn()); 32] = [
+    let tests: [(&str, fn()); 33] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),
         ("device memory is aligned and uncached", device_memory),
@@ -91,6 +91,10 @@ pub fn run() {
         (
             "board descriptor covers all peripherals and regions",
             board_desc,
+        ),
+        (
+            "pins enforce 0..27 ownership, edges and bounded realtime",
+            pins_and_rt,
         ),
     ];
     let mut n = 0;
@@ -1560,4 +1564,8 @@ fn hdmi_console_render() {
 
 fn board_desc() {
     crate::board::selftest_board_desc();
+}
+
+fn pins_and_rt() {
+    crate::dev::pins::selftest_pins_and_rt();
 }
