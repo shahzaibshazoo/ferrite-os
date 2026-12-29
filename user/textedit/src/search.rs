@@ -515,12 +515,12 @@ impl SearchWorker {
 
 impl Drop for SearchWorker {
     fn drop(&mut self) {
-        self.cancel_flag.store(true, Ordering::SeqCst);
         {
             let mut guard = match self.shared.0.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
+            self.cancel_flag.store(true, Ordering::SeqCst);
             guard.shutdown = true;
             guard.pending = None;
             self.shared.1.notify_all();

@@ -338,8 +338,8 @@ fn round2_symlink_save_recovery_escaping_and_wrap_regressions() {
     // MUST 9: Recovery header percent-escaping preserves paths and titles containing \n, \r, %.
     let rec_dir = dir.path.join("rec_esc");
     let rec_dir_s = rec_dir.to_string_lossy().into_owned();
-    let tricky_path = "/tmp/dir%20/weird\nline\rname.txt";
-    let tricky_title = "weird\nline\r%title.txt";
+    let tricky_path = "/tmp/dir%20/caf\u{00e9}_\u{65e5}\u{672c}\u{8a9e}\nline\rname.txt";
+    let tricky_title = "caf\u{00e9}_\u{65e5}\u{672c}\u{8a9e}\nline\r%title.txt";
     let rec_buf = EditBuffer::from_text("recovered body line 1\nline 2\n");
     let rec_path = write_recovery_snapshot(
         &rec_dir_s,

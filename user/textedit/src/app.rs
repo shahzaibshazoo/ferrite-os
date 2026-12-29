@@ -407,11 +407,22 @@ pub struct TextEditApp {
     last_elapsed: Duration,
     token_scratch: Vec<Token>,
     rendered_rows: Vec<RenderedVisualRow>,
+    rendered_rows_key: Option<RenderedRowsKey>,
     last_canvas_rect: RectF,
     last_char_w: f32,
     last_line_h: f32,
     last_gutter_w: f32,
     initial_line_pending: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenderedRowsKey {
+    doc_id: u64,
+    edit_revision: u64,
+    soft_wrap: bool,
+    wrap_cols: usize,
+    tab_w: usize,
+    scroll_y_bits: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -485,6 +496,7 @@ impl TextEditApp {
             last_elapsed: Duration::ZERO,
             token_scratch: Vec::with_capacity(64),
             rendered_rows: Vec::with_capacity(64),
+            rendered_rows_key: None,
             last_canvas_rect: RectF::new(0.0, 0.0, 800.0, 500.0),
             last_char_w: 8.0,
             last_line_h: 19.0,
@@ -865,6 +877,7 @@ impl TextEditApp {
                 self.docs.push(doc);
                 self.active_tab = self.docs.len() - 1;
             }
+            self.submit_word_count_now(self.active_tab);
         }
         self.set_info(String::from(
             "Recovered unsaved work from the previous session.",
@@ -889,6 +902,12 @@ impl TextEditApp {
     /// Opens the Save As file chooser dialog for the active document.
     pub fn save_active_as(&mut self) {
         let doc = self.active_doc();
+        if doc.loading {
+            self.set_error(String::from(
+                "Document is still loading. Wait before saving.",
+            ));
+            return;
+        }
         let initial = doc.path.clone().unwrap_or_else(|| {
             let home = fe_ulib::env::var("HOME").unwrap_or_else(|_| String::from("/tmp"));
             format!("{}/{}", home.trim_end_matches('/'), doc.title)
@@ -936,6 +955,12 @@ impl TextEditApp {
         let Some(idx) = self.docs.iter().position(|d| d.id == doc_id) else {
             return;
         };
+        if self.docs[idx].loading {
+            self.set_error(String::from(
+                "Document is still loading. Wait before saving.",
+            ));
+            return;
+        }
         let len = self.docs[idx].buffer.len_bytes() as u64;
         let encoding = self.docs[idx].encoding;
         let line_ending = self.docs[idx].line_ending;
@@ -1045,6 +1070,7 @@ impl TextEditApp {
         let changed = doc.buffer.replace_range(m.start..m.end, &repl);
         if changed {
             doc.mark_edited(m.line);
+            self.schedule_word_count_if_needed(self.active_tab);
             self.invalidate_search_cache();
             self.refresh_search_if_needed();
             self.find_next_match();
@@ -1082,6 +1108,7 @@ impl TextEditApp {
         }
         if count > 0 {
             self.active_doc_mut().mark_edited(first_line);
+            self.schedule_word_count_if_needed(self.active_tab);
             self.invalidate_search_cache();
             self.refresh_search_if_needed();
             self.set_info(format!(
@@ -1136,9 +1163,15 @@ impl TextEditApp {
         }
     }
 
+    fn clear_rendered_rows(&mut self) {
+        self.rendered_rows.clear();
+        self.rendered_rows_key = None;
+    }
+
     fn invalidate_search_cache(&mut self) {
         self.search_doc_rev = u64::MAX;
         self.search_pending_gen = None;
+        self.clear_rendered_rows();
     }
 
     fn refresh_search_if_needed(&mut self) {
@@ -1273,13 +1306,15 @@ impl TextEditApp {
                     revision,
                     result,
                 } => {
-                    if let Ok(path) = result
-                        && let Some(doc) = self.docs.iter_mut().find(|d| d.id == doc_id)
-                    {
-                        if doc.dirty {
-                            doc.recovery_path = Some(path);
-                            if doc.edit_revision == revision {
-                                doc.recovery_revision = revision;
+                    if let Ok(path) = result {
+                        if let Some(doc) = self.docs.iter_mut().find(|d| d.id == doc_id) {
+                            if doc.dirty {
+                                doc.recovery_path = Some(path);
+                                if doc.edit_revision == revision {
+                                    doc.recovery_revision = revision;
+                                }
+                            } else {
+                                remove_recovery_snapshot(&path);
                             }
                         } else {
                             remove_recovery_snapshot(&path);
@@ -1939,6 +1974,7 @@ impl TextEditApp {
                 match load_file(&path) {
                     Ok(loaded) => {
                         self.active_doc_mut().apply_loaded(loaded, ro);
+                        self.submit_word_count_now(self.active_tab);
                         self.invalidate_search_cache();
                         self.set_info(format!("Reloaded '{}'.", basename(&path)));
                     }
@@ -2354,15 +2390,15 @@ impl TextEditApp {
             }
         }
 
-        // Handle pointer click & drag selection inside text_area.
-        if self.dialog == ActiveDialog::None {
+        // Handle pointer click & drag selection inside text_area (disabled while loading).
+        if self.dialog == ActiveDialog::None && !self.active_doc().loading {
             if resp.hovered
                 && ptr.just_pressed == Some(PointerButton::Primary)
                 && let Some(pos) = ptr.pos
             {
                 ui.request_focus(canvas_id);
                 self.popup = ActivePopup::None;
-                let byte_off = self.point_to_byte(pos, text_area, char_w, line_h);
+                let byte_off = self.point_to_byte(pos, text_area, char_w, line_h, wrap_cols);
                 if ptr.clicks >= 3 {
                     self.active_doc_mut().buffer.select_line_at(byte_off);
                 } else if ptr.clicks == 2 || resp.double_clicked {
@@ -2377,12 +2413,14 @@ impl TextEditApp {
                 if ptr.primary_down
                     && let Some(pos) = ptr.pos
                 {
-                    let byte_off = self.point_to_byte(pos, text_area, char_w, line_h);
+                    let byte_off = self.point_to_byte(pos, text_area, char_w, line_h, wrap_cols);
                     self.active_doc_mut().buffer.set_cursor(byte_off, true);
                 } else {
                     self.editor_dragging = false;
                 }
             }
+        } else {
+            self.editor_dragging = false;
         }
 
         // Handle async clipboard delivery if we requested paste (bound to the originating tab).
@@ -2419,6 +2457,7 @@ impl TextEditApp {
 
         // Loading overlay if a huge file is being read on the background thread.
         if self.active_doc().loading {
+            self.clear_rendered_rows();
             ui.with_rect(
                 RectF::new(
                     text_area.x + 24.0,
@@ -2469,7 +2508,17 @@ impl TextEditApp {
             .map(|m| m.start);
 
         let mut draw_y = text_area.y - (scroll_y - first_vrow as f32 * line_h);
+        let active_doc_id = self.active_doc().id;
+        let active_edit_rev = self.active_doc().edit_revision;
         self.rendered_rows.clear();
+        self.rendered_rows_key = Some(RenderedRowsKey {
+            doc_id: active_doc_id,
+            edit_revision: active_edit_rev,
+            soft_wrap,
+            wrap_cols,
+            tab_w,
+            scroll_y_bits: scroll_y.to_bits(),
+        });
         let pad_x = 8.0;
 
         let viewport_start_byte = self
@@ -2762,9 +2811,13 @@ impl TextEditApp {
             return;
         }
         let before_line = self.docs[idx].buffer.cursor_pos().line;
+        let sel_start_line = self.docs[idx]
+            .buffer
+            .byte_to_cursor_pos(self.docs[idx].buffer.selection().start())
+            .line;
         if self.docs[idx].buffer.insert(clip) {
             let after_line = self.docs[idx].buffer.cursor_pos().line;
-            self.docs[idx].mark_edited(before_line.min(after_line));
+            self.docs[idx].mark_edited(sel_start_line.min(before_line).min(after_line));
             self.schedule_word_count_if_needed(idx);
             if idx == self.active_tab {
                 self.invalidate_search_cache();
@@ -2773,13 +2826,28 @@ impl TextEditApp {
         }
     }
 
-    fn point_to_byte(&self, pos: Point, text_area: RectF, char_w: f32, line_h: f32) -> usize {
+    fn point_to_byte(
+        &self,
+        pos: Point,
+        text_area: RectF,
+        char_w: f32,
+        line_h: f32,
+        wrap_cols: usize,
+    ) -> usize {
         let doc = self.active_doc();
         let tab_w = self.config.tab_width.max(1);
         let rel_x = (pos.x - (text_area.x + 8.0) + doc.scroll_x).max(0.0);
         let target_col = ((rel_x + char_w * 0.45) / char_w) as usize;
+        let expected_key = RenderedRowsKey {
+            doc_id: doc.id,
+            edit_revision: doc.edit_revision,
+            soft_wrap: self.config.soft_wrap,
+            wrap_cols,
+            tab_w,
+            scroll_y_bits: doc.scroll_y.to_bits(),
+        };
 
-        if !self.rendered_rows.is_empty() {
+        if !self.rendered_rows.is_empty() && self.rendered_rows_key == Some(expected_key) {
             let chosen = self
                 .rendered_rows
                 .iter()
@@ -2797,19 +2865,36 @@ impl TextEditApp {
                 let clean = line_str.strip_suffix('\r').unwrap_or(&line_str);
                 let s0 = row.seg_start.min(clean.len());
                 let s1 = row.seg_end.min(clean.len()).max(s0);
-                let seg = &clean[s0..s1];
-                let rel_byte = visual_col_to_byte(seg, target_col, tab_w);
-                return (row.abs_start + rel_byte).min(doc.buffer.len_bytes());
+                if clean.is_char_boundary(s0) && clean.is_char_boundary(s1) {
+                    let seg = &clean[s0..s1];
+                    let rel_byte = visual_col_to_byte(seg, target_col, tab_w);
+                    return (row.abs_start + rel_byte).min(doc.buffer.len_bytes());
+                }
             }
         }
 
         let line_count = doc.buffer.line_count().max(1);
         let rel_y = (pos.y - text_area.y + doc.scroll_y).max(0.0);
-        let line_idx = ((rel_y / line_h) as usize).min(line_count.saturating_sub(1));
+        let target_vrow = (rel_y / line_h) as usize;
+        let (line_idx, subrow) = if self.config.soft_wrap {
+            visual_row_to_logical(&doc.buffer, target_vrow, wrap_cols, tab_w)
+        } else {
+            (target_vrow.min(line_count.saturating_sub(1)), 0)
+        };
         if let Some(line_str) = doc.buffer.line_to_string(line_idx)
             && let Some(range) = doc.buffer.line_range(line_idx)
         {
             let clean = line_str.strip_suffix('\r').unwrap_or(&line_str);
+            if self.config.soft_wrap {
+                let segs = wrap_line_ranges(clean, wrap_cols, tab_w);
+                if let Some(&(s0, s1)) = segs.get(subrow.min(segs.len().saturating_sub(1)))
+                    && clean.is_char_boundary(s0)
+                    && clean.is_char_boundary(s1)
+                {
+                    let rel_byte = visual_col_to_byte(&clean[s0..s1], target_col, tab_w);
+                    return (range.start + s0 + rel_byte).min(doc.buffer.len_bytes());
+                }
+            }
             let rel_byte = visual_col_to_byte(clean, target_col, tab_w);
             return (range.start + rel_byte).min(doc.buffer.len_bytes());
         }
@@ -2847,13 +2932,18 @@ impl TextEditApp {
                             self.set_error(String::from("Document is read-only."));
                         } else {
                             let before_line = self.active_doc().buffer.cursor_pos().line;
+                            let sel_start_line = self
+                                .active_doc()
+                                .buffer
+                                .byte_to_cursor_pos(self.active_doc().buffer.selection().start())
+                                .line;
                             let cut = self.active_doc_mut().buffer.cut_selected();
                             if !cut.is_empty() {
                                 let after_line = self.active_doc().buffer.cursor_pos().line;
                                 self.local_clipboard = cut.clone();
                                 ui.set_clipboard(cut);
                                 self.active_doc_mut()
-                                    .mark_edited(before_line.min(after_line));
+                                    .mark_edited(sel_start_line.min(before_line).min(after_line));
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
@@ -2912,10 +3002,19 @@ impl TextEditApp {
                             self.set_error(String::from("Document is read-only."));
                         } else {
                             let before_line = self.active_doc().buffer.cursor_pos().line;
+                            let sel_start_line = self
+                                .active_doc()
+                                .buffer
+                                .byte_to_cursor_pos(self.active_doc().buffer.selection().start())
+                                .line;
                             if self.active_doc_mut().buffer.delete_word_backward() {
                                 let after_line = self.active_doc().buffer.cursor_pos().line;
-                                self.active_doc_mut()
-                                    .mark_edited(before_line.min(after_line).saturating_sub(1));
+                                self.active_doc_mut().mark_edited(
+                                    sel_start_line
+                                        .min(before_line)
+                                        .min(after_line)
+                                        .saturating_sub(1),
+                                );
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
@@ -2926,10 +3025,15 @@ impl TextEditApp {
                             self.set_error(String::from("Document is read-only."));
                         } else {
                             let before_line = self.active_doc().buffer.cursor_pos().line;
+                            let sel_start_line = self
+                                .active_doc()
+                                .buffer
+                                .byte_to_cursor_pos(self.active_doc().buffer.selection().start())
+                                .line;
                             if self.active_doc_mut().buffer.delete_word_forward() {
                                 let after_line = self.active_doc().buffer.cursor_pos().line;
                                 self.active_doc_mut()
-                                    .mark_edited(before_line.min(after_line));
+                                    .mark_edited(sel_start_line.min(before_line).min(after_line));
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
@@ -3024,10 +3128,19 @@ impl TextEditApp {
                             self.set_error(String::from("Document is read-only."));
                         } else {
                             let before_line = self.active_doc().buffer.cursor_pos().line;
+                            let sel_start_line = self
+                                .active_doc()
+                                .buffer
+                                .byte_to_cursor_pos(self.active_doc().buffer.selection().start())
+                                .line;
                             if self.active_doc_mut().buffer.delete_backward() {
                                 let after_line = self.active_doc().buffer.cursor_pos().line;
-                                self.active_doc_mut()
-                                    .mark_edited(before_line.min(after_line).saturating_sub(1));
+                                self.active_doc_mut().mark_edited(
+                                    sel_start_line
+                                        .min(before_line)
+                                        .min(after_line)
+                                        .saturating_sub(1),
+                                );
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
@@ -3038,10 +3151,15 @@ impl TextEditApp {
                             self.set_error(String::from("Document is read-only."));
                         } else {
                             let before_line = self.active_doc().buffer.cursor_pos().line;
+                            let sel_start_line = self
+                                .active_doc()
+                                .buffer
+                                .byte_to_cursor_pos(self.active_doc().buffer.selection().start())
+                                .line;
                             if self.active_doc_mut().buffer.delete_forward() {
                                 let after_line = self.active_doc().buffer.cursor_pos().line;
                                 self.active_doc_mut()
-                                    .mark_edited(before_line.min(after_line));
+                                    .mark_edited(sel_start_line.min(before_line).min(after_line));
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
@@ -3062,10 +3180,15 @@ impl TextEditApp {
                     self.set_error(String::from("Document is read-only."));
                 } else {
                     let before_line = self.active_doc().buffer.cursor_pos().line;
+                    let sel_start_line = self
+                        .active_doc()
+                        .buffer
+                        .byte_to_cursor_pos(self.active_doc().buffer.selection().start())
+                        .line;
                     if self.active_doc_mut().buffer.insert(&filtered) {
                         let after_line = self.active_doc().buffer.cursor_pos().line;
                         self.active_doc_mut()
-                            .mark_edited(before_line.min(after_line));
+                            .mark_edited(sel_start_line.min(before_line).min(after_line));
                         self.invalidate_search_cache();
                         cursor_moved = true;
                     }
@@ -3876,5 +3999,92 @@ fn round_nonneg_f32(v: f32) -> f32 {
         0.0
     } else {
         (v + 0.5) as u32 as f32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fe_ui::testing::{TestApp, TestConfig};
+
+    #[test]
+    fn async_load_error_closes_placeholder_tab_and_clears_loading() {
+        let mut app = TextEditApp::new(TextEditOptions {
+            config: EditorConfig::default(),
+            config_path: None,
+            recovery_dir: None,
+            launch: LaunchArgs::default(),
+            proxy: None,
+        });
+        app.set_active_text("keep me\n", None);
+        let kept_id = app.active_doc().id;
+
+        // Allocate a second tab in loading state and submit a failing IoTask::Load.
+        let placeholder_id =
+            app.alloc_tab_for_open("/nonexistent/ferrite_missing_async.txt", false);
+        assert_eq!(app.tab_count(), 2);
+        app.active_doc_mut().loading = true;
+        // Saving while loading must be blocked with a clear error banner.
+        app.save_active_as();
+        assert_eq!(app.dialog, ActiveDialog::None);
+        assert!(app.notice.as_ref().is_some_and(|n| n.is_error));
+
+        app.io_worker.submit(IoTask::Load {
+            doc_id: placeholder_id,
+            path: String::from("/nonexistent/ferrite_missing_async.txt"),
+            read_only: false,
+        });
+
+        let mut ta = TestApp::new(app, TestConfig::new(800.0, 500.0)).expect("TestApp");
+        for _ in 0..200 {
+            ta.step();
+            if ta.app().tab_count() == 1 && !ta.app().active_doc().loading {
+                break;
+            }
+            fe_ulib::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ta.app().tab_count(), 1);
+        assert_eq!(ta.app().active_doc().id, kept_id);
+        assert!(!ta.app().active_doc().loading);
+        assert!(ta.app().notice.as_ref().is_some_and(|n| n.is_error));
+    }
+
+    #[test]
+    fn point_to_byte_handles_stale_cache_and_soft_wrap_fallback() {
+        let cfg = EditorConfig {
+            soft_wrap: true,
+            ..EditorConfig::default()
+        };
+        let mut app = TextEditApp::new(TextEditOptions {
+            config: cfg,
+            config_path: None,
+            recovery_dir: None,
+            launch: LaunchArgs::default(),
+            proxy: None,
+        });
+        app.set_active_text("0123456789abcdefghij0123456789\nsecond\n", None);
+        // Simulate stale rendered_rows from a different document/revision.
+        app.rendered_rows.push(RenderedVisualRow {
+            line_idx: 0,
+            seg_start: 0,
+            seg_end: 5,
+            abs_start: 0,
+            y: 0.0,
+        });
+        app.rendered_rows_key = Some(RenderedRowsKey {
+            doc_id: 9999,
+            edit_revision: 9999,
+            soft_wrap: true,
+            wrap_cols: 10,
+            tab_w: 4,
+            scroll_y_bits: 0,
+        });
+        let area = RectF::new(0.0, 0.0, 120.0, 200.0);
+        // Second visual row (y = 25.0 with line_h = 20.0) in 10-col wrap must land in bytes 10..20 of line 0.
+        let off = app.point_to_byte(Point::new(16.0, 25.0), area, 8.0, 20.0, 10);
+        assert!(
+            (10..=20).contains(&off),
+            "soft-wrap fallback landed at unexpected offset {off}"
+        );
     }
 }

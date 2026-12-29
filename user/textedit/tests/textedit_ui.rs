@@ -609,4 +609,60 @@ fn round2_failed_async_load_clipboard_syntax_wrap_and_async_goto() {
     }
     assert!(!ta.app().active_doc().word_count_stale);
     assert!(ta.app().active_doc().word_count > 30_000);
+
+    // MUST 8: 400 ms debounced word count after editing a >512 KiB buffer.
+    let huge_path = sb.root.join("debounce_wc.txt");
+    let mut huge_txt = String::with_capacity(560 * 1024);
+    for i in 1..=9500 {
+        huge_txt.push_str(&format!(
+            "alpha beta gamma delta epsilon line number {i:05} padding text\n"
+        ));
+    }
+    assert!(huge_txt.len() > 512 * 1024);
+    fs::write(&huge_path, &huge_txt).unwrap();
+    let app = sb.make_app(
+        EditorConfig::default(),
+        LaunchArgs {
+            files: vec![huge_path.to_string_lossy().into_owned()],
+            ..LaunchArgs::default()
+        },
+    );
+    let mut ta = TestApp::new(app, TestConfig::new(1000.0, 640.0)).expect("TestApp");
+    UiSandbox::wait_loaded(&mut ta, Duration::from_secs(5));
+    let wc_init_start = Instant::now();
+    while ta.app().active_doc().word_count_stale && wc_init_start.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+        ta.step();
+    }
+    assert!(!ta.app().active_doc().word_count_stale);
+    let initial_words = ta.app().active_doc().word_count;
+    assert!(initial_words > 80_000);
+
+    // Focus canvas and insert one distinct word via keyboard input.
+    let canvas_r = ta
+        .find_by_kind("editor_canvas")
+        .into_iter()
+        .next()
+        .expect("editor_canvas widget")
+        .rect;
+    ta.click_at(canvas_r.x + 12.0, canvas_r.y + 12.0);
+    ta.step();
+    ta.type_text("newword ");
+    ta.step();
+    assert!(
+        ta.app().active_doc().word_count_stale,
+        "editing >512 KiB buffer must mark word count stale for debounced recount"
+    );
+    // Advance past the 400 ms debounce window and wait for worker completion.
+    ta.advance_time(Duration::from_millis(450));
+    ta.step();
+    let wc_edit_start = Instant::now();
+    while ta.app().active_doc().word_count_stale && wc_edit_start.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+        ta.step();
+    }
+    assert!(!ta.app().active_doc().word_count_stale);
+    assert_eq!(ta.app().active_doc().word_count, initial_words + 1);
 }
