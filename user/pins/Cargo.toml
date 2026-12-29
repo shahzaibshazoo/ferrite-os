@@ -1,0 +1,16 @@
+[package]
+name = "pins"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Ferrite OS 40-pin Raspberry Pi header monitor and hardware bus controller"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-display = { workspace = true }
+fe-font = { workspace = true }
+fe-gfx = { workspace = true }
+fe-pins = { workspace = true }
+fe-theme = { workspace = true }
+fe-ui = { workspace = true }
+fe-ulib = { workspace = true }
