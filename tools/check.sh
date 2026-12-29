@@ -14,7 +14,7 @@ export logs="$FERRITE_BUILD/logs"; mkdir -p "$logs"
 failed=0
 
 # The kernel uses these, they are built without floating point.
-kernel_side="fe-abi fe-hal fe-bcm fe-genet fe-pcie fe-sd fe-usb fe-xhci fe-ext2 fe-fat fe-vfs fe-net fe-tty kernel"
+kernel_side="fe-abi fe-hal fe-bcm fe-dwc2 fe-genet fe-lan7515 fe-pcie fe-sd fe-usb fe-xhci fe-ext2 fe-fat fe-vfs fe-net fe-tty kernel"
 crates="$(ls crates)"
 programs="$(for d in user/*/; do basename "$d"; done)"
 host="$(for p in $crates $programs xtask; do [ "$p" = ktest ] || echo "$p"; done)"

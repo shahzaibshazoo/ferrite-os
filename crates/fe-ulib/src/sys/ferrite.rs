@@ -537,6 +537,12 @@ pub(crate) fn spawn(spec: &SpawnSpec<'_>) -> Result<i32> {
         ctty: spec.ctty,
         pgid: spec.pgid,
         _pad: 0,
+        groups: if spec.groups.is_empty() {
+            core::ptr::null()
+        } else {
+            spec.groups.as_ptr()
+        },
+        group_count: spec.groups.len(),
     };
     // SAFETY: the struct, both arrays and every string live through the call.
     unsafe { syscall(nr::SPAWN, [ptr(&args), 0, 0, 0, 0]) }.map(|pid| pid as i32)
@@ -599,6 +605,16 @@ pub(crate) fn getruid() -> (u32, u32) {
 
 pub(crate) fn setuid(uid: u32, gid: u32) -> Result<()> {
     plain(nr::SETUID, uid as usize, gid as usize, 0).map(drop)
+}
+
+pub(crate) fn set_groups(groups: &[u32]) -> Result<()> {
+    let p = if groups.is_empty() {
+        0
+    } else {
+        groups.as_ptr() as usize
+    };
+    // SAFETY: `p` points to `groups.len()` valid `u32` values for the duration of the syscall.
+    unsafe { syscall(nr::SET_GROUPS, [p, groups.len(), 0, 0, 0]) }.map(drop)
 }
 
 pub(crate) fn set_priority(pid: i32, nice: i32) -> Result<()> {

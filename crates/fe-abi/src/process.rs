@@ -40,6 +40,9 @@ pub const SPAWN_FOREGROUND: u32 = 4;
 /// Keep the caller's value for uid or gid.
 pub const KEEP_ID: u32 = u32::MAX;
 
+/// Maximum number of supplementary groups per process.
+pub const MAX_GROUPS: usize = 32;
+
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct SpawnArgs {
@@ -64,6 +67,9 @@ pub struct SpawnArgs {
     /// Join this process group when it is not 0.
     pub pgid: i32,
     pub _pad: u32,
+    /// Supplementary group ids (root only, up to `MAX_GROUPS`).
+    pub groups: *const u32,
+    pub group_count: usize,
 }
 
 /// What a new program finds in x0 at its entry point.

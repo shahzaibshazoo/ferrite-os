@@ -686,10 +686,15 @@ unsafe fn start_child(
             }
             libc::signal(libc::SIGTTOU, libc::SIG_DFL);
         }
-        if spec.gid != process::KEEP_ID
-            && (libc::setgroups(0, core::ptr::null()) == -1 || libc::setgid(spec.gid) == -1)
-        {
-            return errno();
+        if spec.gid != process::KEEP_ID {
+            let gr = if spec.groups.is_empty() {
+                libc::setgroups(0, core::ptr::null())
+            } else {
+                libc::setgroups(spec.groups.len() as _, spec.groups.as_ptr())
+            };
+            if gr == -1 || libc::setgid(spec.gid) == -1 {
+                return errno();
+            }
         }
         if spec.uid != process::KEEP_ID && libc::setuid(spec.uid) == -1 {
             return errno();
@@ -857,6 +862,16 @@ pub(crate) fn getuid() -> (u32, u32) {
 pub(crate) fn getruid() -> (u32, u32) {
     // SAFETY: cannot fail.
     unsafe { (libc::getuid(), libc::getgid()) }
+}
+
+pub(crate) fn set_groups(groups: &[u32]) -> Result<()> {
+    let p = if groups.is_empty() {
+        core::ptr::null()
+    } else {
+        groups.as_ptr()
+    };
+    // SAFETY: pointer is valid for `groups.len()` elements or null when empty.
+    unsafe { check(libc::setgroups(groups.len() as _, p)) }.map(drop)
 }
 
 pub(crate) fn setuid(uid: u32, gid: u32) -> Result<()> {

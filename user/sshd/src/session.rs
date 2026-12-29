@@ -1190,6 +1190,7 @@ impl SessionRunner {
         );
 
         if !skip_switch {
+            process::set_groups(session.groups().get(1..).unwrap_or(&[]))?;
             process::setuid(user.uid, user.gid)?;
             if process::getuid() != user.uid
                 || process::getruid() != user.uid

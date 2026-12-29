@@ -370,6 +370,8 @@ fn spawn_with_ctty(program: &str, fd: i32) -> Result<usize, Errno> {
         ctty: 0,
         pgid: 0,
         _pad: 0,
+        groups: core::ptr::null(),
+        group_count: 0,
     };
     call(
         nr::SPAWN,

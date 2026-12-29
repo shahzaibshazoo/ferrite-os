@@ -151,7 +151,10 @@ impl Session {
             && process::getgid() == gid
             && process::getrgid() == gid;
         if !same {
-            command.uid(uid).gid(gid);
+            command
+                .uid(uid)
+                .gid(gid)
+                .groups(self.groups.get(1..).unwrap_or(&[]));
         }
     }
 

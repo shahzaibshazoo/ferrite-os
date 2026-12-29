@@ -233,6 +233,8 @@ pub fn pipe_user_quota() -> Check {
         uid: 1236,
         gid: 1236,
         _pad: 0,
+        groups: core::ptr::null(),
+        group_count: 0,
     };
     let pid = ok!(call(nr::SPAWN, [&args as *const _ as usize, 0, 0, 0, 0, 0])) as i32;
     let mut raw_status = 0i32;

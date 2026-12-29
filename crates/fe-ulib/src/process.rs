@@ -33,6 +33,7 @@ pub(crate) struct SpawnSpec<'a> {
     pub cwd: &'a str,
     pub uid: u32,
     pub gid: u32,
+    pub groups: &'a [u32],
     pub flags: u32,
     pub ctty: i32,
     pub pgid: i32,
@@ -112,6 +113,7 @@ pub struct Command {
     fds: Vec<FdMap>,
     uid: Option<u32>,
     gid: Option<u32>,
+    groups: Vec<u32>,
     new_session: bool,
     ctty: Option<RawFd>,
     pgroup: Option<i32>,
@@ -141,6 +143,7 @@ impl Command {
             fds: Vec::new(),
             uid: None,
             gid: None,
+            groups: Vec::new(),
             new_session: false,
             ctty: None,
             pgroup: None,
@@ -251,6 +254,13 @@ impl Command {
     /// Run with this group. Root only.
     pub fn gid(&mut self, gid: u32) -> &mut Command {
         self.gid = Some(gid);
+        self
+    }
+
+    /// Run with these supplementary groups. Root only.
+    pub fn groups(&mut self, groups: &[u32]) -> &mut Command {
+        self.groups.clear();
+        self.groups.extend_from_slice(groups);
         self
     }
 
@@ -402,6 +412,7 @@ impl Command {
             cwd: self.cwd.as_deref().unwrap_or(""),
             uid: self.uid.unwrap_or(KEEP_ID),
             gid: self.gid.unwrap_or(KEEP_ID),
+            groups: &self.groups,
             flags,
             ctty: self.ctty.unwrap_or(-1),
             pgid: if self.new_session {
@@ -773,6 +784,11 @@ pub fn getrgid() -> u32 {
 /// Change user and group, `u32::MAX` keeping one of them. Root only.
 pub fn setuid(uid: u32, gid: u32) -> Result<()> {
     back::setuid(uid, gid)
+}
+
+/// Set the supplementary groups of this process. Root only.
+pub fn set_groups(groups: &[u32]) -> Result<()> {
+    back::set_groups(groups)
 }
 
 /// Change the priority, -10 to 10, lower running first. Lowering needs root.

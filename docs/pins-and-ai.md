@@ -1,7 +1,7 @@
 # Pins, buses and AI
 
 Wanted: the best system for work close to the hardware on a Raspberry Pi 4. Pins and buses as easy as files, and AI models that run on the board.
-**Nothing of this is written yet. What follows is a proposal**, write the contract in `DESIGN.md` and `crates/fe-abi` first.
+**Implemented on main (Tracks 41 to 44) and verified on host and QEMU `raspi4b`.** See `DESIGN.md` Sections 10 and 11 for the ABI contract. Physical board electrical measurements and Cortex-A72 GGUF speed benchmarks still require a real Raspberry Pi.
 
 ## Pins and buses
 

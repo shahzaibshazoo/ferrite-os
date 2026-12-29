@@ -43,3 +43,11 @@ The boot partition also needs `setup.conf` with a user and a password hash or an
 
 Barriers and cache maintenance, the interrupt timer at 54 MHz, start of the other three cores through the firmware, PCIe training and the USB controller, the Ethernet PHY, the real SD controller (EMMC2), the
 clock governor and temperatures, the random number generator, colour order of the screen, power off. Each driver page in [modules](modules) has the list "Not checked on hardware".
+
+## Raspberry Pi 3 Model B+
+
+The same `kernel8.img` and `system.img` support Raspberry Pi 3 Model B+ (`BCM2837B0`) through DTB board detection (`kernel/src/board/pi3bplus.rs`), the BCM2836 local and BCM2835 interrupt controller, `fe-dwc2` USB 2.0 host, and `fe-lan7515` USB Gigabit Ethernet.
+
+* On a physical Pi 3 Model B+, add `start.elf`, `fixup.dat`, and `bcm2710-rpi-3-b-plus.dtb` to the FAT32 boot partition alongside `kernel8.img`, `system.img`, `config.txt`, and `setup.conf`.
+* The green ACT LED on Pi 3 Model B+ is wired to GPIO 29 instead of GPIO 42.
+* QEMU `raspi3b` passes all 33 kernel selftests and DWC2 USB hub, keyboard, tablet, and mass-storage checks, but does not emulate Microchip LAN7515 silicon. Live LAN7515 packet I/O must be verified on a real Pi 3 Model B+.

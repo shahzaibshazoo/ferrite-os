@@ -1412,6 +1412,7 @@ mod tests {
             ("greeter", include_str!("../share/services/greeter.conf")),
             ("netd", include_str!("../share/services/netd.conf")),
             ("sshd", include_str!("../share/services/sshd.conf")),
+            ("aid", include_str!("../share/services/aid.conf")),
             ("remoted", include_str!("../share/services/remoted.conf")),
             (
                 "serial-login",

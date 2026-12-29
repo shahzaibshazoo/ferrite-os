@@ -182,6 +182,8 @@ pub const SETHOSTNAME: usize = 98;
 pub const GETRUID: usize = 100;
 /// (tid_or_0, class, budget_us, period_us). Root or gid GID_GPIO for SCHED_REALTIME.
 pub const SET_SCHED: usize = 101;
+/// (*const u32, count). Root only. Sets supplementary groups (up to `MAX_GROUPS`).
+pub const SET_GROUPS: usize = 102;
 
 // Display, for the compositor only (root or gid GID_VIDEO)
 /// (*mut FbInfo)

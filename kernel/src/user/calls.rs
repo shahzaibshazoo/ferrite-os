@@ -169,6 +169,7 @@ fn dispatch(number: usize, c: &Call) -> Result<usize> {
         nr::SIGTAKE => signal::take(c),
         nr::SETPRIORITY => set_priority(c),
         nr::SET_SCHED => set_sched(c),
+        nr::SET_GROUPS => set_groups(c),
 
         nr::MMAP => memory::map(c),
         nr::MUNMAP => memory::unmap(c),
@@ -287,9 +288,43 @@ fn set_ids(c: &Call) -> Result<usize> {
         return Err(Errno::EPERM);
     }
     c.process.set_identity(Identity {
-        cred: fe_vfs::Cred::new(uid, gid),
+        cred: fe_vfs::Cred {
+            uid,
+            gid,
+            groups: old.cred.groups.clone(),
+        },
         real_uid: uid,
         real_gid: gid,
+    });
+    Ok(0)
+}
+
+fn set_groups(c: &Call) -> Result<usize> {
+    let old = c.process.identity();
+    if !old.is_root() {
+        return Err(Errno::EPERM);
+    }
+    let count = c.args[1];
+    if count > fe_abi::process::MAX_GROUPS {
+        return Err(Errno::EINVAL);
+    }
+    let mut groups = alloc::vec::Vec::with_capacity(count);
+    if count > 0 {
+        let raw = c
+            .space()
+            .read_vec(c.args[0], count * 4, fe_abi::process::MAX_GROUPS * 4)?;
+        for chunk in raw.as_chunks::<4>().0 {
+            groups.push(u32::from_le_bytes(*chunk));
+        }
+    }
+    c.process.set_identity(Identity {
+        cred: fe_vfs::Cred {
+            uid: old.cred.uid,
+            gid: old.cred.gid,
+            groups,
+        },
+        real_uid: old.real_uid,
+        real_gid: old.real_gid,
     });
     Ok(0)
 }

@@ -740,6 +740,7 @@ fn provision_admin_user(
     } else {
         let mut req = NewUser::new(&conf.user);
         req.admin = true;
+        req.groups = &["gpio"];
         req.create_home = true;
         let added = if let Some(hash) = &conf.password_hash {
             db.add_user_with_hash(&req, hash)

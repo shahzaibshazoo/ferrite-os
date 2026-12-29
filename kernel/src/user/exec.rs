@@ -332,8 +332,11 @@ pub fn spawn(c: &Call) -> Result<usize> {
     let args = strings(c, a.argv as usize, a.argc, &mut bytes)?;
     let env = strings(c, a.envp as usize, a.envc, &mut bytes)?;
 
+    if a.group_count > fe_abi::process::MAX_GROUPS {
+        return Err(Errno::EINVAL);
+    }
     let mut identity = (*me.identity()).clone();
-    if a.uid != KEEP_ID || a.gid != KEEP_ID {
+    if a.uid != KEEP_ID || a.gid != KEEP_ID || a.group_count > 0 {
         let uid = if a.uid == KEEP_ID {
             identity.cred.uid
         } else {
@@ -344,12 +347,23 @@ pub fn spawn(c: &Call) -> Result<usize> {
         } else {
             a.gid
         };
-        let same = uid == identity.cred.uid && gid == identity.cred.gid;
+        let same = uid == identity.cred.uid && gid == identity.cred.gid && a.group_count == 0;
         if !identity.is_root() && !same {
             return Err(Errno::EPERM);
         }
+        let mut groups = Vec::with_capacity(a.group_count);
+        if a.group_count > 0 {
+            let raw = c.space().read_vec(
+                a.groups as usize,
+                a.group_count * 4,
+                fe_abi::process::MAX_GROUPS * 4,
+            )?;
+            for chunk in raw.as_chunks::<4>().0 {
+                groups.push(u32::from_le_bytes(*chunk));
+            }
+        }
         identity = Identity {
-            cred: fe_vfs::Cred::new(uid, gid),
+            cred: fe_vfs::Cred { uid, gid, groups },
             real_uid: uid,
             real_gid: gid,
         };

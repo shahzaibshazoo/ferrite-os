@@ -223,6 +223,8 @@ Every header pin has at most one owner at a time, bound to an open `/dev/gpio` d
 
 System call `SET_SCHED` (`101`) allows processes running as `root` or in group `gpio` to place a thread into `SCHED_REALTIME` with a bounded CPU budget (`budget_us` in `100..=50_000`, `period_us` in `1_000..=1_000_000`, `budget_us * 100 <= period_us * 80`). When a realtime user thread consumes its budget within the current period, the scheduler demotes it to `SCHED_FAIR` until the next period starts so user code cannot starve the kernel or interactive sessions.
 
+System call `SET_GROUPS` (`102`) allows `root` to set up to `MAX_GROUPS` (`32`) supplementary group IDs on a process, and `SpawnArgs` carries optional `groups` and `group_count` fields so login, SSH, and desktop sessions pass group memberships such as `gpio` (`45`) and `video` (`44`) to the kernel.
+
 ## 11. Local AI engine, daemon, CLI and desktop assistant
 
 Local machine learning inference runs in pure Rust (`crates/fe-ai`, `#![no_std]` with `alloc`) with zero C or C++ code. On AArch64 targets, inner dot products use base ARMv8.0-A NEON (`vfmaq_f32` and `vaddvq_f32`) with no `aes`, `sha2`, `dotprod`, or `fp16` instructions so the same binary runs on both Cortex-A72 (Raspberry Pi 4) and Cortex-A53 (Raspberry Pi 3 Model B+).
