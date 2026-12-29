@@ -1,6 +1,6 @@
 # compositor, the display server, and the uictl tool
 
-* State on 29 December 2026: **not started, only a placeholder**
+* State on 29 December 2026: **implemented and tested on host and aarch64-unknown-none**
 * Paths: `user/compositor`
 * Builds on: [ui](ui.md)
 
@@ -15,4 +15,25 @@ The program that owns screen and input. It runs as its own process and serves cl
 - Rights: privileged requests only from root or the uid of the session owner, set with --session-uid.
 - Capture and Inject for the remote desktop and for tests, clipboard, notifications passed on to the desktop client, appearance changes for all clients.
 - uictl: shot FILE.png, windows, activate, close, move X Y, click [X Y] [right|double], drag, key NAME, type TEXT, wheel, wait-window TITLE [seconds], theme NAME, size. It is used for tests over SSH, so exit codes and output must be reliable.
-Test the whole thing on the laptop: start the compositor headless with its own FERRITE_RUNTIME directory, start small test clients and the gallery of fe-ui as real processes, drive them with uictl, take pictures and look at them. Check window frames, shadows, overlapping, the switcher, snapping, a client that is killed, and the frame time of moving a window at 1920 x 1080. Pixel comparisons between damage based and full composition with random scenes. Stop all processes at the end.
+
+## Implementation notes
+
+- Library layout under `user/compositor/src/`: `lib.rs` (public facade, `#![no_std]` and `#![forbid(unsafe_code)]`), `math.rs`, `config.rs`, `output.rs`, `input.rs`, `window.rs`, `render.rs`, `compositor.rs`, and `server.rs`. Binaries live in `src/main.rs` (`compositor`) and `src/bin/uictl.rs` (`uictl`).
+- Output and composition: `Output` opens `/dev/fb0` via `fe_ulib::fb::Framebuffer` on target and falls back to an owned memory buffer when no screen device is present or when `--headless WIDTHxHEIGHT` is passed. Composition renders into a system-memory back buffer and flushes only damaged rectangles to the output. Opaque client regions (`SetOpaqueRegion` at full opacity and unscaled) and straight opaque title-bar interiors subtract from lower-layer visibility so covered pixels are skipped while remaining bit-exact with full unculled composition. Frame pacing caps output at 60 FPS (`FRAME_INTERVAL` 16.667 ms) and sleeps with zero work when idle. `--stats` logs per-frame compose time, flush time, and damaged pixel count.
+- Window frames and layout: stacking layers cover `Background`, `Normal`, `Bar`, `Fullscreen`, `Overlay`, `Notification`, and `Lock`. Server-side frames use `fe-theme` palette, metrics, vector icons, and IBM Plex Sans fonts (loaded from `/usr/share/fonts/plex/` with embedded fallback) for 34 px title bars, active vs inactive contrast, hover and pressed button states, 1 px outlines, rounded top corners, and soft drop shadows. Dialogs center on and stay stacked above their parent. Smart placement avoids covering existing windows, adds a 20 px work-area grid margin, respects minimum sizes and bar insets, and clamps windows onto the screen.
+- Interaction and animations: click-to-focus, title-bar drag move, double-click maximize, drag-to-top maximize and drag-to-side half-screen snap preview, 8-way edge and corner resize with matching pointer shapes, Alt+Tab switcher with icons and titles, Super+arrows snap and maximize, Alt+F4 close, Super+D show desktop, Super+L lock, Super-alone launcher tap to the desktop bar client, Print PNG screenshot, mouse pointer acceleration, tablet `EV_ABS` absolute positioning, key repeat, keyboard layouts (`us`, `de`), multi-click counting, and outside-click popup auto-dismiss. Open, close, minimize, and snap animations run 140 to 150 ms and disable cleanly under `reduce_motion`.
+- Security and hardening: privileged requests (`Capture`, `Inject`, `Lock`, `SetAppearance`, `SetKeyboardLayout`, `WatchWindows`, window management, and `Quit`) are restricted to uid 0 or `--session-uid`. Lock mode hides all non-lock windows from composition, pointer and keyboard input, capture, injection, and management. Client buffers validate dimensions and backing shared memory byte length before mapping, quotas bound window counts and total shared memory, and windows ignoring `CloseRequested` for 5 seconds are marked unresponsive and force-closed on the next close request.
+- Control tool: `uictl` implements `shot`, `windows`, `activate`, `close`, `move`, `click`, `drag`, `key`, `type`, `wheel`, `wait-window`, `theme`, and `size` with exit code 0 on success, 1 on runtime failure, and 2 on invalid arguments.
+
+## Verification
+
+- `cargo fmt --check -p compositor`: pass.
+- `cargo clippy -p compositor --tests -- -D warnings`: pass (0 warnings in `compositor`).
+- `cargo clippy -p compositor --target aarch64-unknown-none -- -D warnings`: pass (0 warnings in `compositor`).
+- `cargo build -p compositor --release --target aarch64-unknown-none`: pass (`compositor` 4.2 MB, `uictl` 1.1 MB).
+- `cargo test -p compositor`: 9 integration tests passed, 0 failed, 1 ignored helper entrypoint (`helper_client_process`):
+  - `tests/composition.rs` (3 passed): randomized pixel-exact equivalence across 12 seeds and 25 mutations per seed comparing damage and occlusion composition against full unculled composition, idle sleep and 60 FPS cap, and 1920x1080 window-move frame time.
+  - `tests/wm_behavior.rs` (5 passed): lock-screen isolation, shm bounds and quota hardening, 5-second unresponsive force-close, snapping, Alt+Tab, dialogs, popups, shortcuts, layouts, animations, 8-way resize cursor and drag, client crash cleanup, notifications, and clipboard.
+  - `tests/headless_e2e.rs` (1 passed): headless `compositor` process, spawned client processes, `uictl` subcommands, live PNG screenshot decoding and theme switching, and `SIGKILL` crash cleanup with all child processes stopped at exit.
+- Measured 1920x1080 window-move frame time (30 frames across 4 overlapping 800x520 windows, host test profile): median 3.88 ms (3876 us), average 5.83 ms (5834 us), max 45.80 ms (45796 us).
+- Visual check: live 1280x720 headless screenshots were captured via `uictl shot` across `core-light`, `core-dark`, and `high-contrast` themes with three running client processes and inspected for frame geometry, shadows, active vs inactive contrast, icons, text alignment, and half-screen snapping. The `fe-ui` crate does not yet contain a gallery example on `main`, so multi-client helper processes were used instead.
