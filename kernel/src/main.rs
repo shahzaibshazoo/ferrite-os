@@ -96,6 +96,7 @@ fn start_programs() -> fe_abi::Result<()> {
     dev::board::init();
     dev::block::init();
     dev::sd::init();
+    dev::usb::init();
     net::inet::init();
     dev::screen::init();
     let boot = boot_info();

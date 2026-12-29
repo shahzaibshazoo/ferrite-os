@@ -18,6 +18,7 @@ pub fn system_call(c: &Call) -> Result<usize> {
     if let Err(e) = tree::vfs().sync() {
         error!("power: not everything could be written: {}", e.message());
     }
+    super::usb::stop();
     info!(
         "power: {}",
         if mode == POWER_REBOOT {

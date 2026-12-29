@@ -173,6 +173,15 @@ pub fn fill(proc: &NodeFs<RawSleep>) -> Result<()> {
     file("loadavg", load)?;
     file("meminfo", memory)?;
     file("disks", crate::dev::block::statistics)?;
+    file("pci", crate::dev::usb::proc_pci)?;
+    file("usb", crate::dev::usb::proc_usb)?;
+    proc.add("bus", Perm::new(0o555), Entry::Dir)?;
+    proc.add("bus/usb", Perm::new(0o555), Entry::Dir)?;
+    proc.add(
+        "bus/usb/devices",
+        Perm::new(0o444),
+        Entry::file(|| Ok(crate::dev::usb::proc_bus_usb_devices().into_bytes())),
+    )?;
     file("mounts", || tree::vfs().proc_mounts())?;
     file("uptime", uptime)?;
     file("version", || {
