@@ -34,8 +34,6 @@ pub struct SpawnRequest {
     pub gid: Option<u32>,
     /// Terminal device path when attached to a console or tty.
     pub tty: Option<String>,
-    /// Optional scheduling priority (`-10..=10`).
-    pub nice: Option<i32>,
     /// Start the child in its own session without claiming a controlling tty.
     pub new_session: bool,
     /// Claim the opened tty (fd 0) as the child session's controlling terminal.
@@ -219,9 +217,6 @@ impl RealSystem {
 
         let child = cmd.spawn()?;
         let pid = child.id();
-        if let Some(nice) = req.nice {
-            let _ = process::set_priority(pid as i32, nice);
-        }
         Ok(SpawnedProcess {
             pid,
             log_pipe: log_reader,
@@ -457,12 +452,18 @@ pub mod mock {
     impl TempRoot {
         /// Allocates a fresh temporary root directory under `$CARGO_TARGET_DIR/tmp` or `/tmp`.
         pub fn new(tag: &str) -> Self {
-            let base = fe_ulib::env::var("CARGO_TARGET_DIR")
-                .map(|d| format!("{d}/tmp"))
-                .unwrap_or_else(|_| String::from("/tmp"));
-            let _ = fs::create_dir_all(&base);
-            let dir = format!("{base}/init-test-{tag}-{:016x}", rand::u64());
-            fs::create_dir_all(&dir).expect("create temp root");
+            let suffix = format!("init-test-{tag}-{:016x}", rand::u64());
+            let dir = fe_ulib::env::var("CARGO_TARGET_DIR")
+                .ok()
+                .and_then(|d| {
+                    let candidate = format!("{d}/tmp/{suffix}");
+                    fs::create_dir_all(&candidate).ok().map(|()| candidate)
+                })
+                .unwrap_or_else(|| {
+                    let fallback = format!("/tmp/{suffix}");
+                    fs::create_dir_all(&fallback).expect("create temp root");
+                    fallback
+                });
             for d in [
                 "/dev",
                 "/proc",
@@ -821,9 +822,6 @@ pub mod mock {
                     }
                 })
                 .unwrap_or_default();
-            if let Some(nice) = req.nice {
-                self.priorities.push((pid, nice));
-            }
             self.procs.insert(
                 pid,
                 MockProc {
@@ -941,7 +939,6 @@ mod tests {
             uid: None,
             gid: None,
             tty: Some(slave_path),
-            nice: None,
             new_session: true,
             controlling_tty: true,
             capture_logs: false,

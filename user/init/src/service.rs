@@ -251,7 +251,7 @@ struct ServiceEntry {
     kill_deadline: Option<Duration>,
     kill_sent: bool,
     stop_then_restart: bool,
-    restart_seqeration: u64,
+    restart_seq: u64,
     pending_restart_seq: Option<u64>,
     last_restart_result: Option<(u64, core::result::Result<(), String>)>,
     boot_attempted: bool,
@@ -280,7 +280,7 @@ impl ServiceEntry {
             kill_deadline: None,
             kill_sent: false,
             stop_then_restart: false,
-            restart_seqeration: 0,
+            restart_seq: 0,
             pending_restart_seq: None,
             last_restart_result: None,
             boot_attempted: false,
@@ -715,7 +715,8 @@ impl Supervisor {
         entry.next_restart_at = None;
         entry.stop_then_restart = false;
         if let Some(seq) = entry.pending_restart_seq.take() {
-            entry.last_restart_result = Some((seq, Err(String::from("restart cancelled by stop"))));
+            entry.last_restart_result =
+                Some((seq, Err(String::from("restart superseded by start"))));
         }
         self.spawn_service(sys, name, log, false)
     }
@@ -790,12 +791,19 @@ impl Supervisor {
             return Err(format!("no such service '{name}'"));
         }
         if self.services[name].pid.is_some() {
+            if let Some(entry) = self.services.get(name)
+                && entry.state == ServiceState::Stopping
+                && entry.stop_then_restart
+                && let Some(existing_seq) = entry.pending_restart_seq
+            {
+                return Ok(Some(existing_seq));
+            }
             let stopping = self.stop_service(sys, name, log)?;
             if stopping {
                 let mut seq = 0;
                 if let Some(entry) = self.services.get_mut(name) {
-                    entry.restart_seqeration = entry.restart_seqeration.saturating_add(1);
-                    seq = entry.restart_seqeration;
+                    entry.restart_seq = entry.restart_seq.saturating_add(1);
+                    seq = entry.restart_seq;
                     entry.stop_then_restart = true;
                     entry.pending_restart_seq = Some(seq);
                 }
@@ -914,7 +922,6 @@ impl Supervisor {
             uid,
             gid,
             tty: config.tty.clone(),
-            nice: config.nice,
             new_session: is_tty,
             controlling_tty: false,
             capture_logs: !is_tty,
@@ -1810,5 +1817,45 @@ mod tests {
             sys.sleep(Duration::from_millis(20));
         }
         assert_eq!(sup.state("sleeper"), Some(ServiceState::Stopped));
+    }
+
+    #[test]
+    fn concurrent_restarts_share_pending_sequence_and_both_observe_result() {
+        let mut sys = MockSystem::new("svc_concurrent_restart");
+        let mut log = InitLog::new(false);
+        fs::create_dir_all(&sys.resolve("/etc/services")).unwrap();
+        fs::write(
+            &sys.resolve("/etc/services/demo.conf"),
+            "exec = /bin/demo\nuser = root\nrestart = on-failure\nenabled = true\n",
+        )
+        .unwrap();
+        sys.script_program(
+            "/bin/demo",
+            MockProcBehavior {
+                exit_after: None,
+                exit_status: WaitStatus::Exited(0),
+                ignore_sigterm: false,
+            },
+        );
+        let mut sup = Supervisor::new(&SystemSettings::default());
+        sup.load_services(&sys, &mut log);
+        sup.start_enabled(&mut sys, &mut log);
+
+        let seq1 = sup
+            .restart_service(&mut sys, "demo", &mut log)
+            .expect("first restart")
+            .expect("async stop");
+        let seq2 = sup
+            .restart_service(&mut sys, "demo", &mut log)
+            .expect("second concurrent restart")
+            .expect("shared async stop");
+        assert_eq!(seq1, seq2, "concurrent restart must reuse pending sequence");
+
+        // Advance time so stop completes and restart spawns cleanly.
+        sys.sleep(Duration::from_millis(50));
+        sup.tick(&mut sys, &mut log);
+        assert!(!sup.is_stopping("demo"));
+        assert_eq!(sup.restart_result("demo", seq1), Some(Ok(())));
+        assert_eq!(sup.restart_result("demo", seq2), Some(Ok(())));
     }
 }

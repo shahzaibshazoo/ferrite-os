@@ -719,12 +719,31 @@ mod tests {
 
         // Closing one active client re-enables listener polling and serves the 33rd connection.
         drop(conns.remove(0));
-        let _ = server.serve(&mut sup, &mut sys, &mut log);
+        for _ in 0..20 {
+            let _ = server.serve(&mut sup, &mut sys, &mut log);
+            if server.clients.len() == MAX_CLIENTS {
+                break;
+            }
+            let _ = poll::poll(&mut [], Some(Duration::from_millis(5)));
+        }
         assert_eq!(server.clients.len(), MAX_CLIENTS);
         conns.last_mut().unwrap().write_all(b"list\n").unwrap();
-        let _ = server.serve(&mut sup, &mut sys, &mut log);
         let mut buf = [0u8; 64];
-        let n = conns.last_mut().unwrap().read(&mut buf).unwrap();
+        let mut n = 0;
+        for _ in 0..50 {
+            let _ = server.serve(&mut sup, &mut sys, &mut log);
+            match conns.last_mut().unwrap().read(&mut buf) {
+                Ok(read) if read > 0 => {
+                    n = read;
+                    break;
+                }
+                Ok(_) => {}
+                Err(fe_ulib::Errno::EAGAIN) => {
+                    let _ = poll::poll(&mut [], Some(Duration::from_millis(5)));
+                }
+                Err(e) => panic!("unexpected read error on 33rd connection: {e:?}"),
+            }
+        }
         assert_eq!(&buf[..n], b"ok\n");
     }
 

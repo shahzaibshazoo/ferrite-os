@@ -4,6 +4,7 @@ use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use fe_ulib::io::Read;
 
 use fe_ulib::Errno;
 use fe_ulib::fs;
@@ -47,15 +48,7 @@ pub const SETUP_CONF_KEYS: &[&str] = &[
 ];
 
 /// Supported OpenSSH public key algorithm prefixes.
-const SSH_KEY_TYPES: &[&str] = &[
-    "ssh-ed25519",
-    "ssh-rsa",
-    "ecdsa-sha2-nistp256",
-    "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp521",
-    "sk-ssh-ed25519@openssh.com",
-    "sk-ecdsa-sha2-nistp256@openssh.com",
-];
+const SSH_KEY_TYPES: &[&str] = &["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256"];
 
 /// Reserved system account and group names refused in `/boot/setup.conf`.
 pub const RESERVED_USERNAMES: &[&str] = &["root", "admin", "video"];
@@ -582,11 +575,11 @@ pub fn apply_setup_conf(
     log: &mut InitLog,
 ) -> SetupOutcome {
     let setup_path = sys.resolve(SETUP_CONF_PATH);
-    let raw = match fs::read(&setup_path) {
-        Ok(bytes) => bytes,
+    let meta = match fs::metadata(&setup_path) {
+        Ok(m) => m,
         Err(Errno::ENOENT) => return SetupOutcome::NotPresent,
         Err(e) => {
-            let msg = format!("Could not read {SETUP_CONF_PATH}: {e}");
+            let msg = format!("Could not inspect {SETUP_CONF_PATH}: {e}");
             log.warn(sys.now_monotonic(), &msg);
             return SetupOutcome::Failed(msg);
         }
@@ -598,11 +591,25 @@ pub fn apply_setup_conf(
         );
         return SetupOutcome::SkippedTmpfs;
     }
-    if raw.len() > MAX_SETUP_CONF_BYTES {
+    if meta.len() > MAX_SETUP_CONF_BYTES as u64 {
         let msg = format!("{SETUP_CONF_PATH} exceeds {MAX_SETUP_CONF_BYTES} bytes");
         log.warn(sys.now_monotonic(), &msg);
         return SetupOutcome::Failed(msg);
     }
+    let raw = match read_bounded(&setup_path, MAX_SETUP_CONF_BYTES) {
+        Ok(bytes) => bytes,
+        Err(ReadBoundedError::TooLarge) => {
+            let msg = format!("{SETUP_CONF_PATH} exceeds {MAX_SETUP_CONF_BYTES} bytes");
+            log.warn(sys.now_monotonic(), &msg);
+            return SetupOutcome::Failed(msg);
+        }
+        Err(ReadBoundedError::Io(Errno::ENOENT)) => return SetupOutcome::NotPresent,
+        Err(ReadBoundedError::Io(e)) => {
+            let msg = format!("Could not read {SETUP_CONF_PATH}: {e}");
+            log.warn(sys.now_monotonic(), &msg);
+            return SetupOutcome::Failed(msg);
+        }
+    };
     let text = match core::str::from_utf8(&raw) {
         Ok(s) => s,
         Err(_) => {
@@ -927,7 +934,29 @@ pub fn apply_system_settings(sys: &mut dyn System, log: &mut InitLog) -> SystemS
 
 /// Atomically writes `data` to `path` with the given permission mode via
 /// temporary sibling file, `sync_all`, atomic `rename`, and parent directory sync.
-pub fn write_atomic(path: &str, data: &[u8], mode: u32) -> fe_ulib::Result<()> {
+pub enum ReadBoundedError {
+    TooLarge,
+    Io(Errno),
+}
+
+fn read_bounded(path: &str, max_bytes: usize) -> core::result::Result<Vec<u8>, ReadBoundedError> {
+    let mut file = fs::File::open(path).map_err(ReadBoundedError::Io)?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = file.read(&mut buf).map_err(ReadBoundedError::Io)?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(ReadBoundedError::TooLarge);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+pub(crate) fn write_atomic(path: &str, data: &[u8], mode: u32) -> fe_ulib::Result<()> {
     fs::write_atomic_mode(path, data, mode)
 }
 
@@ -1296,5 +1325,32 @@ mod tests {
         save_clock(&sys, &mut log);
         let saved = fs::read_to_string(&sys.resolve(CLOCK_FILE_PATH)).unwrap();
         assert_eq!(saved.trim(), "1800000000");
+    }
+
+    #[test]
+    fn oversized_setup_conf_is_rejected_and_tmpfs_skips_before_reading() {
+        let mut sys = MockSystem::new("setup_oversized");
+        let mut log = InitLog::new(false);
+        let big = alloc::vec![b'a'; MAX_SETUP_CONF_BYTES + 128];
+        fs::write(&sys.resolve(SETUP_CONF_PATH), &big).unwrap();
+
+        // Tmpfs fallback skips before size check or reading into RAM.
+        let skipped = apply_setup_conf(&mut sys, false, &mut log);
+        assert_eq!(skipped, SetupOutcome::SkippedTmpfs);
+        assert!(fs::metadata(&sys.resolve(SETUP_CONF_PATH)).is_ok());
+
+        // Persistent data rejects oversized file cleanly without removing it.
+        let failed = apply_setup_conf(&mut sys, true, &mut log);
+        assert!(matches!(failed, SetupOutcome::Failed(_)));
+        assert!(fs::metadata(&sys.resolve(SETUP_CONF_PATH)).is_ok());
+    }
+
+    #[test]
+    fn setup_conf_rejects_unsupported_ssh_key_types() {
+        let err = SetupConf::parse(
+            "user = alice\nssh_key = ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQ=\n",
+        )
+        .unwrap_err();
+        assert_eq!(err.field, "setup.conf ssh_key");
     }
 }
