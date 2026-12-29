@@ -15,7 +15,7 @@ use crate::sync::{Sleep, SleepLock, SpinLock, WaitQueue};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
-use fe_abi::fs::{POLLIN, POLLOUT, Stat, open};
+use fe_abi::fs::{FileType, POLLIN, POLLOUT, Stat, open};
 use fe_abi::{Errno, Result};
 use tree::Node;
 
@@ -82,7 +82,8 @@ pub trait File: Send + Sync {
         None
     }
 
-    fn terminal(&self) -> Option<&dyn Terminal> {
+    /// Controlling terminal handle that does not pin an open slave file description.
+    fn controlling_terminal(&self) -> Option<Arc<dyn Terminal>> {
         None
     }
 }
@@ -97,6 +98,10 @@ pub trait Terminal: Send + Sync {
     /// Group that may read and gets the signals of the keyboard, 0 for none.
     fn foreground(&self) -> i32;
     fn set_foreground(&self, group: i32);
+    /// Opens a fresh tracked terminal file description for `/dev/tty`.
+    fn open_controlling(&self) -> Result<Arc<dyn File>>;
+    /// Checks whether the current process may place a group in the foreground of `session`.
+    fn may_set_foreground(&self, session: i32, group: i32) -> Result<()>;
 }
 
 /// An open object with its position and flags.
@@ -158,7 +163,15 @@ impl OpenFile {
 
     pub fn stat(&self) -> Result<Stat> {
         match &self.node {
-            Some(n) => n.stat(),
+            Some(n) => {
+                let mut s = n.stat()?;
+                if matches!(s.kind, FileType::BlockDev | FileType::CharDev)
+                    && let Ok(size) = self.object.size()
+                {
+                    s.size = size;
+                }
+                Ok(s)
+            }
             None => self.object.stat(),
         }
     }
@@ -338,16 +351,6 @@ impl Descriptors {
             .and_then(|i| t.slots.get_mut(i)?.as_mut())
             .map(|s| s.close_on_exec = on)
             .ok_or(Errno::EBADF)
-    }
-
-    /// Numbers in use with their files, for /proc.
-    pub fn list(&self) -> Vec<(i32, Arc<OpenFile>)> {
-        let t = self.table.lock();
-        t.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| Some((i as i32, s.as_ref()?.file.clone())))
-            .collect()
     }
 
     pub fn clear(&self) {

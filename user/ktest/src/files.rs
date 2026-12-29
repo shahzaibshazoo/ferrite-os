@@ -769,3 +769,137 @@ pub fn fb_map_child() -> i32 {
     // Exit without unmapping so AddressSpace::clear drops the guard.
     0
 }
+
+/// Verifies `/dev/fb0` character device permissions, size, read/write round-trip, and `/proc/net_mem`.
+pub fn fb_dev() -> Check {
+    use fe_abi::fs::FileType;
+    use fe_abi::sys::{FbInfo, GID_VIDEO};
+    use fe_ulib::io::{Read, Seek, SeekFrom, Write};
+
+    let mut info = FbInfo::default();
+    ok!(call(
+        nr::FB_INFO,
+        [&mut info as *mut FbInfo as usize, 0, 0, 0, 0, 0]
+    ));
+    check!(info.size > 0, "FB_INFO size is zero");
+
+    let meta = ok!(fs::metadata("/dev/fb0"));
+    check!(
+        meta.file_type().kind() == FileType::CharDev,
+        "expected CharDev, got {:?}",
+        meta.file_type()
+    );
+    check!(
+        meta.uid() == 0 && meta.gid() == GID_VIDEO,
+        "wrong /dev/fb0 owner {}:{}",
+        meta.uid(),
+        meta.gid()
+    );
+
+    let mut fb = ok!(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fb0"));
+    let fmeta = ok!(fb.metadata());
+    check!(
+        fmeta.len() == info.size,
+        "/dev/fb0 fstat size {} != FB_INFO {}",
+        fmeta.len(),
+        info.size
+    );
+    let mut saved = [0u8; 16];
+    ok!(fb.read_exact(&mut saved));
+    let pattern = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xF0,
+        0x0F,
+    ];
+    ok!(fb.seek(SeekFrom::Start(0)));
+    ok!(fb.write_all(&pattern));
+    ok!(fb.seek(SeekFrom::Start(0)));
+    let mut got = [0u8; 16];
+    ok!(fb.read_exact(&mut got));
+    // Restore original bytes.
+    ok!(fb.seek(SeekFrom::Start(0)));
+    ok!(fb.write_all(&saved));
+    check!(got == pattern, "/dev/fb0 readback mismatch: {got:?}");
+
+    let net_mem = ok!(fs::read_to_string("/proc/net_mem"));
+    let trimmed = net_mem.trim();
+    let _: usize = ok!(trimmed
+        .parse()
+        .map_err(|_| format!("bad /proc/net_mem: {trimmed:?}")));
+    Ok(())
+}
+
+/// Verifies FTRUNCATE/READDIR open-mode checks, O_APPEND write positioning, and WAITPID EFAULT safety.
+pub fn file_flags() -> Check {
+    use fe_abi::fs::open;
+    use fe_ulib::io::{Seek, SeekFrom, Write};
+
+    let path = "/tmp/ktest-file-flags";
+    let _ = fs::remove_file(path);
+    ok!(fs::write(path, b"hello"));
+
+    // FTRUNCATE on a read-only descriptor must return EBADF.
+    let ro = ok!(call(
+        nr::OPEN,
+        [
+            path.as_ptr() as usize,
+            path.len(),
+            open::READ as usize,
+            0,
+            0,
+            0
+        ]
+    ));
+    let r = call(nr::FTRUNCATE, [ro, 0, 0, 0, 0, 0]);
+    let _ = call(nr::CLOSE, [ro, 0, 0, 0, 0, 0]);
+    check!(r == Err(Errno::EBADF), "FTRUNCATE on RO fd returned {r:?}");
+    check!(
+        ok!(fs::read(path)) == b"hello",
+        "RO FTRUNCATE modified file"
+    );
+
+    // READDIR on a descriptor opened without READ must return EBADF.
+    let dir_path = "/tmp";
+    let dir_none = ok!(call(
+        nr::OPEN,
+        [dir_path.as_ptr() as usize, dir_path.len(), 0, 0, 0, 0]
+    ));
+    let mut dbuf = [0u8; 256];
+    let r = call(
+        nr::READDIR,
+        [dir_none, dbuf.as_mut_ptr() as usize, dbuf.len(), 0, 0, 0],
+    );
+    let _ = call(nr::CLOSE, [dir_none, 0, 0, 0, 0, 0]);
+    check!(
+        r == Err(Errno::EBADF),
+        "READDIR without O_READ returned {r:?}"
+    );
+
+    // O_APPEND must always write at end-of-file even after seeking to 0.
+    let mut ap = ok!(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .append(true)
+        .open(path));
+    ok!(ap.seek(SeekFrom::Start(0)));
+    ok!(ap.write_all(b"-world"));
+    drop(ap);
+    let content = ok!(fs::read(path));
+    check!(content == b"hello-world", "O_APPEND wrote {content:?}");
+    let _ = fs::remove_file(path);
+
+    // WAITPID with an unmapped status pointer must return EFAULT without reaping the child.
+    let self_exe = fe_ulib::env::args().next().unwrap_or_default();
+    let mut child = ok!(Command::new(&self_exe).args(["child-fb-map"]).spawn());
+    let pid = child.id() as usize;
+    let bad = call(nr::WAITPID, [pid, 0x1000, 0, 0, 0, 0]);
+    check!(
+        bad == Err(Errno::EFAULT),
+        "WAITPID bad ptr returned {bad:?}"
+    );
+    let st = ok!(child.wait());
+    check!(st.success(), "child was lost after EFAULT WAITPID: {st:?}");
+    Ok(())
+}

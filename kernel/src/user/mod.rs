@@ -7,7 +7,7 @@ pub mod calls;
 mod exec;
 mod futex;
 pub mod info;
-mod memory;
+pub(crate) mod memory;
 pub mod shm;
 pub mod signal;
 pub mod table;
@@ -80,6 +80,7 @@ pub struct Process {
 }
 
 impl Process {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         pid: i32,
         name: String,
@@ -115,12 +116,34 @@ impl Process {
         space: Arc<AddressSpace>,
         directory: Arc<Node>,
     ) -> Arc<Process> {
+        Self::new_for_test_uid(pid, 0, space, directory)
+    }
+
+    pub(crate) fn new_for_test_uid(
+        pid: i32,
+        real_uid: u32,
+        space: Arc<AddressSpace>,
+        directory: Arc<Node>,
+    ) -> Arc<Process> {
+        let identity = if real_uid == 0 {
+            Identity::root()
+        } else {
+            Identity {
+                cred: Cred {
+                    uid: real_uid,
+                    gid: real_uid,
+                    groups: alloc::vec::Vec::new(),
+                },
+                real_uid,
+                real_gid: real_uid,
+            }
+        };
         Arc::new(Process::new(
             pid,
-            String::from("failed-spawn"),
+            String::from("test-proc"),
             space,
             Descriptors::new(),
-            Identity::root(),
+            identity,
             directory,
             0,
             0,

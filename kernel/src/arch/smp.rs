@@ -26,13 +26,13 @@ pub fn online_mask() -> u8 {
 
 pub fn start_others() {
     let entry = virt_to_phys(secondary_start as *const () as usize);
-    for cpu in 1..MAX_CPUS {
+    for (cpu, slot_stack) in SECONDARY_STACKS.iter().enumerate().take(MAX_CPUS).skip(1) {
         let Some(stack) = frame::alloc(sched::STACK_ORDER) else {
             error!("smp: no memory for the stack of core {cpu}");
             return;
         };
         let top = phys_to_virt(stack) + (mm::PAGE_SIZE << sched::STACK_ORDER);
-        SECONDARY_STACKS[cpu].store(top as u64, Ordering::Release);
+        slot_stack.store(top as u64, Ordering::Release);
         clean_dcache(
             &raw const SECONDARY_STACKS as usize,
             size_of_val(&SECONDARY_STACKS),

@@ -250,7 +250,7 @@ pub fn init(boot: &BootInfo) {
     info!(
         "memory: {} MiB, {} MiB free, {} MiB for devices",
         total >> 20,
-        free * PAGE_SIZE >> 20,
+        (free * PAGE_SIZE) >> 20,
         pool_len >> 20
     );
 }

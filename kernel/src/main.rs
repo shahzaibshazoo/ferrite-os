@@ -62,6 +62,8 @@ extern "C" fn kmain(device_tree: u64) -> ! {
         info!("ramdisk: {} KiB at {:x}", (r.end - r.start) >> 10, r.start);
     }
     mm::init(boot);
+    // Stage 1: MMU and linear map up, turn green ACT LED on.
+    dev::board::act_led_set(true);
     irq::init();
     sched::cpu_online(0);
     arch::irq_enable();
@@ -108,6 +110,8 @@ fn start_programs() -> fe_abi::Result<()> {
     file::tree::init(ramdisk)?;
     let first = boot.arg("init").unwrap_or("/bin/init");
     info!("starting {first}");
+    // Stage 2: kernel services ready, handing over to init (LED off until user/disk activity).
+    dev::board::act_led_set(false);
     let console = dev::tty::console()?;
     let mut args = alloc::vec![first];
     args.extend(boot.program_args());

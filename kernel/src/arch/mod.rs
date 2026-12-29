@@ -95,11 +95,11 @@ pub fn dsb_ish() {
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
 }
 
-/// Orders earlier writes to memory before later ones, for the other cores and their table walks.
+/// Orders earlier writes to memory before later page-table descriptor stores across inner-shareable cores.
 #[inline]
-pub fn dmb_ishst() {
+pub fn dsb_ishst() {
     // SAFETY: a barrier.
-    unsafe { asm!("dmb ishst", options(nostack, preserves_flags)) };
+    unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
 }
 
 /// Makes this core forget all address translations.

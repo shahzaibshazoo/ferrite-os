@@ -60,12 +60,8 @@ fn processor() -> String {
     );
     let _ = writeln!(t, "Revision:    {:06x}", s.board_revision);
     let _ = writeln!(t, "Serial:      {:016x}", s.board_serial);
-    for cpu in 0..MAX_CPUS {
-        let _ = writeln!(
-            t,
-            "Core {cpu}:      busy {} ms",
-            s.cpu_busy_ns[cpu] / 1_000_000
-        );
+    for (cpu, &busy_ns) in s.cpu_busy_ns.iter().enumerate().take(MAX_CPUS) {
+        let _ = writeln!(t, "Core {cpu}:      busy {} ms", busy_ns / 1_000_000);
     }
     t
 }
@@ -172,6 +168,7 @@ pub fn fill(proc: &NodeFs<RawSleep>) -> Result<()> {
     file("interrupts", interrupts)?;
     file("loadavg", load)?;
     file("meminfo", memory)?;
+    file("net_mem", crate::net::inet::memory)?;
     file("disks", crate::dev::block::statistics)?;
     file("pci", crate::dev::usb::proc_pci)?;
     file("usb", crate::dev::usb::proc_usb)?;

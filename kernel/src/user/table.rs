@@ -3,7 +3,7 @@
 //! One spin lock covers everything here. Signals are sent after it is released.
 
 use super::{Process, signal};
-use crate::file::File;
+use crate::file::Terminal;
 use crate::sync::{Sleep, SpinLock};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -17,7 +17,7 @@ pub(crate) const MAX_USER_PROCESSES: usize = 400;
 /// Processes that share a controlling terminal.
 pub struct Session {
     pub id: i32,
-    terminal: SpinLock<Option<Arc<dyn File>>>,
+    terminal: SpinLock<Option<Arc<dyn Terminal>>>,
 }
 
 impl Session {
@@ -28,12 +28,12 @@ impl Session {
         })
     }
 
-    pub fn terminal(&self) -> Option<Arc<dyn File>> {
+    pub fn terminal(&self) -> Option<Arc<dyn Terminal>> {
         self.terminal.lock().clone()
     }
 
-    pub fn set_terminal(&self, file: Option<Arc<dyn File>>) {
-        let old = core::mem::replace(&mut *self.terminal.lock(), file);
+    pub fn set_terminal(&self, tty: Option<Arc<dyn Terminal>>) {
+        let old = core::mem::replace(&mut *self.terminal.lock(), tty);
         drop(old);
     }
 }
@@ -220,10 +220,18 @@ pub fn set_group(caller: i32, pid: i32, group: i32) -> Result<()> {
     let mut t = TABLE.lock();
     let pid = if pid == 0 { caller } else { pid };
     let group = if group == 0 { pid } else { group };
-    let session = t.records.get(&caller).ok_or(Errno::ESRCH)?.session.id;
+    let caller_rec = t.records.get(&caller).ok_or(Errno::ESRCH)?;
+    let session = caller_rec.session.id;
+    let caller_id = caller_rec.process.identity();
     let r = t.records.get(&pid).ok_or(Errno::ESRCH)?;
     if pid != caller && r.parent != caller {
         return Err(Errno::ESRCH);
+    }
+    if pid != caller && !caller_id.is_root() {
+        let child_id = r.process.identity();
+        if child_id.cred.uid != caller_id.cred.uid || child_id.real_uid != caller_id.real_uid {
+            return Err(Errno::EPERM);
+        }
     }
     if r.session.id != session || r.session.id == pid || group < 0 {
         return Err(Errno::EPERM);
@@ -323,11 +331,10 @@ pub(super) fn finish(pid: i32, status: WaitStatus) {
 /// The leader of a session has ended: its terminal is free. What runs in the foreground hears about it,
 /// and so does everything that is stopped, because nobody is left to continue it.
 fn hang_up(session: &Session) {
-    let front = session.terminal().and_then(|file| {
-        let tty = file.terminal()?;
+    let front = session.terminal().map(|tty| {
         let front = tty.foreground();
         tty.release(session.id);
-        Some(front)
+        front
     });
     session.set_terminal(None);
     for p in select(|r| r.session.id == session.id) {

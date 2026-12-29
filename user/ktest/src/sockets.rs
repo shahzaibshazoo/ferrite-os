@@ -170,3 +170,39 @@ pub fn load() -> Check {
     }
     Ok(())
 }
+
+/// Verifies `WRITE` on a datagram socket rejects payloads larger than 64 KiB with EMSGSIZE.
+pub fn dgram_msgsize() -> Check {
+    use crate::raw::call;
+    use fe_abi::net::{AF_INET, SOCK_DGRAM, SockAddr};
+    use fe_abi::nr;
+
+    let fd = ok!(call(
+        nr::SOCKET,
+        [AF_INET as usize, SOCK_DGRAM as usize, 0, 0, 0, 0]
+    ));
+    let dst = SockAddr::inet([127, 0, 0, 1], 9999);
+    let conn = call(
+        nr::CONNECT,
+        [
+            fd,
+            &dst as *const SockAddr as usize,
+            core::mem::size_of::<SockAddr>(),
+            0,
+            0,
+            0,
+        ],
+    );
+    if let Err(e) = conn {
+        let _ = call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+        return Err(format!("connect dgram failed: {e}"));
+    }
+    let big = vec![0x42u8; 65_537];
+    let r = call(nr::WRITE, [fd, big.as_ptr() as usize, big.len(), 0, 0, 0]);
+    let _ = call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    check!(
+        r == Err(Errno::EMSGSIZE),
+        "oversized dgram WRITE returned {r:?}, expected EMSGSIZE"
+    );
+    Ok(())
+}

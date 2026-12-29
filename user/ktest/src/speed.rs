@@ -3,6 +3,7 @@
 use crate::raw::call;
 use crate::{Check, check, ok};
 use fe_abi::nr;
+use fe_abi::process::{PROT_READ, PROT_WRITE};
 use fe_ulib::prelude::*;
 use fe_ulib::sync::Mutex;
 use fe_ulib::time::Instant;
@@ -73,9 +74,20 @@ pub fn all() -> Check {
 
     let start = Instant::now();
     for _ in 0..20 {
-        // 1 MiB, the first touch of each page brings it in.
-        let v = vec![1u8; 1 << 20];
-        check!(v[4096 * 200] == 1);
+        // Fresh 1 MiB anonymous mapping per round so every 4 KiB page actually faults in.
+        let len = 1usize << 20;
+        let addr = ok!(call(
+            nr::MMAP,
+            [len, (PROT_READ | PROT_WRITE) as usize, 0, 0, 0, 0]
+        ));
+        let ptr = addr as *mut u8;
+        for page in 0..256 {
+            // SAFETY: `addr..addr+len` is mapped read/write.
+            unsafe { core::ptr::write_volatile(ptr.add(page * 4096), 1) };
+        }
+        // SAFETY: page 200 is inside the mapping.
+        check!(unsafe { core::ptr::read_volatile(ptr.add(200 * 4096)) } == 1);
+        ok!(call(nr::MUNMAP, [addr, len, 0, 0, 0, 0]));
     }
     report("new page", 20 * 256, start);
 

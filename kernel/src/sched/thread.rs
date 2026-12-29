@@ -25,6 +25,8 @@ const ATTENTION: u8 = 1;
 const NOTIFIED: u8 = 2;
 /// Programs together cannot have more threads than this.
 pub const MAX_THREADS: usize = 4096;
+/// One non-root user cannot hold more threads than this across all processes.
+pub const MAX_USER_THREADS: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Class {
@@ -274,10 +276,27 @@ const MAX_ID: i32 = 1 << 22;
 struct Registry {
     threads: BTreeMap<i32, Arc<Thread>>,
     reserved: usize,
+    /// Pending thread reservations per non-root real user id, sorted by uid.
+    reserved_user: Vec<(u32, usize)>,
     /// Sorted list of process and thread ids reserved while creation is in flight.
     reserved_ids: Vec<i32>,
     /// Next candidate id; number 1 belongs to the first program.
     next_id: i32,
+}
+
+impl Registry {
+    fn unreserve(&mut self, uid: Option<u32>) {
+        self.reserved -= 1;
+        if let Some(u) = uid
+            && u != 0
+            && let Ok(i) = self.reserved_user.binary_search_by_key(&u, |&(id, _)| id)
+        {
+            self.reserved_user[i].1 -= 1;
+            if self.reserved_user[i].1 == 0 {
+                self.reserved_user.remove(i);
+            }
+        }
+    }
 }
 
 /// All threads except the idle ones. This keeps them alive, the scheduler only has plain pointers.
@@ -285,6 +304,7 @@ struct Registry {
 static THREADS: SpinLock<Registry> = SpinLock::new(Registry {
     threads: BTreeMap::new(),
     reserved: 0,
+    reserved_user: Vec::new(),
     reserved_ids: Vec::new(),
     next_id: 2,
 });
@@ -314,17 +334,45 @@ impl Drop for ReservedId {
 
 /// A reserved place in the thread table, returned on drop unless [`ThreadSlot::commit`] consumes it.
 pub(crate) struct ThreadSlot {
+    uid: Option<u32>,
     active: bool,
 }
 
 impl ThreadSlot {
     pub(crate) fn reserve(limit: usize) -> Result<ThreadSlot> {
+        Self::reserve_for(None, limit)
+    }
+
+    pub(crate) fn reserve_for(uid: Option<u32>, limit: usize) -> Result<ThreadSlot> {
         let mut reg = THREADS.lock();
         if reg.threads.len() + reg.reserved >= limit {
             return Err(Errno::EAGAIN);
         }
+        if let Some(u) = uid
+            && u != 0
+        {
+            let existing = reg
+                .threads
+                .values()
+                .filter(|t| t.process().is_some_and(|p| p.identity().real_uid == u))
+                .count();
+            let pos = reg.reserved_user.binary_search_by_key(&u, |&(id, _)| id);
+            let pending = pos.map_or(0, |i| reg.reserved_user[i].1);
+            if existing + pending >= MAX_USER_THREADS {
+                return Err(Errno::EAGAIN);
+            }
+            match pos {
+                Ok(i) => reg.reserved_user[i].1 += 1,
+                Err(i) => {
+                    reg.reserved_user
+                        .try_reserve(1)
+                        .map_err(|_| Errno::ENOMEM)?;
+                    reg.reserved_user.insert(i, (u, 1));
+                }
+            }
+        }
         reg.reserved += 1;
-        Ok(ThreadSlot { active: true })
+        Ok(ThreadSlot { uid, active: true })
     }
 
     fn commit(mut self, t: Thread, mut id: ReservedId) -> Arc<Thread> {
@@ -332,7 +380,7 @@ impl ThreadSlot {
         let t = Arc::new(t);
         let mut reg = THREADS.lock();
         self.active = false;
-        reg.reserved -= 1;
+        reg.unreserve(self.uid);
         id.active = false;
         if let Ok(i) = reg.reserved_ids.binary_search(&id.id) {
             reg.reserved_ids.remove(i);
@@ -346,7 +394,7 @@ impl ThreadSlot {
 impl Drop for ThreadSlot {
     fn drop(&mut self) {
         if self.active {
-            THREADS.lock().reserved -= 1;
+            THREADS.lock().unreserve(self.uid);
         }
     }
 }
@@ -413,7 +461,7 @@ pub fn new_user(
     tls: u64,
     nice: i32,
 ) -> Result<Arc<Thread>> {
-    let slot = ThreadSlot::reserve(MAX_THREADS)?;
+    let slot = ThreadSlot::reserve_for(Some(process.identity().real_uid), MAX_THREADS)?;
     let user = Box::new(UserPart {
         process,
         fp: UnsafeCell::new(FpState::ZERO),

@@ -48,6 +48,54 @@ impl SharedMemory {
     pub fn len(&self) -> usize {
         self.len
     }
+
+    pub fn read_at(&self, offset: usize, dst: &mut [u8]) -> usize {
+        if offset >= self.len {
+            return 0;
+        }
+        let n = dst.len().min(self.len - offset);
+        let mut done = 0;
+        while done < n {
+            let at = offset + done;
+            let page = self.pages[at / PAGE_SIZE];
+            let off = at % PAGE_SIZE;
+            let take = (PAGE_SIZE - off).min(n - done);
+            // SAFETY: `page` is owned by this SharedMemory for the duration of `&self`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (phys_to_virt(page) + off) as *const u8,
+                    dst.as_mut_ptr().add(done),
+                    take,
+                );
+            }
+            done += take;
+        }
+        n
+    }
+
+    pub fn write_at(&self, offset: usize, src: &[u8]) -> usize {
+        if offset >= self.len {
+            return 0;
+        }
+        let n = src.len().min(self.len - offset);
+        let mut done = 0;
+        while done < n {
+            let at = offset + done;
+            let page = self.pages[at / PAGE_SIZE];
+            let off = at % PAGE_SIZE;
+            let take = (PAGE_SIZE - off).min(n - done);
+            // SAFETY: `page` is owned by this SharedMemory for the duration of `&self`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(done),
+                    (phys_to_virt(page) + off) as *mut u8,
+                    take,
+                );
+            }
+            done += take;
+        }
+        n
+    }
 }
 
 impl Drop for SharedMemory {
@@ -128,6 +176,14 @@ struct Inner {
     owned: usize,
     /// Pages of shared memory in areas.
     shared: usize,
+    /// Real user id charged for areas in this address space (0 is uncapped).
+    owner_uid: u32,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        release_user_areas(self.owner_uid, self.areas.len());
+    }
 }
 
 pub struct AddressSpace {
@@ -152,7 +208,37 @@ const VISITS: usize = 512;
 /// Large areas get this many pages at once when one of them is touched.
 const FAULT_AROUND: usize = 16;
 /// Every area costs memory of the kernel.
-const MAX_AREAS: usize = 16 << 10;
+const MAX_AREAS: usize = 4096;
+/// Total mapped areas one non-root user may hold across all processes.
+const MAX_USER_AREAS: usize = 8192;
+
+static USER_AREAS: SpinLock<BTreeMap<u32, usize>> = SpinLock::new(BTreeMap::new());
+
+fn reserve_user_areas(uid: u32, count: usize) -> Result<()> {
+    if uid == 0 || count == 0 {
+        return Ok(());
+    }
+    let mut map = USER_AREAS.lock();
+    let cur = map.get(&uid).copied().unwrap_or(0);
+    if cur.saturating_add(count) > MAX_USER_AREAS {
+        return Err(Errno::ENOMEM);
+    }
+    map.insert(uid, cur + count);
+    Ok(())
+}
+
+fn release_user_areas(uid: u32, count: usize) {
+    if uid == 0 || count == 0 {
+        return;
+    }
+    let mut map = USER_AREAS.lock();
+    if let Some(cur) = map.get_mut(&uid) {
+        *cur = cur.saturating_sub(count);
+        if *cur == 0 {
+            map.remove(&uid);
+        }
+    }
+}
 
 /// A page for an area with these rights.
 fn new_page(prot: Prot) -> Option<u64> {
@@ -231,8 +317,11 @@ impl Inner {
     /// Splits areas so that the range starts and ends at area boundaries.
     fn split_range(&mut self, start: usize, end: usize) -> Result<()> {
         let more = self.cuts(start) as usize + self.cuts(end) as usize;
-        if more > 0 && self.areas.len() + more > MAX_AREAS {
-            return Err(Errno::ENOMEM);
+        if more > 0 {
+            if self.areas.len() + more > MAX_AREAS {
+                return Err(Errno::ENOMEM);
+            }
+            reserve_user_areas(self.owner_uid, more)?;
         }
         self.split(start);
         self.split(end);
@@ -297,6 +386,10 @@ fn check_range(start: usize, len: usize) -> Result<usize> {
 
 impl AddressSpace {
     pub fn new() -> Result<Arc<AddressSpace>> {
+        Self::new_for(0)
+    }
+
+    pub fn new_for(owner_uid: u32) -> Result<Arc<AddressSpace>> {
         let table = UserTable::new().ok_or(Errno::ENOMEM)?;
         Ok(Arc::new(AddressSpace {
             ttbr: table.ttbr(),
@@ -306,6 +399,7 @@ impl AddressSpace {
                 areas: BTreeMap::new(),
                 owned: 0,
                 shared: 0,
+                owner_uid,
             }),
         }))
     }
@@ -405,6 +499,7 @@ impl AddressSpace {
             if s.areas.len() >= MAX_AREAS {
                 return Err(Errno::ENOMEM);
             }
+            reserve_user_areas(s.owner_uid, 1)?;
             let area = Area {
                 end: start + len,
                 prot,
@@ -474,8 +569,11 @@ impl AddressSpace {
             let gone = {
                 let mut s = self.inner.lock();
                 let gone = s.areas.remove(&at);
-                if matches!(&gone, Some(a) if matches!(a.backing, Backing::Shared(_))) {
-                    s.shared -= (stop - at) / PAGE_SIZE;
+                if let Some(a) = &gone {
+                    release_user_areas(s.owner_uid, 1);
+                    if matches!(a.backing, Backing::Shared(_)) {
+                        s.shared -= (stop - at) / PAGE_SIZE;
+                    }
                 }
                 gone
             };
@@ -537,7 +635,7 @@ impl AddressSpace {
         let mut count = 0;
         let mut va = start;
         {
-            let s = self.inner.lock();
+            let mut s = self.inner.lock();
             for _ in 0..VISITS {
                 if va >= end || count == BATCH {
                     break;
@@ -552,9 +650,20 @@ impl AddressSpace {
                 }
                 va += PAGE_SIZE;
             }
-            if prot.is_some_and(|p| p.exec) {
-                // Before anybody may run what is in the pages. This takes long, so not under the lock.
-                let pages = found.map(|va| s.table.lookup(va).map(|m| m.phys));
+            if prot.is_some_and(|p| p.exec) && count > 0 {
+                // Strip WRITE and flush TLBs across cores before syncing icache so no sibling
+                // thread can modify the pages concurrently with cache maintenance.
+                let ro = Some(Prot {
+                    write: false,
+                    exec: false,
+                });
+                let mut pages = [None; BATCH];
+                for i in 0..count {
+                    let page_va = found[i];
+                    pages[i] = s.table.lookup(page_va).map(|m| m.phys);
+                    s.table.protect(page_va, ro);
+                }
+                s.table.flush();
                 drop(s);
                 for phys in pages[..count].iter().flatten() {
                     sync_icache(phys_to_virt(*phys), PAGE_SIZE);

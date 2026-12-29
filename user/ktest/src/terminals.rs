@@ -565,3 +565,45 @@ pub fn winsize_bg_child() -> i32 {
     let _ = term::set_size(&tty, ws);
     0
 }
+
+/// Verifies a session holding a controlling PTY does not pin the slave open after all slave FDs close.
+pub fn pty_eof() -> Check {
+    let pty = ok!(Pty::open());
+    let mut child = ok!(leader(&pty, "child-pty-eof"));
+    let Pty { mut master, slave } = pty;
+    drop(slave);
+
+    // Child closes all slave FDs immediately and sleeps briefly before exiting; master must see EOF
+    // promptly while the child (and its session) are still alive.
+    let start = Instant::now();
+    let mut buf = [0u8; 16];
+    let res = master.read(&mut buf);
+    let elapsed_ms = start.elapsed().as_millis();
+    let mut pfd = [pollfd(&master, POLLIN)];
+    let _ = poll::poll(&mut pfd, Some(Duration::ZERO));
+    let st = ok!(child.wait());
+    check!(st.success(), "child-pty-eof failed: {st:?}");
+    check!(
+        matches!(res, Ok(0) | Err(Errno::EIO)),
+        "expected EOF or EIO on master after slave close, got {res:?}"
+    );
+    check!(
+        pfd[0].revents & POLLHUP != 0,
+        "expected POLLHUP on master, revents={:#x}",
+        pfd[0].revents
+    );
+    check!(
+        elapsed_ms < 450,
+        "master waited {elapsed_ms} ms for child exit; Session pinned TerminalEnd open!"
+    );
+    Ok(())
+}
+
+pub fn pty_eof_child() -> i32 {
+    // Close inherited slave FDs 0, 1, 2 while keeping this session alive for 600 ms.
+    let _ = call(nr::CLOSE, [0, 0, 0, 0, 0, 0]);
+    let _ = call(nr::CLOSE, [1, 0, 0, 0, 0, 0]);
+    let _ = call(nr::CLOSE, [2, 0, 0, 0, 0, 0]);
+    fe_ulib::thread::sleep(fe_ulib::time::Duration::from_millis(600));
+    0
+}

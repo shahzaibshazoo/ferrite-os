@@ -60,7 +60,10 @@ fn watch() {
             Ok(n) => n,
             Err(e) => {
                 error!("sd: {}", e.message());
-                return;
+                let old = CARD.lock().take();
+                drop(old);
+                sched::sleep_ns(3_000_000_000);
+                continue;
             }
         };
         while card.poll() {
