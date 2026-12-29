@@ -1,0 +1,502 @@
+//! Background worker thread for non-blocking system inspection, storage scans,
+//! service log retrieval, custom wallpaper decoding, and privileged `sudo` helper calls.
+
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::time::Duration;
+use fe_display::{Appearance, Connection, Request};
+use fe_image::{Image, Limits};
+use fe_ui::Proxy;
+use fe_ulib::fs;
+use fe_ulib::io::{Read, Write};
+use fe_ulib::poll;
+use fe_ulib::process::{Command, Stdio};
+use fe_ulib::sync::{Condvar, Mutex};
+use fe_ulib::term::Pty;
+use fe_ulib::thread::{self, JoinHandle};
+use fe_ulib::time::Instant;
+
+use crate::system::{
+    AboutSnapshot, DateTimeSnapshot, NetworkConfigState, RemoteAccessSnapshot, ServiceEntry,
+    StorageMount, StorageUsageItem, SystemEnv, UserEntry, load_about, load_datetime, load_network,
+    load_remote_access, load_service_log, load_services, load_storage_mounts, load_users,
+    scan_storage_breakdown,
+};
+
+/// Maximum file size (32 MiB) accepted when decoding a custom wallpaper thumbnail.
+const MAX_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
+/// Dedicated stack size for the worker thread (enough for image decoding and PTY I/O).
+const WORKER_STACK_BYTES: usize = 256 * 1024;
+
+/// Work submitted from the UI thread to the background worker.
+#[derive(Debug)]
+pub enum WorkerTask {
+    RefreshAll,
+    ScanStorage,
+    LoadServiceLog(String),
+    LoadWallpaperPreview(String),
+    RunPrivileged {
+        key: String,
+        value: String,
+        sudo_password: Vec<u8>,
+        secret_stdin: Option<Vec<u8>>,
+    },
+    BroadcastAppearance(Appearance),
+    BroadcastKeyboardLayout(String),
+}
+
+impl WorkerTask {
+    fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            WorkerTask::RunPrivileged { .. }
+                | WorkerTask::BroadcastAppearance(_)
+                | WorkerTask::BroadcastKeyboardLayout(_)
+        )
+    }
+
+    fn zero_secrets(&mut self) {
+        if let WorkerTask::RunPrivileged {
+            sudo_password,
+            secret_stdin,
+            ..
+        } = self
+        {
+            sudo_password.fill(0);
+            if let Some(sec) = secret_stdin.as_mut() {
+                sec.fill(0);
+            }
+        }
+    }
+
+    fn unavailable_outcome(mut self) -> WorkerOutcome {
+        self.zero_secrets();
+        match self {
+            WorkerTask::RefreshAll => WorkerOutcome::WorkerUnavailable(String::from(
+                "Background worker could not start; system refresh unavailable.",
+            )),
+            WorkerTask::ScanStorage => WorkerOutcome::WorkerUnavailable(String::from(
+                "Background worker could not start; storage scan unavailable.",
+            )),
+            WorkerTask::LoadServiceLog(service) => WorkerOutcome::ServiceLog {
+                service,
+                result: Err(String::from("Background worker thread is unavailable.")),
+            },
+            WorkerTask::LoadWallpaperPreview(path) => WorkerOutcome::WallpaperPreview {
+                path,
+                result: Err(String::from("Background worker thread is unavailable.")),
+            },
+            WorkerTask::RunPrivileged { key, .. } => WorkerOutcome::PrivilegedDone {
+                key,
+                result: Err(String::from(
+                    "Background worker thread is unavailable; could not run administrator helper.",
+                )),
+            },
+            WorkerTask::BroadcastAppearance(_) => WorkerOutcome::AppearanceSent(Err(String::from(
+                "Background worker thread is unavailable.",
+            ))),
+            WorkerTask::BroadcastKeyboardLayout(_) => WorkerOutcome::KeyboardLayoutSent(Err(
+                String::from("Background worker thread is unavailable."),
+            )),
+        }
+    }
+}
+
+/// Complete snapshot produced by `RefreshAll`.
+#[derive(Clone, Debug)]
+pub struct FullRefresh {
+    pub network: NetworkConfigState,
+    pub remote: RemoteAccessSnapshot,
+    pub users: Result<Vec<UserEntry>, String>,
+    pub datetime: DateTimeSnapshot,
+    pub mounts: Vec<StorageMount>,
+    pub services: Vec<ServiceEntry>,
+    pub services_error: Option<String>,
+    pub about: AboutSnapshot,
+}
+
+/// Result delivered back to the UI thread.
+#[derive(Debug)]
+pub enum WorkerOutcome {
+    Refreshed(Box<FullRefresh>),
+    StorageScanned(Vec<StorageUsageItem>),
+    ServiceLog {
+        service: String,
+        result: Result<String, String>,
+    },
+    WallpaperPreview {
+        path: String,
+        result: Result<Image, String>,
+    },
+    PrivilegedDone {
+        key: String,
+        result: Result<String, String>,
+    },
+    AppearanceSent(Result<(), String>),
+    KeyboardLayoutSent(Result<(), String>),
+    WorkerUnavailable(String),
+}
+
+struct SharedState {
+    tasks: VecDeque<WorkerTask>,
+    outcomes: VecDeque<WorkerOutcome>,
+    busy: bool,
+    shutdown: bool,
+}
+
+/// Non-blocking background worker owned by `SettingsApp`.
+pub struct SettingsWorker {
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+    proxy: Option<Proxy>,
+}
+
+impl SettingsWorker {
+    /// Spawns the background worker thread with a bounded stack.
+    pub fn spawn(env: SystemEnv, proxy: Option<Proxy>) -> SettingsWorker {
+        let shared = Arc::new((
+            Mutex::new(SharedState {
+                tasks: VecDeque::new(),
+                outcomes: VecDeque::new(),
+                busy: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared_bg = Arc::clone(&shared);
+        let proxy_bg = proxy.clone();
+        let handle = thread::Builder::new()
+            .name(String::from("settings-worker"))
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || worker_loop(env, proxy_bg, shared_bg))
+            .ok();
+        SettingsWorker {
+            shared,
+            handle,
+            proxy,
+        }
+    }
+
+    /// Enqueues a background task without blocking.
+    ///
+    /// If the worker thread failed to spawn, records an immediate failure outcome
+    /// instead of leaving `is_busy()` permanently true.
+    pub fn enqueue(&self, task: WorkerTask) {
+        let mut g = match self.shared.0.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if self.handle.is_none() {
+            g.outcomes.push_back(task.unavailable_outcome());
+            g.busy = false;
+            drop(g);
+            if let Some(p) = &self.proxy {
+                p.wake();
+            }
+            return;
+        }
+        g.tasks.push_back(task);
+        g.busy = true;
+        self.shared.1.notify_one();
+    }
+
+    /// Drains all completed outcomes since the last frame.
+    pub fn drain_outcomes(&self) -> Vec<WorkerOutcome> {
+        let mut g = match self.shared.0.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.outcomes.drain(..).collect()
+    }
+
+    /// True while a background task is queued or executing.
+    pub fn is_busy(&self) -> bool {
+        let g = match self.shared.0.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.busy || !g.tasks.is_empty()
+    }
+}
+
+impl Drop for SettingsWorker {
+    fn drop(&mut self) {
+        {
+            let mut g = match self.shared.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            // Drop read-only pending tasks on exit, but let already-queued
+            // privileged mutations and appearance broadcasts finish cleanly.
+            g.tasks.retain(|t| t.is_mutating());
+            g.shutdown = true;
+            self.shared.1.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn worker_loop(env: SystemEnv, proxy: Option<Proxy>, shared: Arc<(Mutex<SharedState>, Condvar)>) {
+    loop {
+        let task = {
+            let mut g = match shared.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            loop {
+                if let Some(t) = g.tasks.pop_front() {
+                    break t;
+                }
+                g.busy = false;
+                if g.shutdown {
+                    return;
+                }
+                g = match shared.1.wait(g) {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+            }
+        };
+
+        let outcome = match task {
+            WorkerTask::RefreshAll => {
+                let network = load_network(&env);
+                let (services, services_error) = load_services(&env);
+                let remote = load_remote_access(&env, &network, &services);
+                let users = load_users(&env);
+                let datetime = load_datetime(&env);
+                let mounts = load_storage_mounts(&env);
+                let about = load_about(&env);
+                WorkerOutcome::Refreshed(Box::new(FullRefresh {
+                    network,
+                    remote,
+                    users,
+                    datetime,
+                    mounts,
+                    services,
+                    services_error,
+                    about,
+                }))
+            }
+            WorkerTask::ScanStorage => WorkerOutcome::StorageScanned(scan_storage_breakdown(&env)),
+            WorkerTask::LoadServiceLog(service) => {
+                let result = load_service_log(&env, &service);
+                WorkerOutcome::ServiceLog { service, result }
+            }
+            WorkerTask::LoadWallpaperPreview(path) => {
+                let result = decode_wallpaper_thumb(&path);
+                WorkerOutcome::WallpaperPreview { path, result }
+            }
+            WorkerTask::RunPrivileged {
+                key,
+                value,
+                mut sudo_password,
+                mut secret_stdin,
+            } => {
+                let result = run_sudo_apply(&key, &value, &sudo_password, secret_stdin.as_deref());
+                sudo_password.fill(0);
+                if let Some(sec) = &mut secret_stdin {
+                    sec.fill(0);
+                }
+                WorkerOutcome::PrivilegedDone { key, result }
+            }
+            WorkerTask::BroadcastAppearance(app) => {
+                WorkerOutcome::AppearanceSent(send_display_request(Request::SetAppearance(app)))
+            }
+            WorkerTask::BroadcastKeyboardLayout(name) => WorkerOutcome::KeyboardLayoutSent(
+                send_display_request(Request::SetKeyboardLayout { name }),
+            ),
+        };
+
+        {
+            let mut g = match shared.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            g.outcomes.push_back(outcome);
+            if g.tasks.is_empty() {
+                g.busy = false;
+            }
+        }
+        if let Some(p) = &proxy {
+            p.wake();
+        }
+    }
+}
+
+/// Connects briefly to the active compositor and sends one privileged shell request.
+pub fn send_display_request(req: Request) -> Result<(), String> {
+    let mut conn = Connection::connect("org.ferrite.settings")
+        .map_err(|e| format!("Display server unavailable ({e})."))?;
+    conn.send(&req)
+        .map_err(|e| format!("Could not send update to display server ({e})."))
+}
+
+/// Reads a regular file up to `limit` bytes without risking OOM on special files.
+fn read_regular_file_bounded(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let meta =
+        fs::metadata(path).map_err(|e| format!("Could not inspect wallpaper '{path}': {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("'{path}' is not a regular image file."));
+    }
+    if meta.len() > limit as u64 {
+        return Err(format!(
+            "Wallpaper '{path}' is larger than {} MiB.",
+            limit / (1024 * 1024)
+        ));
+    }
+    let mut file =
+        fs::File::open(path).map_err(|e| format!("Could not open wallpaper '{path}': {e}"))?;
+    let mut out = Vec::with_capacity((meta.len() as usize).min(limit));
+    let mut chunk = [0u8; 16384];
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("Could not read wallpaper '{path}': {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > limit {
+            return Err(format!(
+                "Wallpaper '{path}' exceeds the {} MiB limit.",
+                limit / (1024 * 1024)
+            ));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
+}
+
+/// Decodes a user-chosen wallpaper picture into a crisp thumbnail (144x84).
+pub fn decode_wallpaper_thumb(path: &str) -> Result<Image, String> {
+    let raw = read_regular_file_bounded(path, MAX_WALLPAPER_BYTES)?;
+    let limits = Limits {
+        max_width: 8192,
+        max_height: 8192,
+        max_pixels: 32 * 1024 * 1024,
+        max_frames: 1,
+        max_memory: 128 * 1024 * 1024,
+    };
+    let decoded = fe_image::decode(&raw, &limits)
+        .map_err(|e| format!("Could not decode wallpaper image: {e}"))?;
+    scale_nearest(&decoded.image, 144, 84)
+}
+
+fn scale_nearest(src: &Image, dst_w: u32, dst_h: u32) -> Result<Image, String> {
+    let sw = src.width.max(1);
+    let sh = src.height.max(1);
+    let mut dst = Image::new(dst_w, dst_h)
+        .map_err(|e| format!("Could not allocate wallpaper thumbnail: {e}"))?;
+    let src_px = &src.pixels;
+    let dst_px = &mut dst.pixels;
+    for y in 0..dst_h {
+        let sy = ((y as u64 * sh as u64) / dst_h as u64).min(sh as u64 - 1) as usize;
+        for x in 0..dst_w {
+            let sx = ((x as u64 * sw as u64) / dst_w as u64).min(sw as u64 - 1) as usize;
+            dst_px[(y * dst_w + x) as usize] = src_px[sy * sw as usize + sx];
+        }
+    }
+    Ok(dst)
+}
+
+/// Runs `sudo settings --apply KEY VALUE` inside a PTY so `sudo` can read the password
+/// safely without printing it to logs or passing it on the command line.
+fn run_sudo_apply(
+    key: &str,
+    value: &str,
+    sudo_password: &[u8],
+    secret_stdin: Option<&[u8]>,
+) -> Result<String, String> {
+    let self_bin = fe_ulib::env::args()
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| String::from("/usr/bin/settings"));
+
+    let mut pty = Pty::open()
+        .map_err(|e| format!("Could not open terminal for administrator helper ({e})."))?;
+    let slave_in = pty
+        .slave
+        .try_clone()
+        .map_err(|e| format!("Could not clone helper terminal stdin ({e})."))?;
+    let slave_out = pty
+        .slave
+        .try_clone()
+        .map_err(|e| format!("Could not clone helper terminal stdout ({e})."))?;
+    let slave_err = pty.slave;
+
+    let mut cmd = Command::new("sudo");
+    cmd.arg("--")
+        .arg(&self_bin)
+        .arg("--apply")
+        .arg(key)
+        .arg(value)
+        .stdin(Stdio::from(slave_in))
+        .stdout(Stdio::from(slave_out))
+        .stderr(Stdio::from(slave_err))
+        .new_session()
+        .controlling_terminal(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not launch sudo helper ({e})."))?;
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut output = Vec::new();
+    let mut buf = [0u8; 1024];
+    let mut sent_sudo_pw = false;
+    let mut sent_secret = secret_stdin.is_none();
+
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            while let Ok(true) = poll::wait_readable(&pty.master, Some(Duration::from_millis(20))) {
+                match pty.master.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => output.extend_from_slice(&buf[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&output).trim().to_string();
+            if status.success() {
+                let last_line = text.lines().last().unwrap_or("Setting updated.").trim();
+                return Ok(last_line.to_string());
+            }
+            let err_line = text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty() && !l.contains("[sudo] password"))
+                .unwrap_or("Administrator authentication failed or helper rejected the value.");
+            return Err(err_line.trim().to_string());
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(String::from("Timed out waiting for administrator helper."));
+        }
+
+        if let Ok(true) = poll::wait_readable(&pty.master, Some(Duration::from_millis(50)))
+            && let Ok(n) = pty.master.read(&mut buf)
+            && n > 0
+        {
+            output.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&output);
+            if !sent_sudo_pw && text.contains("password for") {
+                let _ = pty.master.write_all(sudo_password);
+                let _ = pty.master.write_all(b"\n");
+                sent_sudo_pw = true;
+            } else if !sent_secret
+                && text.contains("FERRITE_SECRET_PROMPT")
+                && let Some(sec) = secret_stdin
+            {
+                let _ = pty.master.write_all(sec);
+                let _ = pty.master.write_all(b"\n");
+                sent_secret = true;
+            }
+        }
+    }
+}
