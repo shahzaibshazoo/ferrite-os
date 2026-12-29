@@ -6,6 +6,9 @@ publish = false
 description = "File manager"
 
 [dependencies]
+fe-abi = { workspace = true }
+fe-display = { workspace = true }
+fe-image = { workspace = true }
 fe-util = { workspace = true }
 fe-ulib = { workspace = true }
 fe-ui = { workspace = true }
