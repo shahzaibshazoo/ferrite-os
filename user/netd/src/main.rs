@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 
 mod config;
+mod dhcp;
 mod iface;
 mod sys_if;
 
