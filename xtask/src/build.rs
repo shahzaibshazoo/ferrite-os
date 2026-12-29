@@ -57,7 +57,7 @@ pub const FALLBACK_ACCOUNTS_APPLETS: &[&str] = &[
 ];
 
 /// Multi-call user binaries whose applet symlinks are installed in `/bin`.
-const MULTICALL_BINARIES: &[&str] = &["coreutils", "sysutils", "accounts"];
+const MULTICALL_BINARIES: &[&str] = &["coreutils", "sysutils", "accounts", "pinctl"];
 
 /// Parsed options for `cargo xtask build`.
 #[derive(Clone, Debug, PartialEq, Eq)]

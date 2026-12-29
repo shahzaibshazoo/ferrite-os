@@ -1,0 +1,10 @@
+[package]
+name = "fe-pins"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Userspace Raspberry Pi 40-pin header, GPIO, I2C, SPI, PWM, and serial library"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-ulib = { workspace = true }

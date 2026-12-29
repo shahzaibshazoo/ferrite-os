@@ -1,0 +1,11 @@
+[package]
+name = "pinctl"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Hardware pin and bus CLI tools (gpio, i2c, spi, pwm)"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-pins = { workspace = true }
+fe-ulib = { workspace = true }

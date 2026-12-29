@@ -20,6 +20,7 @@ fe-genet = { path = "crates/fe-genet" }
 fe-gfx = { path = "crates/fe-gfx" }
 fe-net = { path = "crates/fe-net" }
 fe-pcie = { path = "crates/fe-pcie" }
+fe-pins = { path = "crates/fe-pins" }
 fe-sd = { path = "crates/fe-sd" }
 fe-ssh = { path = "crates/fe-ssh" }
 fe-term = { path = "crates/fe-term" }
