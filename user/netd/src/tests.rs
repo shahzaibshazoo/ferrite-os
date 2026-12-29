@@ -7,6 +7,7 @@
 
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
+use fe_ulib::Errno;
 use fe_ulib::abi::net::{
     NETIF_DHCP, NETIF_LINK, NETIF_LOOPBACK, NETIF_UP, SOCK_STREAM, SockAddr, SocketInfo, TcpState,
 };
@@ -1033,4 +1034,335 @@ fn reconcile_runtime_opens_and_closes_sntp_socket_and_updates_control_limits() {
     cfg.ntp.enabled = false;
     reconcile_runtime(&mut sockets, Some(&mut ctrl), &cfg, Default::default());
     assert!(sockets.sntp.is_none());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dhcp_server_packet_opt_ntp(
+    xid: u32,
+    mac: [u8; 6],
+    msg_type: MessageType,
+    yiaddr: Ipv4Addr,
+    server_id: Ipv4Addr,
+    lease_secs: u32,
+    dns: Ipv4Addr,
+    ntp: Option<Ipv4Addr>,
+) -> Vec<u8> {
+    let mut p = vec![0u8; 240];
+    p[0] = 2; // BOOTREPLY
+    p[1] = 1; // Ethernet
+    p[2] = 6; // HLEN
+    p[4..8].copy_from_slice(&xid.to_be_bytes());
+    p[16..20].copy_from_slice(&yiaddr.octets());
+    p[28..34].copy_from_slice(&mac);
+    p[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    p.extend_from_slice(&[53, 1, msg_type as u8]);
+    p.push(54);
+    p.push(4);
+    p.extend_from_slice(&server_id.octets());
+    p.extend_from_slice(&[1, 4, 255, 255, 255, 0]);
+    p.push(3);
+    p.push(4);
+    p.extend_from_slice(&server_id.octets());
+    p.push(6);
+    p.push(4);
+    p.extend_from_slice(&dns.octets());
+    if let Some(ntp_ip) = ntp {
+        p.push(42);
+        p.push(4);
+        p.extend_from_slice(&ntp_ip.octets());
+    }
+    p.push(51);
+    p.push(4);
+    p.extend_from_slice(&lease_secs.to_be_bytes());
+    p.push(255);
+    p
+}
+
+#[test]
+fn failed_set_static_set_auto_and_reload_preserve_active_dhcp_state() {
+    let mut cfg = NetdConfig::default();
+    cfg.network.mode = AddressMode::DhcpUserspace;
+    cfg.ntp.enabled = true;
+    cfg.ntp.servers = Vec::new();
+    cfg.mdns.enabled = false;
+
+    let mut sys = MockSystem::default();
+    let mac = [0x02, 0xFE, 0x00, 0x01, 0x03, 0x10];
+    sys.ifaces.push(MockSystem::make_iface(
+        "eth0",
+        mac,
+        Ipv4Addr::UNSPECIFIED,
+        0,
+        Ipv4Addr::UNSPECIFIED,
+        [[0; 4]; 2],
+        NETIF_UP | NETIF_LINK,
+    ));
+
+    let mut daemon = NetdCore::new(sys, cfg, String::from("/etc/ferrite.conf"), false);
+    let out = daemon.startup();
+    assert_eq!(out.dhcp.len(), 1);
+    let xid = u32::from_be_bytes(out.dhcp[0].1[4..8].try_into().unwrap());
+    let lease_ip = Ipv4Addr::new(192, 0, 2, 61);
+    let dhcp_srv = Ipv4Addr::new(192, 0, 2, 1);
+    let dhcp_ntp = Ipv4Addr::new(192, 0, 2, 123);
+
+    let offer = build_dhcp_server_packet(
+        xid,
+        mac,
+        MessageType::Offer,
+        lease_ip,
+        dhcp_srv,
+        120,
+        dhcp_srv,
+        dhcp_ntp,
+    );
+    let _ = daemon.handle_dhcp_packet(&offer);
+    let ack = build_dhcp_server_packet(
+        xid,
+        mac,
+        MessageType::Ack,
+        lease_ip,
+        dhcp_srv,
+        120,
+        dhcp_srv,
+        dhcp_ntp,
+    );
+    let _ = daemon.handle_dhcp_packet(&ack);
+
+    daemon.sys_mut().ifaces[0].ip = lease_ip.octets();
+    daemon.sys_mut().ifaces[0].prefix = 24;
+    daemon.sys_mut().advance_secs(2);
+    let _ = daemon.tick();
+    assert_eq!(daemon.dhcp().state(), DhcpState::Bound);
+    assert!(daemon.dhcp().lease().is_some());
+
+    // Simulate kernel configure failure (e.g. EIO) for SetStatic, SetAuto, and reload_config.
+    daemon.sys_mut().configure_err = Some(Errno::EIO);
+
+    // 1. Failed SetStatic must preserve active DHCP lease, state, and DHCP NTP server.
+    let (reply, static_out) = daemon.handle_control_command(
+        0,
+        "set-static eth0 192.0.2.88/24 via 192.0.2.1
+",
+    );
+    assert!(
+        reply.starts_with("error "),
+        "expected error on failed set-static, got {reply}"
+    );
+    assert!(
+        static_out.dhcp.is_empty(),
+        "failed set-static must not emit DHCPRELEASE"
+    );
+    assert_eq!(daemon.config().network.mode, AddressMode::DhcpUserspace);
+    assert_eq!(daemon.dhcp().state(), DhcpState::Bound);
+    assert!(daemon.dhcp().lease().is_some());
+    let (_, sync_after_static) = daemon.handle_control_command(
+        0,
+        "sync-now
+",
+    );
+    assert!(
+        sync_after_static
+            .sntp
+            .iter()
+            .any(|s| *s.dest.ip() == dhcp_ntp),
+        "failed set-static must preserve DHCP NTP servers"
+    );
+
+    // 2. Failed SetAuto must preserve active DHCP lease, state, and DHCP NTP server.
+    let (reply, auto_out) = daemon.handle_control_command(
+        0,
+        "set-auto eth0
+",
+    );
+    assert!(
+        reply.starts_with("error "),
+        "expected error on failed set-auto, got {reply}"
+    );
+    assert!(
+        auto_out.dhcp.is_empty(),
+        "failed set-auto must not emit DHCPRELEASE"
+    );
+    assert_eq!(daemon.config().network.mode, AddressMode::DhcpUserspace);
+    assert_eq!(daemon.dhcp().state(), DhcpState::Bound);
+    assert!(daemon.dhcp().lease().is_some());
+    let (_, sync_after_auto) = daemon.handle_control_command(
+        0,
+        "sync-now
+",
+    );
+    assert!(
+        sync_after_auto
+            .sntp
+            .iter()
+            .any(|s| *s.dest.ip() == dhcp_ntp),
+        "failed set-auto must preserve DHCP NTP servers"
+    );
+
+    // 3. Failed reload_config leaving DhcpUserspace must preserve active DHCP lease and NTP server.
+    daemon.sys_mut().files.insert(
+        String::from("/etc/ferrite.conf"),
+        b"[network]
+interface = eth0
+mode = static
+address = 192.0.2.99/24
+[ntp]
+enabled = true
+servers =
+[mdns]
+enabled = false
+"
+        .to_vec(),
+    );
+    assert!(
+        daemon.reload_config().is_err(),
+        "reload_config must fail when kernel configure returns EIO"
+    );
+    assert_eq!(daemon.config().network.mode, AddressMode::DhcpUserspace);
+    assert_eq!(daemon.dhcp().state(), DhcpState::Bound);
+    assert!(daemon.dhcp().lease().is_some());
+    let (_, sync_after_reload) = daemon.handle_control_command(
+        0,
+        "sync-now
+",
+    );
+    assert!(
+        sync_after_reload
+            .sntp
+            .iter()
+            .any(|s| *s.dest.ip() == dhcp_ntp),
+        "failed reload_config must preserve DHCP NTP servers"
+    );
+
+    // 4. Once configure succeeds, reload_config transitions to static, emits DHCPRELEASE,
+    //    clears DHCP NTP servers, and leaves the newly installed static config intact.
+    daemon.sys_mut().configure_err = None;
+    let ok_out = daemon
+        .reload_config()
+        .expect("reload_config should succeed once configure_err is cleared");
+    assert!(
+        ok_out.dhcp.iter().any(|(dest, _)| *dest.ip() == dhcp_srv),
+        "successful reload leaving DhcpUserspace must emit DHCPRELEASE"
+    );
+    assert_eq!(daemon.config().network.mode, AddressMode::Static);
+    assert_eq!(daemon.dhcp().state(), DhcpState::LinkDown);
+    assert!(daemon.dhcp().lease().is_none());
+    let last_cfg = daemon
+        .sys()
+        .configured
+        .last()
+        .expect("static NetConfig applied");
+    assert_eq!(
+        last_cfg.mode, 1,
+        "DHCP teardown on reload to static must not clobber newly applied static NetConfig"
+    );
+    assert_eq!(last_cfg.ip, [192, 0, 2, 99]);
+    let (_, sync_final) = daemon.handle_control_command(
+        0,
+        "sync-now
+",
+    );
+    assert!(
+        sync_final.sntp.is_empty(),
+        "successful reload leaving DhcpUserspace must clear DHCP NTP servers"
+    );
+}
+
+#[test]
+fn renewed_dhcp_lease_without_option42_clears_stale_dhcp_ntp_servers() {
+    let mut cfg = NetdConfig::default();
+    cfg.network.mode = AddressMode::DhcpUserspace;
+    cfg.ntp.enabled = true;
+    cfg.ntp.servers = Vec::new();
+    cfg.mdns.enabled = false;
+
+    let mut sys = MockSystem::default();
+    let mac = [0x02, 0xFE, 0x00, 0x01, 0x03, 0x20];
+    sys.ifaces.push(MockSystem::make_iface(
+        "eth0",
+        mac,
+        Ipv4Addr::UNSPECIFIED,
+        0,
+        Ipv4Addr::UNSPECIFIED,
+        [[0; 4]; 2],
+        NETIF_UP | NETIF_LINK,
+    ));
+
+    let mut daemon = NetdCore::new(sys, cfg, String::from("/etc/ferrite.conf"), false);
+    let out = daemon.startup();
+    let xid = u32::from_be_bytes(out.dhcp[0].1[4..8].try_into().unwrap());
+    let lease_ip = Ipv4Addr::new(192, 0, 2, 62);
+    let dhcp_srv = Ipv4Addr::new(192, 0, 2, 1);
+    let dhcp_ntp = Ipv4Addr::new(192, 0, 2, 123);
+
+    let offer = build_dhcp_server_packet_opt_ntp(
+        xid,
+        mac,
+        MessageType::Offer,
+        lease_ip,
+        dhcp_srv,
+        120,
+        dhcp_srv,
+        Some(dhcp_ntp),
+    );
+    let _ = daemon.handle_dhcp_packet(&offer);
+    let ack = build_dhcp_server_packet_opt_ntp(
+        xid,
+        mac,
+        MessageType::Ack,
+        lease_ip,
+        dhcp_srv,
+        120,
+        dhcp_srv,
+        Some(dhcp_ntp),
+    );
+    let _ = daemon.handle_dhcp_packet(&ack);
+
+    daemon.sys_mut().ifaces[0].ip = lease_ip.octets();
+    daemon.sys_mut().ifaces[0].prefix = 24;
+    daemon.sys_mut().advance_secs(2);
+    let _ = daemon.tick();
+    let (_, sync_before) = daemon.handle_control_command(
+        0,
+        "sync-now
+",
+    );
+    assert!(
+        sync_before.sntp.iter().any(|s| *s.dest.ip() == dhcp_ntp),
+        "initial DHCP lease Option 42 NTP server must be queried"
+    );
+
+    // Advance past T1 (60 s for a 120 s lease) to trigger renewal REQUEST.
+    daemon.sys_mut().advance_secs(65);
+    let renew_out = daemon.tick();
+    assert!(
+        !renew_out.dhcp.is_empty(),
+        "expected DHCP renewal REQUEST after T1"
+    );
+    let renew_xid = u32::from_be_bytes(renew_out.dhcp[0].1[4..8].try_into().unwrap());
+    assert_eq!(daemon.dhcp().state(), DhcpState::Renewing);
+
+    // Server renews lease WITHOUT Option 42.
+    let renew_ack = build_dhcp_server_packet_opt_ntp(
+        renew_xid,
+        mac,
+        MessageType::Ack,
+        lease_ip,
+        dhcp_srv,
+        120,
+        dhcp_srv,
+        None,
+    );
+    let _ = daemon.handle_dhcp_packet(&renew_ack);
+    assert_eq!(daemon.dhcp().state(), DhcpState::Bound);
+
+    let (_, sync_after) = daemon.handle_control_command(
+        0,
+        "sync-now
+",
+    );
+    assert!(
+        sync_after.sntp.is_empty(),
+        "renewed DHCP lease omitting Option 42 must clear stale DHCP NTP servers"
+    );
 }

@@ -36,11 +36,11 @@ Section `[network]`:
 * `dhcp`: boolean fallback (`true` or `false`) when `mode` is omitted.
 * `interface`: managed interface name (default `eth0`).
 * `address`: static IPv4 address in CIDR form (for example `192.0.2.50/24`) or bare IPv4 paired with `prefix` or `netmask`.
-* `prefix`: optional numeric CIDR prefix length (`1..=30`) when `address` omits `/prefix`.
+* `prefix`: optional numeric CIDR prefix length (`1..=32`) when `address` omits `/prefix`.
 * `netmask`: optional dotted IPv4 mask when `address` omits `/prefix`.
 * `gateway`: optional default IPv4 gateway for static mode.
 * `dns`: comma-separated or whitespace-separated list of up to 3 IPv4 nameservers. In `static` mode these are primary nameservers (falling back to interface DNS if unset); in `auto` and `dhcp-userspace` modes they are appended as fallback nameservers after kernel- or DHCP-learned DNS.
-* `search_domain`: optional DNS search domain written to `/etc/resolv.conf` (overrides DHCP option 15 when set).
+* `search` / `search_domain` / `domain`: optional DNS search domain written to `/etc/resolv.conf` (overrides DHCP option 15 when set).
 * `write_resolv_conf`: boolean controlling whether `netd` manages `/etc/resolv.conf` (default `true`).
 * `resolv_conf`: target resolver file path (default `/etc/resolv.conf`; must be an absolute path without `..` components).
 * `poll_interval` / `poll_interval_secs`: interface and service poll period in seconds (clamped to `1..=60`, default `2`).

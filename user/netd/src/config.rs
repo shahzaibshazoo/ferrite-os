@@ -373,11 +373,9 @@ impl NetdConfig {
             cfg.network.dns = dns_list;
         }
 
-        if let Some(search) = net
-            .get("search")
-            .or_else(|| net.get("domain"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some(search) = ["search", "search_domain", "domain"]
+            .into_iter()
+            .find_map(|k| net.get(k).map(str::trim).filter(|s| !s.is_empty()))
         {
             if !is_valid_domain_name(search) {
                 return Err(ConfigValidationError::new(
@@ -1052,5 +1050,43 @@ address = 192.0.2.46
         assert!(!is_safe_path("/var/lib/.."));
         assert!(is_safe_path("/etc/resolv.conf"));
         assert!(is_safe_path("/var/lib/clock..bak"));
+    }
+
+    #[test]
+    fn accepts_search_domain_alias_and_full_prefix_range() {
+        let (cfg_alias, warnings) = NetdConfig::parse(
+            "[network]
+search_domain = corp.example
+",
+        )
+        .unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(
+            cfg_alias.network.search_domain.as_deref(),
+            Some("corp.example")
+        );
+
+        let (cfg_domain, _) = NetdConfig::parse(
+            "[network]
+domain = legacy.example
+",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_domain.network.search_domain.as_deref(),
+            Some("legacy.example")
+        );
+
+        for prefix in [31u8, 32u8] {
+            let text = format!(
+                "[network]
+mode = static
+address = 192.0.2.10
+prefix = {prefix}
+"
+            );
+            let (cfg_p, _) = NetdConfig::parse(&text).unwrap();
+            assert_eq!(cfg_p.network.static_cfg.as_ref().unwrap().prefix, prefix);
+        }
     }
 }

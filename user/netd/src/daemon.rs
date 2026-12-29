@@ -256,9 +256,7 @@ impl<S: NetSystem> NetdCore<S> {
                         lease.domain_name.clone(),
                         &mut self.sys,
                     );
-                    if !lease.ntp_servers.is_empty() {
-                        self.sntp.set_dhcp_servers(lease.ntp_servers);
-                    }
+                    self.sntp.set_dhcp_servers(lease.ntp_servers);
                     let now_ns = self.sys.monotonic_ns();
                     out.mdns.extend(self.mdns.set_address_with_prefix(
                         Some(lease.ip),
@@ -343,25 +341,42 @@ impl<S: NetSystem> NetdCore<S> {
             }
         }
 
-        // Leaving userspace DHCP: emit DHCPRELEASE and clear stale lease/NTP/resolver state.
-        if old_mode == AddressMode::DhcpUserspace && new_mode != AddressMode::DhcpUserspace {
-            let rand = self.sys.random_u64();
-            if let Some((dest, payload)) = self.dhcp.build_release(rand) {
-                out.dhcp.push((dest, payload));
-                self.apply_dhcp_actions(vec![DhcpAction::ClearLease], &mut out);
-            } else {
-                let actions = self.dhcp.on_link_down();
-                self.apply_dhcp_actions(actions, &mut out);
-                self.sntp.set_dhcp_servers(Vec::new());
-            }
-        }
-
         self.ifaces.update_settings(new_cfg.network.clone());
         if let Err(err) = self.ifaces.apply_configured_mode(&mut self.sys)
             && !matches!(err, Errno::EPERM | Errno::EOPNOTSUPP)
         {
             self.ifaces.update_settings(self.config.network.clone());
             return Err(format!("failed to apply network config: {err}"));
+        }
+
+        // Leaving userspace DHCP: emit DHCPRELEASE and clear stale lease/NTP/resolver state
+        // only after the new network mode has been applied successfully.
+        if old_mode == AddressMode::DhcpUserspace && new_mode != AddressMode::DhcpUserspace {
+            let rand = self.sys.random_u64();
+            if let Some((dest, payload)) = self.dhcp.build_release(rand) {
+                out.dhcp.push((dest, payload));
+            }
+            let _ = self.dhcp.on_link_down();
+            self.sntp.set_dhcp_servers(Vec::new());
+            let _ = self
+                .ifaces
+                .set_dhcp_resolver(Vec::new(), None, &mut self.sys);
+            if new_cfg.network.interface != self.config.network.interface
+                && let Ok(cfg) = build_auto_net_config(&self.config.network.interface)
+            {
+                let _ = self.sys.configure(&cfg);
+            }
+            if new_mode == AddressMode::Static
+                && let Some(ref st) = new_cfg.network.static_cfg
+            {
+                out.mdns.extend(
+                    self.mdns
+                        .set_address_with_prefix(Some(st.ip), st.prefix, now_ns),
+                );
+            } else {
+                out.mdns
+                    .extend(self.mdns.set_address_with_prefix(None, 24, now_ns));
+            }
         }
         let _ = self.ifaces.sync_resolv_conf(&mut self.sys);
 
@@ -590,16 +605,17 @@ impl<S: NetSystem> NetdCore<S> {
                     .map_or(target_iface == self.config.network.interface, |p| {
                         p.name == target_iface
                     });
-                if is_primary && self.config.network.mode == AddressMode::DhcpUserspace {
-                    let rand = self.sys.random_u64();
-                    if let Some((dest, payload)) = self.dhcp.build_release(rand) {
-                        out.dhcp.push((dest, payload));
-                    }
-                    let _ = self.dhcp.on_link_down();
-                    self.sntp.set_dhcp_servers(Vec::new());
-                }
+                let was_dhcp_userspace = self.config.network.mode == AddressMode::DhcpUserspace;
                 match self.ifaces.set_auto(iface.as_deref(), &mut self.sys) {
                     Ok(()) => {
+                        if is_primary && was_dhcp_userspace {
+                            let rand = self.sys.random_u64();
+                            if let Some((dest, payload)) = self.dhcp.build_release(rand) {
+                                out.dhcp.push((dest, payload));
+                            }
+                            let _ = self.dhcp.on_link_down();
+                            self.sntp.set_dhcp_servers(Vec::new());
+                        }
                         self.config.network = self.ifaces.settings().clone();
                         (format_ok(&[]), out)
                     }
@@ -620,19 +636,20 @@ impl<S: NetSystem> NetdCore<S> {
                     .ifaces
                     .primary()
                     .map_or(iface == self.config.network.interface, |p| p.name == iface);
-                if is_primary && self.config.network.mode == AddressMode::DhcpUserspace {
-                    let rand = self.sys.random_u64();
-                    if let Some((dest, payload)) = self.dhcp.build_release(rand) {
-                        out.dhcp.push((dest, payload));
-                    }
-                    let _ = self.dhcp.on_link_down();
-                    self.sntp.set_dhcp_servers(Vec::new());
-                }
+                let was_dhcp_userspace = self.config.network.mode == AddressMode::DhcpUserspace;
                 match self
                     .ifaces
                     .set_static(&iface, ip, prefix, gateway, dns, &mut self.sys)
                 {
                     Ok(()) => {
+                        if is_primary && was_dhcp_userspace {
+                            let rand = self.sys.random_u64();
+                            if let Some((dest, payload)) = self.dhcp.build_release(rand) {
+                                out.dhcp.push((dest, payload));
+                            }
+                            let _ = self.dhcp.on_link_down();
+                            self.sntp.set_dhcp_servers(Vec::new());
+                        }
                         self.config.network = self.ifaces.settings().clone();
                         if is_primary {
                             out.mdns.extend(self.mdns.set_address_with_prefix(

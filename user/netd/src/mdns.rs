@@ -973,16 +973,20 @@ impl MdnsResponder {
             self.unicast_last_refill_ns = now_ns;
         } else {
             let elapsed = now_ns.saturating_sub(self.unicast_last_refill_ns);
-            let refill = (elapsed / UNICAST_REFILL_INTERVAL_NS)
-                .min(u64::from(UNICAST_BUCKET_CAPACITY)) as u32;
-            if refill > 0 {
+            let ticks = elapsed / UNICAST_REFILL_INTERVAL_NS;
+            if ticks > 0 {
+                let refill = ticks.min(u64::from(UNICAST_BUCKET_CAPACITY)) as u32;
                 self.unicast_tokens = self
                     .unicast_tokens
                     .saturating_add(refill)
                     .min(UNICAST_BUCKET_CAPACITY);
-                self.unicast_last_refill_ns = self
-                    .unicast_last_refill_ns
-                    .saturating_add(u64::from(refill).saturating_mul(UNICAST_REFILL_INTERVAL_NS));
+                if self.unicast_tokens == UNICAST_BUCKET_CAPACITY {
+                    self.unicast_last_refill_ns = now_ns;
+                } else {
+                    self.unicast_last_refill_ns = self
+                        .unicast_last_refill_ns
+                        .saturating_add(ticks.saturating_mul(UNICAST_REFILL_INTERVAL_NS));
+                }
             }
         }
         if self.unicast_tokens == 0 {
@@ -1638,5 +1642,35 @@ mod tests {
             "RFC 6762 section 8.1 cooldown must be >= 5 s (got {} ns)",
             next_due.saturating_sub(trigger_t)
         );
+    }
+
+    #[test]
+    fn unicast_token_bucket_caps_burst_after_long_idle_gap() {
+        let cfg = NetdConfig::default().mdns;
+        let mut r = MdnsResponder::new(cfg, "pi4");
+        r.set_address(Some(Ipv4Addr::new(192, 0, 2, 10)), 1_000_000_000);
+        let mut now = drive_to_running(&mut r, 1_000_000_000);
+        now += 2 * NS_PER_SEC;
+
+        let link_local_peer = SocketAddrV4::new(Ipv4Addr::new(169, 254, 1, 5), 49152);
+        let q_legacy = build_query(0x2222, "pi4.local", TYPE_A, true);
+
+        // Prime unicast_last_refill_ns with one query, then remain idle for 1 hour.
+        assert_eq!(r.handle_packet(link_local_peer, &q_legacy, now).len(), 1);
+        now += 3600 * NS_PER_SEC;
+
+        // A 40-packet burst over 39 ms must emit at most UNICAST_BUCKET_CAPACITY (20) replies.
+        let mut answered = 0usize;
+        for i in 0..40 {
+            let sends = r.handle_packet(link_local_peer, &q_legacy, now + i * 1_000_000);
+            if !sends.is_empty() {
+                answered += 1;
+            }
+        }
+        assert!(
+            answered <= 20,
+            "40-packet burst after 1-hour idle gap must emit at most 20 replies (got {answered})"
+        );
+        assert_eq!(answered, 20);
     }
 }
