@@ -161,7 +161,11 @@ impl Language {
                 return Language::Shell;
             }
         }
-        if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("<!doctype") {
+        if trimmed
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"<!doctype"))
+        {
             return Language::Html;
         }
         Language::Plain
@@ -366,12 +370,13 @@ fn scan_quoted_string(
     start: usize,
     quote: u8,
     allow_escapes: bool,
+    skip_opening: bool,
     out: &mut Vec<Token>,
 ) -> (usize, bool) {
     let b = line.as_bytes();
     let mut i = start;
     let mut seg = start;
-    if i < b.len() && b[i] == quote {
+    if skip_opening && i < b.len() && b[i] == quote {
         i += 1;
     }
     while i < b.len() {
@@ -549,14 +554,14 @@ fn lex_rust(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineState
             if q > start {
                 push_tok(out, start, q, TokenKind::String);
             }
-            let (end, _) = scan_quoted_string(line, q, b'"', true, out);
+            let (end, _) = scan_quoted_string(line, q, b'"', true, true, out);
             i = end;
             continue;
         }
         if b[i] == b'\'' {
             // Character literal vs lifetime.
             if i + 2 < b.len() && b[i + 1] == b'\\' {
-                let (end, _) = scan_quoted_string(line, i, b'\'', true, out);
+                let (end, _) = scan_quoted_string(line, i, b'\'', true, true, out);
                 i = end;
                 continue;
             }
@@ -645,7 +650,7 @@ fn lex_shell(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineStat
             return state;
         }
     } else if state.mode == MODE_DOUBLE_STRING {
-        let (end, closed) = scan_quoted_string(line, 0, b'"', true, out);
+        let (end, closed) = scan_quoted_string(line, 0, b'"', true, false, out);
         i = end;
         if !closed {
             return state;
@@ -680,7 +685,7 @@ fn lex_shell(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineStat
             continue;
         }
         if b[i] == b'"' {
-            let (end, closed) = scan_quoted_string(line, i, b'"', true, out);
+            let (end, closed) = scan_quoted_string(line, i, b'"', true, true, out);
             i = end;
             if !closed {
                 return LineState {
@@ -821,7 +826,7 @@ fn lex_c(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineState {
             continue;
         }
         if b[i] == b'"' || b[i] == b'\'' {
-            let (end, _) = scan_quoted_string(line, i, b[i], true, out);
+            let (end, _) = scan_quoted_string(line, i, b[i], true, true, out);
             i = end;
             continue;
         }
@@ -936,7 +941,7 @@ fn lex_python(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineSta
                 }
                 continue;
             }
-            let (end, _) = scan_quoted_string(line, i, q, true, out);
+            let (end, _) = scan_quoted_string(line, i, q, true, true, out);
             i = end;
             continue;
         }
@@ -994,7 +999,7 @@ fn lex_json(line: &str, out: &mut Vec<Token>) -> LineState {
         }
         if b[i] == b'"' {
             let before = out.len();
-            let (end, _) = scan_quoted_string(line, i, b'"', true, out);
+            let (end, _) = scan_quoted_string(line, i, b'"', true, true, out);
             // If followed by ':', reclassify string tokens as Variable (key).
             let mut k = end;
             while k < b.len() && b[k].is_ascii_whitespace() {
@@ -1106,7 +1111,7 @@ fn lex_toml(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineState
                 }
                 continue;
             }
-            let (end, _) = scan_quoted_string(line, i, q, q == b'"', out);
+            let (end, _) = scan_quoted_string(line, i, q, q == b'"', true, out);
             i = end;
             continue;
         }
@@ -1193,7 +1198,7 @@ fn lex_config(line: &str, out: &mut Vec<Token>) -> LineState {
             return LineState::initial();
         }
         if b[i] == b'"' || b[i] == b'\'' {
-            let (end, _) = scan_quoted_string(line, i, b[i], true, out);
+            let (end, _) = scan_quoted_string(line, i, b[i], true, true, out);
             i = end;
             continue;
         }
@@ -1349,7 +1354,7 @@ fn lex_html(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineState
                 continue;
             }
             if b[i] == b'"' || b[i] == b'\'' {
-                let (end, _) = scan_quoted_string(line, i, b[i], false, out);
+                let (end, _) = scan_quoted_string(line, i, b[i], false, true, out);
                 i = end;
                 continue;
             }
@@ -1463,7 +1468,7 @@ fn lex_css(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineState 
             continue;
         }
         if b[i] == b'"' || b[i] == b'\'' {
-            let (end, _) = scan_quoted_string(line, i, b[i], true, out);
+            let (end, _) = scan_quoted_string(line, i, b[i], true, true, out);
             i = end;
             continue;
         }
@@ -1598,7 +1603,7 @@ fn lex_js(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineState {
         }
         state = LineState::initial();
     } else if state.mode == MODE_TEMPLATE_STRING {
-        let (end, closed) = scan_quoted_string(line, 0, b'`', true, out);
+        let (end, closed) = scan_quoted_string(line, 0, b'`', true, false, out);
         i = end;
         if !closed {
             return state;
@@ -1624,7 +1629,7 @@ fn lex_js(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineState {
             continue;
         }
         if b[i] == b'`' {
-            let (end, closed) = scan_quoted_string(line, i, b'`', true, out);
+            let (end, closed) = scan_quoted_string(line, i, b'`', true, true, out);
             i = end;
             if !closed {
                 return LineState {
@@ -1635,7 +1640,7 @@ fn lex_js(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineState {
             continue;
         }
         if b[i] == b'"' || b[i] == b'\'' {
-            let (end, _) = scan_quoted_string(line, i, b[i], true, out);
+            let (end, _) = scan_quoted_string(line, i, b[i], true, true, out);
             i = end;
             continue;
         }
@@ -1750,7 +1755,7 @@ fn lex_asm(line: &str, mut state: LineState, out: &mut Vec<Token>) -> LineState 
             continue;
         }
         if b[i] == b'"' || b[i] == b'\'' {
-            let (end, _) = scan_quoted_string(line, i, b[i], true, out);
+            let (end, _) = scan_quoted_string(line, i, b[i], true, true, out);
             i = end;
             continue;
         }
@@ -1984,5 +1989,38 @@ mod tests {
         tokenize_line(Language::Rust, line, LineState::initial(), &mut toks);
         assert_partition(line, &toks);
         assert!(has_token(line, &toks, "\\n", TokenKind::Escape));
+    }
+
+    #[test]
+    fn from_first_line_handles_multibyte_utf8_at_byte_9() {
+        assert_eq!(
+            Language::from_first_line("aaaaaaa\u{2014}zzz"),
+            Language::Plain
+        );
+        assert_eq!(Language::from_first_line("<!DOCTYPE html>"), Language::Html);
+    }
+
+    #[test]
+    fn continuation_string_closes_at_column_zero() {
+        let mut toks = Vec::new();
+        let s1 = tokenize_line(
+            Language::Shell,
+            "msg=\"hello",
+            LineState::initial(),
+            &mut toks,
+        );
+        assert_eq!(s1.mode, MODE_DOUBLE_STRING);
+        let s2 = tokenize_line(Language::Shell, "\" && echo ok", s1, &mut toks);
+        assert_eq!(s2, LineState::initial());
+
+        let j1 = tokenize_line(
+            Language::JavaScript,
+            "const x = `hi",
+            LineState::initial(),
+            &mut toks,
+        );
+        assert_eq!(j1.mode, MODE_TEMPLATE_STRING);
+        let j2 = tokenize_line(Language::JavaScript, "` + 1;", j1, &mut toks);
+        assert_eq!(j2, LineState::initial());
     }
 }

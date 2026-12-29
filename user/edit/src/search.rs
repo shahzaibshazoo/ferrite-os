@@ -113,6 +113,17 @@ impl CompiledQuery {
         self.find_in_lines(buffer, 0, buffer.line_count(), MAX_MATCHES)
     }
 
+    /// Find all matches across the entire buffer (capped at [`MAX_MATCHES`]),
+    /// also returning whether additional matches existed beyond the cap.
+    pub fn find_all_with_truncated(&self, buffer: &TextBuffer) -> (Vec<SearchMatch>, bool) {
+        let mut matches = self.find_in_lines(buffer, 0, buffer.line_count(), MAX_MATCHES + 1);
+        let truncated = matches.len() > MAX_MATCHES;
+        if truncated {
+            matches.truncate(MAX_MATCHES);
+        }
+        (matches, truncated)
+    }
+
     /// Find the next match starting at or after `from_byte`, wrapping around
     /// to the start of the buffer when `wrap` is true.
     pub fn find_next(

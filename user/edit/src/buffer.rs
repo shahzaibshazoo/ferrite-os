@@ -863,6 +863,7 @@ impl UndoGroup {
 pub struct TextBuffer {
     rope: Rope,
     line_ending: LineEnding,
+    saved_line_ending: LineEnding,
     undo: Vec<UndoGroup>,
     redo: Vec<UndoGroup>,
     undo_bytes: usize,
@@ -885,6 +886,7 @@ impl TextBuffer {
         Self {
             rope: Rope::new(),
             line_ending: LineEnding::Lf,
+            saved_line_ending: LineEnding::Lf,
             undo: Vec::new(),
             redo: Vec::new(),
             undo_bytes: 0,
@@ -901,6 +903,7 @@ impl TextBuffer {
         Self {
             rope: Rope::from_str_text(&normalized),
             line_ending,
+            saved_line_ending: line_ending,
             undo: Vec::new(),
             redo: Vec::new(),
             undo_bytes: 0,
@@ -923,15 +926,12 @@ impl TextBuffer {
 
     /// Change the line ending style used when saving.
     pub fn set_line_ending(&mut self, style: LineEnding) {
-        if self.line_ending != style {
-            self.line_ending = style;
-            self.revision = self.alloc_rev();
-        }
+        self.line_ending = style;
     }
 
-    /// True if the buffer differs from the last saved revision.
+    /// True if the buffer content or line ending differs from the last saved state.
     pub fn is_modified(&self) -> bool {
-        self.revision != self.saved_revision
+        self.revision != self.saved_revision || self.line_ending != self.saved_line_ending
     }
 
     /// Current monotonic revision identifier.
@@ -939,9 +939,10 @@ impl TextBuffer {
         self.revision
     }
 
-    /// Mark the current revision as saved on disk.
+    /// Mark the current revision and line ending style as saved on disk.
     pub fn mark_saved(&mut self) {
         self.saved_revision = self.revision;
+        self.saved_line_ending = self.line_ending;
     }
 
     /// Force the buffer to appear modified (e.g. recovered from swap).

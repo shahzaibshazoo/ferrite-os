@@ -159,6 +159,9 @@ pub struct InputParser {
 
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+/// Maximum buffered bracketed-paste payload (4 MiB) to guard against
+/// unbounded memory growth when a paste closing sequence never arrives.
+pub const MAX_PASTE_BYTES: usize = 4 * 1024 * 1024;
 
 impl InputParser {
     /// Create a fresh input parser.
@@ -187,7 +190,9 @@ impl InputParser {
         loop {
             if self.in_paste {
                 if let Some(pos) = find_subslice(&self.buf, PASTE_END) {
-                    self.paste_buf.extend_from_slice(&self.buf[..pos]);
+                    let room = MAX_PASTE_BYTES.saturating_sub(self.paste_buf.len());
+                    let take = pos.min(room);
+                    self.paste_buf.extend_from_slice(&self.buf[..take]);
                     self.buf.drain(..pos + PASTE_END.len());
                     let raw = core::mem::take(&mut self.paste_buf);
                     self.in_paste = false;
@@ -199,9 +204,18 @@ impl InputParser {
                 // closing sequence is split across reads.
                 let keep = PASTE_END.len() - 1;
                 if self.buf.len() > keep {
-                    let take = self.buf.len() - keep;
+                    let avail = self.buf.len() - keep;
+                    let room = MAX_PASTE_BYTES.saturating_sub(self.paste_buf.len());
+                    let take = avail.min(room);
                     self.paste_buf.extend_from_slice(&self.buf[..take]);
-                    self.buf.drain(..take);
+                    self.buf.drain(..avail);
+                    if self.paste_buf.len() >= MAX_PASTE_BYTES {
+                        let raw = core::mem::take(&mut self.paste_buf);
+                        self.in_paste = false;
+                        let text = decode_paste_text(&raw);
+                        out.push(InputEvent::Paste(text));
+                        continue;
+                    }
                 }
                 break;
             }
@@ -225,7 +239,17 @@ impl InputParser {
                 }
                 match self.parse_escape(flush_esc, out) {
                     ParseStep::Consumed => continue,
-                    ParseStep::NeedMore => break,
+                    ParseStep::NeedMore => {
+                        if flush_esc {
+                            self.buf.remove(0);
+                            out.push(InputEvent::Key(KeyEvent::new(
+                                KeyCode::Escape,
+                                Modifiers::NONE,
+                            )));
+                            continue;
+                        }
+                        break;
+                    }
                 }
             }
 

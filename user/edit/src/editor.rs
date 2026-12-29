@@ -40,6 +40,8 @@ pub enum EditorAction {
         tab_index: usize,
         /// Target file path.
         target_path: String,
+        /// Follow-up action once the sudo save succeeds.
+        after: AfterSave,
     },
 }
 
@@ -371,7 +373,6 @@ struct RenderedRow {
     line_idx: usize,
     byte_start: usize,
     byte_end: usize,
-    line_byte_offset: usize,
     scroll_x: usize,
 }
 
@@ -672,6 +673,7 @@ impl Editor {
         self.rows = rows.max(6);
         self.cols = cols.max(20);
         self.renderer.resize(self.rows, self.cols);
+        self.rendered_rows.clear();
         self.dirty = true;
     }
 
@@ -712,18 +714,23 @@ impl Editor {
         }
     }
 
-    /// Notify the editor that a sudo save completed.
+    /// Notify the editor that a sudo save completed and run any follow-up action.
     pub fn finish_sudo_save(
         &mut self,
         tab_index: usize,
         target_path: &str,
+        after: AfterSave,
         result: Result<DiskStamp, Errno>,
-    ) {
+    ) -> EditorAction {
         self.renderer.invalidate();
+        self.rendered_rows.clear();
         self.dirty = true;
         match result {
             Ok(stamp) => {
                 if let Some(tab) = self.tabs.get_mut(tab_index) {
+                    let first = tab.buffer.line_text(0);
+                    tab.language = Language::detect(Some(target_path), Some(&first));
+                    tab.invalidate_syntax_from(0);
                     tab.path = Some(String::from(target_path));
                     tab.title = path::file_name(target_path)
                         .map(String::from)
@@ -735,9 +742,11 @@ impl Editor {
                     storage::remove_swap(target_path);
                 }
                 self.set_status(format!("Saved {target_path} with sudo"), false);
+                self.complete_after_save(after)
             }
             Err(e) => {
                 self.set_status(format!("Sudo save failed: {e}"), true);
+                EditorAction::None
             }
         }
     }
@@ -753,15 +762,25 @@ impl Editor {
             InputEvent::Paste(text) => {
                 self.follow_cursor = true;
                 self.handle_paste(&text, now_ms);
+                self.rendered_rows.clear();
                 EditorAction::None
             }
             InputEvent::Mouse(mouse) => {
+                let prev_tab = self.active;
+                let prev_scroll = (self.tab().scroll_line, self.tab().scroll_subrow);
                 self.handle_mouse(mouse, now_ms);
+                if self.active != prev_tab
+                    || (self.tab().scroll_line, self.tab().scroll_subrow) != prev_scroll
+                {
+                    self.rendered_rows.clear();
+                }
                 EditorAction::None
             }
             InputEvent::Key(key) => {
                 self.follow_cursor = true;
-                self.handle_key(key, now_ms)
+                let action = self.handle_key(key, now_ms);
+                self.rendered_rows.clear();
+                action
             }
         }
     }
@@ -901,8 +920,20 @@ impl Editor {
         let rel_row = row - self.text_top_row;
         let mapped = self.rendered_rows.get(rel_row)?;
         let tab = self.tab();
+        if mapped.line_idx >= tab.buffer.line_count() {
+            return None;
+        }
+        let line_offset = tab.buffer.line_to_byte(mapped.line_idx);
         let line = tab.buffer.line_text(mapped.line_idx);
-        let seg = &line[mapped.byte_start..mapped.byte_end];
+        let mut end = mapped.byte_end.min(line.len());
+        while end > 0 && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut start = mapped.byte_start.min(end);
+        while start > 0 && !line.is_char_boundary(start) {
+            start -= 1;
+        }
+        let seg = &line[start..end];
         let target_vcol = col.saturating_sub(self.gutter_width) + mapped.scroll_x;
         let mut vcol = 0usize;
         let mut chosen = seg.len();
@@ -914,7 +945,8 @@ impl Editor {
             }
             vcol += w;
         }
-        Some(mapped.line_byte_offset + mapped.byte_start + chosen)
+        let offset = (line_offset + start + chosen).min(tab.buffer.len_bytes());
+        Some(tab.buffer.rope().floor_char_boundary(offset))
     }
 
     fn select_word_at(&mut self, offset: usize) {
@@ -1529,7 +1561,11 @@ impl Editor {
         };
         self.clipboard = text.clone();
         self.set_status(format!("Copied {} bytes", text.len()), false);
-        EditorAction::CopyOsc52(text)
+        let mut osc_limit = text.len().min(crate::screen::MAX_OSC52_BYTES);
+        while osc_limit > 0 && !text.is_char_boundary(osc_limit) {
+            osc_limit -= 1;
+        }
+        EditorAction::CopyOsc52(String::from(&text[..osc_limit]))
     }
 
     fn cut_selection(&mut self, now_ms: u64) -> EditorAction {
@@ -1769,12 +1805,15 @@ impl Editor {
             let mut any_non_empty = false;
             for li in first..=last {
                 let text = self.tab().buffer.line_text(li);
-                let trimmed = text.trim_start();
-                if trimmed.is_empty() {
+                let indent = text
+                    .bytes()
+                    .take_while(|&b| b == b' ' || b == b'\t')
+                    .count();
+                let trimmed = &text[indent..];
+                if trimmed.trim().is_empty() {
                     continue;
                 }
                 any_non_empty = true;
-                let indent = text.len() - trimmed.len();
                 min_indent = min_indent.min(indent);
                 if !trimmed.starts_with(prefix) {
                     all_commented = false;
@@ -1794,12 +1833,15 @@ impl Editor {
             for li in (first..=last).rev() {
                 let ls = tab.buffer.line_to_byte(li);
                 let text = tab.buffer.line_text(li);
-                let trimmed = text.trim_start();
-                if trimmed.is_empty() && first != last {
+                let indent = text
+                    .bytes()
+                    .take_while(|&b| b == b' ' || b == b'\t')
+                    .count();
+                let trimmed = &text[indent..];
+                if trimmed.trim().is_empty() && first != last {
                     continue;
                 }
                 if all_commented {
-                    let indent = text.len() - trimmed.len();
                     let pos = ls + indent;
                     let rm_len = if trimmed.starts_with(&with_space) {
                         with_space.len()
@@ -1830,7 +1872,11 @@ impl Editor {
                         }
                     }
                 } else {
-                    let pos = ls + min_indent.min(text.len());
+                    let mut in_line = min_indent.min(text.len());
+                    while in_line > 0 && !text.is_char_boundary(in_line) {
+                        in_line -= 1;
+                    }
+                    let pos = ls + in_line;
                     tab.buffer.replace_range(
                         pos,
                         pos,
@@ -1865,8 +1911,10 @@ impl Editor {
             let trimmed = text.trim();
             let before_cursor = tab.cursor;
             let before_anchor = tab.anchor;
-            let new_text = if trimmed.starts_with(open) && trimmed.ends_with(close) {
-                let inner = &trimmed[open.len()..trimmed.len() - close.len()];
+            let new_text = if let Some(inner) = trimmed
+                .strip_prefix(open)
+                .and_then(|s| s.strip_suffix(close))
+            {
                 let indent = &text[..text.len() - text.trim_start().len()];
                 format!("{indent}{}", inner.trim())
             } else {
@@ -2141,6 +2189,25 @@ impl Editor {
         self.perform_save(&target, after)
     }
 
+    fn complete_after_save(&mut self, after: AfterSave) -> EditorAction {
+        match after {
+            AfterSave::Stay => EditorAction::None,
+            AfterSave::CloseTab => self.close_active_tab_discard(),
+            AfterSave::Quit => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.buffer.is_modified()) {
+                    self.active = idx;
+                    self.mode = Mode::ConfirmQuit {
+                        close_tab_only: false,
+                    };
+                    EditorAction::None
+                } else {
+                    self.cleanup_all_clean_swaps();
+                    EditorAction::Quit(0)
+                }
+            }
+        }
+    }
+
     fn perform_save(&mut self, target: &str, after: AfterSave) -> EditorAction {
         match storage::save_atomic(target, &self.tab().buffer) {
             Ok(stamp) => {
@@ -2160,22 +2227,7 @@ impl Editor {
                 storage::remove_swap(target);
                 let bytes = tab.buffer.len_bytes();
                 self.set_status(format!("Saved {target} ({bytes} bytes)"), false);
-                match after {
-                    AfterSave::Stay => EditorAction::None,
-                    AfterSave::CloseTab => self.close_active_tab_discard(),
-                    AfterSave::Quit => {
-                        if let Some(idx) = self.tabs.iter().position(|t| t.buffer.is_modified()) {
-                            self.active = idx;
-                            self.mode = Mode::ConfirmQuit {
-                                close_tab_only: false,
-                            };
-                            EditorAction::None
-                        } else {
-                            self.cleanup_all_clean_swaps();
-                            EditorAction::Quit(0)
-                        }
-                    }
-                }
+                self.complete_after_save(after)
             }
             Err(Errno::EACCES | Errno::EPERM) => {
                 self.mode = Mode::ConfirmSudo {
@@ -2253,7 +2305,30 @@ impl Editor {
             return;
         };
         let found = if forward {
-            compiled.find_next(&self.tab().buffer, self.tab().cursor, true)
+            let tab = self.tab();
+            let zero_width_selected = tab.anchor == Some(tab.cursor);
+            let mut start = tab.cursor;
+            if zero_width_selected {
+                start = if start < tab.buffer.len_bytes() {
+                    tab.buffer.rope().next_char_boundary(start)
+                } else {
+                    0
+                };
+            }
+            let mut m = compiled.find_next(&tab.buffer, start, true);
+            if let Some(hit) = m
+                && hit.start == hit.end
+                && hit.start == tab.cursor
+                && !zero_width_selected
+            {
+                let next_start = if hit.end < tab.buffer.len_bytes() {
+                    tab.buffer.rope().next_char_boundary(hit.end)
+                } else {
+                    0
+                };
+                m = compiled.find_next(&tab.buffer, next_start, true);
+            }
+            m
         } else {
             let before = self
                 .tab()
@@ -2460,7 +2535,16 @@ impl Editor {
                     tab.edits_since_swap += 1;
                     self.last_edit_ms = now_ms;
 
-                    let next = compiled.find_next(&self.tab().buffer, end, false);
+                    let next = if m.start == m.end && end == m.start {
+                        if end < self.tab().buffer.len_bytes() {
+                            let step = self.tab().buffer.rope().next_char_boundary(end);
+                            compiled.find_next(&self.tab().buffer, step, false)
+                        } else {
+                            None
+                        }
+                    } else {
+                        compiled.find_next(&self.tab().buffer, end, false)
+                    };
                     if let Some(nm) = next {
                         let tab = self.tab_mut();
                         tab.anchor = Some(nm.start);
@@ -2480,7 +2564,17 @@ impl Editor {
                 }
             }
             KeyCode::Char('n') | KeyCode::Right => {
-                let from = current.map_or(self.tab().cursor, |m| m.end);
+                let from = match current {
+                    Some(m) if m.start == m.end => {
+                        if m.end < self.tab().buffer.len_bytes() {
+                            self.tab().buffer.rope().next_char_boundary(m.end)
+                        } else {
+                            0
+                        }
+                    }
+                    Some(m) => m.end,
+                    None => self.tab().cursor,
+                };
                 let next = compiled.find_next(&self.tab().buffer, from, true);
                 if let Some(nm) = next {
                     let tab = self.tab_mut();
@@ -2501,7 +2595,7 @@ impl Editor {
                     self.mode = Mode::Normal;
                     return EditorAction::None;
                 }
-                let matches = compiled.find_all(&self.tab().buffer);
+                let (matches, truncated) = compiled.find_all_with_truncated(&self.tab().buffer);
                 if matches.is_empty() {
                     self.mode = Mode::Normal;
                     self.set_status("No match found", true);
@@ -2537,7 +2631,17 @@ impl Editor {
                 tab.edits_since_swap += 1;
                 self.last_edit_ms = now_ms;
                 self.mode = Mode::Normal;
-                self.set_status(format!("Replaced {count} occurrences"), false);
+                if truncated {
+                    self.set_status(
+                        format!(
+                            "Replaced {count} occurrences (capped at {}; run again for more)",
+                            crate::search::MAX_MATCHES
+                        ),
+                        true,
+                    );
+                } else {
+                    self.set_status(format!("Replaced {count} occurrences"), false);
+                }
             }
             _ => {}
         }
@@ -2699,7 +2803,7 @@ impl Editor {
         &mut self,
         key: KeyEvent,
         target: &str,
-        _after: AfterSave,
+        after: AfterSave,
     ) -> EditorAction {
         match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -2707,6 +2811,7 @@ impl Editor {
                 EditorAction::SudoSave {
                     tab_index: self.active,
                     target_path: String::from(target),
+                    after,
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Escape => {
@@ -2722,7 +2827,11 @@ impl Editor {
         match key.code {
             KeyCode::Char('r') | KeyCode::Char('R') => {
                 self.mode = Mode::Normal;
-                match storage::read_swap(swap_path) {
+                let res = match self.tab().path.as_deref() {
+                    Some(p) => storage::read_swap_for(swap_path, p),
+                    None => storage::read_swap(swap_path),
+                };
+                match res {
                     Ok(buf) => {
                         let tab = self.tab_mut();
                         tab.buffer = buf;
@@ -2971,7 +3080,6 @@ impl Editor {
                     line_idx: buf_line,
                     byte_start: seg_start,
                     byte_end: seg_end,
-                    line_byte_offset: lstart,
                     scroll_x,
                 });
 
@@ -3105,12 +3213,72 @@ impl Editor {
             }
         } else {
             tab.scroll_x = 0;
-            if cur_line < tab.scroll_line {
+            let cur_segs = wrap_line_segments(&line, text_cols);
+            let mut cur_subrow = cur_segs.len().saturating_sub(1);
+            for (idx, &(s, e)) in cur_segs.iter().enumerate() {
+                let is_last = idx + 1 == cur_segs.len();
+                if rel >= s && (rel < e || (is_last && rel <= e)) {
+                    cur_subrow = idx;
+                    break;
+                }
+            }
+
+            if cur_line < tab.scroll_line
+                || (cur_line == tab.scroll_line && cur_subrow < tab.scroll_subrow)
+            {
                 tab.scroll_line = cur_line;
-                tab.scroll_subrow = 0;
-            } else if cur_line >= tab.scroll_line + text_rows {
-                tab.scroll_line = cur_line.saturating_sub(text_rows / 2);
-                tab.scroll_subrow = 0;
+                tab.scroll_subrow = cur_subrow;
+            } else {
+                let mut rows_needed = 0usize;
+                let mut overflow = false;
+                if tab.scroll_line == cur_line {
+                    rows_needed = cur_subrow.saturating_sub(tab.scroll_subrow) + 1;
+                    if rows_needed > text_rows {
+                        overflow = true;
+                    }
+                } else {
+                    for li in tab.scroll_line..=cur_line {
+                        let seg_count = if li == cur_line {
+                            cur_subrow + 1
+                        } else {
+                            let ltext = tab.buffer.line_text(li);
+                            let total = wrap_line_segments(&ltext, text_cols).len();
+                            if li == tab.scroll_line {
+                                total.saturating_sub(tab.scroll_subrow)
+                            } else {
+                                total
+                            }
+                        };
+                        rows_needed = rows_needed.saturating_add(seg_count);
+                        if rows_needed > text_rows {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                }
+
+                if overflow {
+                    let mut back = text_rows.saturating_sub(1);
+                    let mut s_line = cur_line;
+                    let mut s_sub = cur_subrow;
+                    while back > 0 {
+                        if s_sub > 0 {
+                            let step = back.min(s_sub);
+                            s_sub -= step;
+                            back -= step;
+                        } else if s_line > 0 {
+                            s_line -= 1;
+                            let ltext = tab.buffer.line_text(s_line);
+                            let total = wrap_line_segments(&ltext, text_cols).len();
+                            s_sub = total.saturating_sub(1);
+                            back -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    tab.scroll_line = s_line;
+                    tab.scroll_subrow = s_sub;
+                }
             }
         }
     }

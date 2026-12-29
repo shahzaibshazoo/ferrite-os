@@ -368,6 +368,21 @@ impl Grid {
             return 0;
         }
         let idx = row * self.cols + col;
+        if self.cells[idx].width == 0 && col > 0 {
+            let lead_style = self.cells[idx - 1].style;
+            self.cells[idx - 1] = Cell {
+                ch: ' ',
+                width: 1,
+                style: lead_style,
+            };
+        } else if self.cells[idx].width == 2 && col + 1 < self.cols {
+            let trail_style = self.cells[idx + 1].style;
+            self.cells[idx + 1] = Cell {
+                ch: ' ',
+                width: 1,
+                style: trail_style,
+            };
+        }
         if w == 2 {
             if col + 1 >= self.cols {
                 self.cells[idx] = Cell {
@@ -376,6 +391,14 @@ impl Grid {
                     style,
                 };
                 return 1;
+            }
+            if self.cells[idx + 1].width == 2 && col + 2 < self.cols {
+                let trail_style = self.cells[idx + 2].style;
+                self.cells[idx + 2] = Cell {
+                    ch: ' ',
+                    width: 1,
+                    style: trail_style,
+                };
             }
             self.cells[idx] = Cell {
                 ch,
@@ -487,10 +510,25 @@ impl ScreenRenderer {
                     c += 1;
                     continue;
                 }
-                // Continuation cell whose lead cell was unchanged: step back so
-                // wide characters stay intact.
+                // Continuation cell whose lead cell was unchanged: redraw the
+                // lead cell at `c - 1` so wide characters stay intact.
                 if cell.width == 0 {
-                    c += 1;
+                    if c > 0 && self.next.cells[idx - 1].width == 2 {
+                        let lead = self.next.cells[idx - 1];
+                        let lead_col = c - 1;
+                        if cursor_pos != Some((r, lead_col)) {
+                            let _ = write!(out, "\x1b[{};{}H", r + 1, lead_col + 1);
+                        }
+                        if active_style != Some(lead.style) {
+                            write_sgr(&mut out, lead.style);
+                            active_style = Some(lead.style);
+                        }
+                        out.push(lead.ch);
+                        c += 1;
+                        cursor_pos = Some((r, c));
+                    } else {
+                        c += 1;
+                    }
                     continue;
                 }
                 if cursor_pos != Some((r, c)) {
@@ -519,9 +557,17 @@ impl ScreenRenderer {
     }
 }
 
-/// Format an OSC 52 sequence to write `text` to the host terminal clipboard.
+/// Maximum raw byte payload sent over OSC 52 (64 KiB).
+pub const MAX_OSC52_BYTES: usize = 64 * 1024;
+
+/// Format an OSC 52 sequence to write `text` (capped at [`MAX_OSC52_BYTES`])
+/// to the host terminal clipboard.
 pub fn osc52_write(text: &str) -> String {
-    let encoded = base64_encode(text.as_bytes());
+    let mut limit = text.len().min(MAX_OSC52_BYTES);
+    while limit > 0 && !text.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let encoded = base64_encode(&text.as_bytes()[..limit]);
     let mut out = String::with_capacity(encoded.len() + 12);
     out.push_str("\x1b]52;c;");
     out.push_str(&encoded);

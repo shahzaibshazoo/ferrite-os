@@ -24,9 +24,9 @@ Modules:
 - `src/search.rs`: Literal and `fe_util::regex` search with case sensitivity toggle, wrap-around navigation, live visible-range highlighting, and capture-group replacement preview.
 - `src/input.rs`: Incremental byte-stream parser for UTF-8, control keys (including `0x1F` for Ctrl-/), xterm modified arrows, CSI u, modifyOtherKeys, SGR and X10 mouse events, bracketed paste, and OSC 52 replies.
 - `src/screen.rs`: Double-buffered differential renderer wrapping changed cell writes in synchronized output (`\x1b[?2026h` and `\x1b[?2026l`), using Ferrite Core Dark 24-bit colors, wide-character cell tracking, and OSC 52 encoding.
-- `src/storage.rs`: Atomic same-directory temp-file save preserving permissions, ownership, and symlinks, external disk modification detection (`DiskStamp`), crash recovery swap files, and privileged save via `sudo` (configurable with `FERRITE_EDIT_SUDO` for testing).
+- `src/storage.rs`: Atomic same-directory temp-file save preserving masked permissions (`& 0o777`), ownership, and symlinks (while rejecting non-regular files and applying umask to new files), external disk modification detection (`DiskStamp`), symlink-safe streaming crash recovery swap files with a per-UID `0o700` fallback directory, and atomic symlink-safe privileged save via `sudo`.
 - `src/editor.rs`: Multi-tab editor engine, `file:line:col` parsing, all editing commands, matching bracket lookup, auto-indent, soft wrap, line numbers, mouse click/drag/double-click/triple-click/wheel handling, F1 keybinding overlay, and Ctrl-P fuzzy command palette.
-- `src/app.rs`: CLI argument parser (`-h`, `-V`, `-r`, `-w`, `--no-line-numbers`, `--`, `-` for stdin), RAII `TerminalGuard` restoring raw mode and screen state on normal exit, error, signal (`SIGTERM`, `SIGHUP`, `SIGINT`, `SIGQUIT`), and panic unwind, plus `SIGWINCH` and polled resize handling.
+- `src/app.rs`: CLI argument parser (`-h`, `-V`, `-r`, `-w`, `--no-line-numbers`, `--`, `-` for stdin), RAII `TerminalGuard` restoring raw mode and screen state on normal exit, error, signal (`SIGTERM`, `SIGHUP`, `SIGINT`, `SIGQUIT`), and host panic unwind, plus `SIGWINCH` and polled resize handling. Note: on `aarch64-unknown-none`, `panic = "abort"` terminates without unwinding `Drop`, so terminal restoration after a kernel-target abort relies on the shell or terminal reset.
 
 ## Verification
 
@@ -34,7 +34,7 @@ Verified on host and `aarch64-unknown-none`:
 - `cargo fmt --check -p edit`: pass
 - `cargo clippy -p edit --tests -- -D warnings`: pass (0 warnings)
 - `cargo clippy -p edit --target aarch64-unknown-none -- -D warnings`: pass (0 warnings)
-- `cargo test -p edit`: pass, 45 tests total (27 unit tests in `src/` including randomized rope fuzzing against `String`, undo/redo, search/replace, all 12 syntax languages, UTF-8 safety, atomic save, and swap recovery, plus 18 integration and pseudo-terminal session tests in `tests/pty_sessions.rs` verified through `fe-term`)
+- `cargo test -p edit`: pass as root and `nobody`, 52 tests total (32 unit tests in `src/` including randomized rope fuzzing against `String`, undo/redo, search/replace, all 12 syntax languages, UTF-8 safety, atomic save, mode/non-regular/symlink hardening, sudo save, and swap recovery, plus 20 integration and pseudo-terminal session tests in `tests/pty_sessions.rs` verified through `fe-term`)
 - `cargo build -p edit --release --target aarch64-unknown-none`: pass
 
 ## Known gaps

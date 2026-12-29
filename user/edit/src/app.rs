@@ -117,13 +117,9 @@ pub struct SessionConfig {
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        let sudo_program = fe_ulib::env::var("FERRITE_EDIT_SUDO")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| String::from("sudo"));
         Self {
             install_signals: true,
-            sudo_program,
+            sudo_program: String::from("sudo"),
             fallback_size: (24, 80),
         }
     }
@@ -161,11 +157,10 @@ impl<'a, W: Write + AsFd> TerminalGuard<'a, W> {
         let mut guard = Self {
             raw: Some(raw),
             out: BorrowedOut(out),
-            entered: false,
+            entered: true,
         };
         guard.out.write_all(ENTER_SCREEN)?;
         guard.out.flush()?;
-        guard.entered = true;
         Ok(guard)
     }
 
@@ -181,9 +176,9 @@ impl<'a, W: Write + AsFd> TerminalGuard<'a, W> {
     fn resume(&mut self, tty_in: &impl AsFd) -> Result<(), Errno> {
         let raw = term::RawMode::enable(tty_in)?;
         self.raw = Some(raw);
+        self.entered = true;
         self.out.write_all(ENTER_SCREEN)?;
         self.out.flush()?;
-        self.entered = true;
         Ok(())
     }
 
@@ -365,6 +360,7 @@ pub fn run_session<R: Read + AsFd, W: Write + AsFd>(
                 EditorAction::SudoSave {
                     tab_index,
                     target_path,
+                    after,
                 } => {
                     guard.suspend();
                     let result = storage::save_with_sudo(
@@ -378,7 +374,11 @@ pub fn run_session<R: Read + AsFd, W: Write + AsFd>(
                     }
                     let (r, c) = query_size(&guard.out, input, config.fallback_size);
                     editor.resize(r, c);
-                    editor.finish_sudo_save(tab_index, &target_path, result);
+                    if let EditorAction::Quit(code) =
+                        editor.finish_sudo_save(tab_index, &target_path, after, result)
+                    {
+                        return code;
+                    }
                 }
             }
         }

@@ -1119,3 +1119,326 @@ fn panic_unwind_restores_pty_termios_and_leaves_alternate_screen() {
         "cooked termios must be restored after panic"
     );
 }
+
+#[test]
+fn regression_review_fixes_editor_input_screen_and_buffer() {
+    use edit::buffer::{LineEnding, TextBuffer};
+    use edit::editor::{AfterSave, Editor, EditorAction, Mode, Tab};
+    use edit::input::{
+        InputEvent, InputParser, KeyCode, KeyEvent, MAX_PASTE_BYTES, Modifiers, MouseAction,
+        MouseEvent,
+    };
+    use edit::screen::{CellStyle, Grid, MAX_OSC52_BYTES, ScreenRenderer, osc52_write};
+    use edit::syntax::Language;
+
+    // MUST 5: block comment toggle on `/*/` and `<!-->` must not panic.
+    let mut tab = Tab::empty();
+    tab.language = Language::Css;
+    tab.buffer = TextBuffer::from_raw_str("/*/\n");
+    let mut ed = Editor::new(vec![tab], 20, 60);
+    ed.handle_event(
+        InputEvent::Key(KeyEvent::new(KeyCode::Char('/'), Modifiers::CTRL)),
+        10,
+    );
+    assert!(ed.tabs[0].buffer.line_text(0).contains("/*/"));
+
+    let mut tab_html = Tab::empty();
+    tab_html.language = Language::Html;
+    tab_html.buffer = TextBuffer::from_raw_str("<!-->\n");
+    let mut ed_html = Editor::new(vec![tab_html], 20, 60);
+    ed_html.handle_event(
+        InputEvent::Key(KeyEvent::new(KeyCode::Char('/'), Modifiers::CTRL)),
+        10,
+    );
+    assert!(ed_html.tabs[0].buffer.line_text(0).contains("<!-->"));
+
+    // MUST 6: batched key mutation + mouse click before render must not panic.
+    let mut t1 = Tab::empty();
+    t1.buffer = TextBuffer::from_raw_str("long first line with plenty of text\nsecond line\n");
+    let mut ed_mouse = Editor::new(vec![t1], 12, 40);
+    let _ = ed_mouse.render();
+    ed_mouse.handle_event(
+        InputEvent::Key(KeyEvent::new(KeyCode::Char('a'), Modifiers::CTRL)),
+        20,
+    );
+    ed_mouse.handle_event(
+        InputEvent::Key(KeyEvent::new(KeyCode::Backspace, Modifiers::NONE)),
+        21,
+    );
+    ed_mouse.handle_event(
+        InputEvent::Mouse(MouseEvent {
+            action: MouseAction::LeftDown,
+            col: 25,
+            row: 2,
+            mods: Modifiers::NONE,
+        }),
+        22,
+    );
+    assert_eq!(ed_mouse.tabs[0].cursor, 0);
+
+    // MUST 7: zero-width regex search & replace confirm must advance cleanly.
+    let mut tz = Tab::empty();
+    tz.buffer = TextBuffer::from_raw_str("ab\ncd\n");
+    let mut ed_z = Editor::new(vec![tz], 20, 60);
+    ed_z.search_options.regex = true;
+    ed_z.last_search = String::from("^");
+    ed_z.tabs[0].anchor = Some(0);
+    ed_z.tabs[0].cursor = 0;
+    ed_z.handle_event(
+        InputEvent::Key(KeyEvent::new(KeyCode::F(3), Modifiers::NONE)),
+        30,
+    );
+    assert!(
+        ed_z.tabs[0].cursor > 0,
+        "F3 must advance past zero-width match"
+    );
+
+    ed_z.mode = Mode::ReplaceConfirm {
+        query: String::from("^"),
+        replacement: String::from(">"),
+        current: Some(edit::search::SearchMatch { start: 0, end: 0 }),
+        replaced: 0,
+    };
+    ed_z.handle_event(
+        InputEvent::Key(KeyEvent::new(KeyCode::Char('n'), Modifiers::NONE)),
+        31,
+    );
+    if let Mode::ReplaceConfirm {
+        current: Some(m), ..
+    } = &ed_z.mode
+    {
+        assert!(
+            m.start > 0,
+            "replace skip must advance past zero-width match"
+        );
+    } else {
+        panic!("expected ReplaceConfirm with next match");
+    }
+
+    // MUST 8: capped bracketed paste and OSC 52 size cap.
+    let mut parser = InputParser::new();
+    let mut evs = Vec::new();
+    parser.feed(b"\x1b[200~", &mut evs);
+    let chunk = vec![b'x'; 1024 * 1024];
+    for _ in 0..5 {
+        parser.feed(&chunk, &mut evs);
+    }
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, InputEvent::Paste(s) if s.len() <= MAX_PASTE_BYTES)),
+        "unterminated oversized paste must flush capped payload"
+    );
+
+    let big_text = "a".repeat(MAX_OSC52_BYTES + 1024);
+    let osc = osc52_write(&big_text);
+    assert!(osc.len() < (MAX_OSC52_BYTES * 4 / 3) + 64);
+
+    // SHOULD 10: wide cell continuation redraw and partial overwrite cleanup.
+    let mut g = Grid::new(2, 6);
+    assert_eq!(g.put_char(0, 0, '中', CellStyle::surface()), 2);
+    assert_eq!(g.put_char(0, 1, 'a', CellStyle::surface()), 1);
+    let mut rend = ScreenRenderer::new(2, 6);
+    rend.next.put_char(0, 0, '中', CellStyle::surface());
+    let _ = rend.diff(None);
+    rend.next.put_char(0, 0, '中', CellStyle::surface());
+    let diff = rend.diff(None);
+    assert!(diff.contains("\x1b[?2026h"));
+
+    // SHOULD 12: toggle_comment with non-ASCII whitespace indentation must not panic.
+    let mut tu = Tab::empty();
+    tu.language = Language::Rust;
+    tu.buffer = TextBuffer::from_raw_str("\u{3000}let a = 1;\n  let b = 2;\n");
+    tu.anchor = Some(0);
+    tu.cursor = tu.buffer.len_bytes();
+    let mut ed_u = Editor::new(vec![tu], 20, 60);
+    ed_u.handle_event(
+        InputEvent::Key(KeyEvent::new(KeyCode::Char('/'), Modifiers::CTRL)),
+        40,
+    );
+    assert!(ed_u.tabs[0].buffer.line_text(0).starts_with("// "));
+
+    // SHOULD 13: flush_escape drains incomplete CSI/SS3/OSC sequences so has_pending() clears.
+    for seq in [&b"\x1b["[..], &b"\x1bO"[..], &b"\x1b]52;c;abc"[..]] {
+        let mut p = InputParser::new();
+        let mut out = Vec::new();
+        p.feed(seq, &mut out);
+        assert!(p.has_pending());
+        p.flush_escape(&mut out);
+        assert!(
+            out.iter()
+                .any(|e| matches!(e, InputEvent::Key(k) if k.code == KeyCode::Escape)),
+            "expected Escape on flush"
+        );
+        let mut guard_steps = 0;
+        while p.has_pending() && guard_steps < 16 {
+            p.flush_escape(&mut out);
+            guard_steps += 1;
+        }
+        assert!(
+            !p.has_pending(),
+            "parser must drain cleanly on flush_escape"
+        );
+    }
+
+    // SHOULD 14: soft-wrap ensure_cursor_visible keeps cursor visual subrow in viewport.
+    let mut tw = Tab::empty();
+    tw.buffer = TextBuffer::from_raw_str(&"abcdefghij".repeat(60));
+    let mut ed_w = Editor::new(vec![tw], 8, 25);
+    ed_w.soft_wrap = true;
+    ed_w.tabs[0].cursor = ed_w.tabs[0].buffer.len_bytes();
+    let _ = ed_w.render();
+    assert!(
+        ed_w.tabs[0].scroll_subrow > 0,
+        "soft-wrap must scroll scroll_subrow down to cursor on long wrapped line"
+    );
+
+    // MINOR 16: line-ending change stays modified across undo of a content edit.
+    let mut tb = TextBuffer::from_raw_str("hello\n");
+    tb.mark_saved();
+    assert!(!tb.is_modified());
+    tb.replace_range(
+        5,
+        5,
+        "!",
+        edit::buffer::EditKind::Atomic,
+        5,
+        None,
+        6,
+        None,
+        1,
+    );
+    tb.set_line_ending(LineEnding::Crlf);
+    assert!(tb.is_modified());
+    let _ = tb.undo();
+    assert!(
+        tb.is_modified(),
+        "buffer must remain modified when line ending differs from saved_line_ending"
+    );
+    tb.set_line_ending(LineEnding::Lf);
+    assert!(!tb.is_modified());
+
+    // MUST 3: ConfirmSudo propagates AfterSave::Quit through EditorAction::SudoSave and finish_sudo_save.
+    let mut ts = Tab::empty();
+    ts.buffer = TextBuffer::from_raw_str("cfg=1\n");
+    let mut ed_s = Editor::new(vec![ts], 20, 60);
+    ed_s.mode = Mode::ConfirmSudo {
+        target_path: String::from("/tmp/fake.conf"),
+        after: AfterSave::Quit,
+    };
+    let act = ed_s.handle_event(
+        InputEvent::Key(KeyEvent::new(KeyCode::Char('y'), Modifiers::NONE)),
+        50,
+    );
+    assert_eq!(
+        act,
+        EditorAction::SudoSave {
+            tab_index: 0,
+            target_path: String::from("/tmp/fake.conf"),
+            after: AfterSave::Quit,
+        }
+    );
+    let stamp = edit::storage::DiskStamp {
+        mtime_nanos: 1,
+        size: 6,
+        ino: 1,
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    };
+    assert_eq!(
+        ed_s.finish_sudo_save(0, "/tmp/fake.conf", AfterSave::Quit, Ok(stamp)),
+        EditorAction::Quit(0)
+    );
+}
+
+#[test]
+fn confirm_sudo_save_and_quit_end_to_end_over_pty() {
+    use edit::app::{SessionConfig, run_session};
+    use edit::buffer::TextBuffer;
+    use edit::editor::{AfterSave, Editor, Mode, Tab};
+    use fe_term::Terminal;
+    use fe_ulib::io::{Read, Write};
+    use fe_ulib::poll;
+    use fe_ulib::term::{self, Pty, WinSize};
+    use std::time::{Duration, Instant};
+
+    let dir = TempDir::new("sudo_e2e_quit");
+    let target = dir.file("system.conf");
+    fs::write(&target, "old=1\n").unwrap();
+    let target_str = dir.str_path("system.conf");
+
+    let helper = dir.file("mock_sudo.sh");
+    fs::write(&helper, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let helper_str = dir.str_path("mock_sudo.sh");
+
+    let pty = Pty::open().expect("open pty");
+    term::set_size(
+        &pty.master,
+        WinSize {
+            rows: 20,
+            cols: 60,
+            xpixel: 0,
+            ypixel: 0,
+        },
+    )
+    .unwrap();
+    let slave_in = pty.slave.try_clone().unwrap();
+    let slave_out = pty.slave.try_clone().unwrap();
+    let target_clone = target_str.clone();
+
+    let handle = std::thread::spawn(move || {
+        let mut tab = Tab::empty();
+        tab.path = Some(target_clone.clone());
+        tab.title = String::from("system.conf");
+        tab.buffer = TextBuffer::from_raw_str("new=99\n");
+        tab.buffer.mark_dirty();
+        let mut editor = Editor::new(vec![tab], 20, 60);
+        editor.mode = Mode::ConfirmSudo {
+            target_path: target_clone,
+            after: AfterSave::Quit,
+        };
+        let mut r = slave_in;
+        let mut w = slave_out;
+        let cfg = SessionConfig {
+            install_signals: false,
+            sudo_program: helper_str,
+            fallback_size: (20, 60),
+        };
+        run_session(&mut editor, &mut r, &mut w, &cfg)
+    });
+
+    let mut term_view = Terminal::new(20, 60);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut tmp = [0u8; 4096];
+    let mut sent_yes = false;
+    loop {
+        if !sent_yes && term_view.dump().contains("sudo") {
+            (&pty.master).write_all(b"y").unwrap();
+            sent_yes = true;
+        }
+        if handle.is_finished() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for sudo save+quit:\n{}",
+            term_view.dump()
+        );
+        let mut fds = [poll::pollfd(&pty.master, poll::POLLIN)];
+        if let Ok(n) = poll::poll(&mut fds, Some(fe_ulib::time::Duration::from_millis(50)))
+            && n > 0
+            && let Ok(k) = (&pty.master).read(&mut tmp)
+            && k > 0
+        {
+            term_view.feed(&tmp[..k]);
+        }
+    }
+    assert!(sent_yes, "never saw ConfirmSudo prompt");
+    assert_eq!(handle.join().expect("session"), 0);
+    assert_eq!(read_str(&target), "new=99\n");
+}
