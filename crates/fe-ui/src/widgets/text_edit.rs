@@ -153,7 +153,7 @@ impl Ui<'_> {
         self.record_widget(id, "text_field", label, rect);
 
         if enabled {
-            if pointer_on_action {
+            if pointer_on_action && !st.dragging {
                 self.set_pointer(PointerShape::Hand);
             } else if resp.hovered || st.dragging {
                 self.set_pointer(PointerShape::Text);
@@ -197,9 +197,10 @@ impl Ui<'_> {
             .color(if !enabled { colors.text3 } else { colors.text }.premultiplied());
 
         // Pointer placement and drag selection inside text_rect.
-        if enabled && !pointer_on_action {
+        if enabled {
             let display_now = build_display_string(st.buffer.as_str(), masked);
-            if resp.hovered
+            if !pointer_on_action
+                && resp.hovered
                 && self.input().pointer.primary_pressed()
                 && let Some(pos) = self.input().pointer.pos
             {
@@ -529,42 +530,66 @@ impl Ui<'_> {
         placeholder: &str,
         results: &[&str],
     ) -> (Response, Option<usize>) {
-        #[derive(Clone, Copy, Default)]
+        #[derive(Clone, Default)]
         struct SearchPopupState {
             open: bool,
+            dismissed: bool,
+            was_focused: bool,
+            last_query: String,
             popup_rect: RectF,
         }
 
-        let resp = self.search_field(query, placeholder);
+        let mut resp = self.search_field(query, placeholder);
         let popup_id = resp.id.with_str("search_results");
-        let mut st = *self
+        let mut st = self
             .state_mut()
-            .get_or_insert_with(popup_id, SearchPopupState::default);
+            .get_or_insert_with(popup_id, SearchPopupState::default)
+            .clone();
+
+        let query_changed = resp.changed || st.last_query != *query;
+        let newly_focused = resp.focused && !st.was_focused;
+        if query_changed || newly_focused {
+            st.dismissed = false;
+        }
 
         let can_show = !query.is_empty() && !results.is_empty() && self.is_enabled();
-        if !can_show
-            || self.popup_dismissed(popup_id)
-            || self.input().key_pressed(fe_abi::input::KEY_ESC)
-        {
-            st.open = false;
-        } else if resp.focused {
-            st.open = true;
-        } else if st.open
+        let outside_click = st.open
             && self.input().pointer.primary_pressed()
-            && self
-                .input()
-                .pointer
-                .pos
-                .is_some_and(|p| !st.popup_rect.contains(p.x, p.y) && !resp.rect.contains(p.x, p.y))
-        {
+            && self.input().pointer.pos.is_some_and(|p| {
+                !st.popup_rect.contains(p.x, p.y) && !resp.rect.contains(p.x, p.y)
+            });
+        let dismissed_now = self.input().popup_dismissed
+            || self.input().key_pressed(fe_abi::input::KEY_ESC)
+            || outside_click;
+
+        if !can_show {
             st.open = false;
+        } else if dismissed_now {
+            if st.open {
+                self.request_repaint();
+            }
+            st.open = false;
+            st.dismissed = true;
+        } else if resp.focused && !st.dismissed {
+            st.open = true;
+        } else if !resp.focused {
+            let interacting_with_popup = st.open
+                && (self.input().pointer.primary_down || self.input().pointer.primary_released())
+                && self
+                    .input()
+                    .pointer
+                    .pos
+                    .is_some_and(|p| st.popup_rect.contains(p.x, p.y));
+            if !interacting_with_popup {
+                st.open = false;
+            }
         }
 
         let mut chosen = None;
         if st.open && can_show {
             let metrics = *self.metrics();
             let visible = results.len().min(6);
-            let popup_h = visible as f32 * metrics.menu_row_height
+            let popup_h = visible as f32 * metrics.row_height
                 + metrics.space_2 * 2.0
                 + (visible.saturating_sub(1) as f32) * metrics.space_1;
             let popup_w = resp.rect.w.max(180.0);
@@ -582,13 +607,20 @@ impl Ui<'_> {
                         if ui.list_item(item, Some("search"), false).clicked {
                             chosen = Some(i);
                             *query = item.to_string();
+                            resp.changed = true;
                             st.open = false;
+                            st.dismissed = true;
                         }
                     }
                 },
             );
             st.popup_rect = captured;
+            if chosen.is_some() {
+                self.request_repaint();
+            }
         }
+        st.last_query = query.clone();
+        st.was_focused = resp.focused;
         if let Some(slot) = self.state_mut().get_mut::<SearchPopupState>(popup_id) {
             *slot = st;
         }
@@ -1010,7 +1042,7 @@ fn key_pressed_mods(
         .keys
         .iter()
         .find(|k| {
-            k.code == code
+            k.navigation_code() == code
                 && if allow_repeat {
                     k.is_pressed_or_repeat()
                 } else {

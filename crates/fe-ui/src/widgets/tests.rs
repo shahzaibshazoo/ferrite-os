@@ -6,8 +6,8 @@ use alloc::vec;
 use core::time::Duration;
 
 use fe_abi::input::{
-    KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_HOME, KEY_PAGEDOWN,
-    KEY_PAGEUP, KEY_RIGHT, KEY_SPACE, KEY_TAB, KEY_UP, KEY_Z,
+    KEY_5, KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_HOME, KEY_KP4,
+    KEY_KPENTER, KEY_LEFT, KEY_PAGEDOWN, KEY_PAGEUP, KEY_RIGHT, KEY_SPACE, KEY_TAB, KEY_UP, KEY_Z,
 };
 use fe_display::{Modifiers, PointerShape};
 use fe_gfx::{Color, Point, RectF};
@@ -17,7 +17,7 @@ use fe_ulib::fs;
 
 use crate::app::{App, WindowCommand};
 use crate::context::Ui;
-use crate::event::UiEvent;
+use crate::event::{KeyAction, KeyEvent, PointerButton, UiEvent};
 use crate::geom::{Edges, Size};
 use crate::id::Id;
 use crate::layout::StackLayout;
@@ -591,7 +591,9 @@ fn text_field_utf8_editing_selection_word_nav_undo_redo_and_clipboard() {
                 if r.changed {
                     self.changed_count += 1;
                 }
-                if r.changed {
+                if r.focused
+                    && (ui.input().key_pressed(KEY_ENTER) || ui.input().key_pressed(KEY_KPENTER))
+                {
                     self.submitted = true;
                 }
             });
@@ -672,7 +674,8 @@ fn text_field_utf8_editing_selection_word_nav_undo_redo_and_clipboard() {
     test.press_key(KEY_DELETE, Modifiers::NONE);
     assert_eq!(test.app().text, " line2 αβ");
 
-    // Enter sets submitted.
+    // Enter sets submitted (and not earlier edits).
+    assert!(!test.app().submitted);
     test.press_key(KEY_ENTER, Modifiers::NONE);
     assert!(test.app().submitted);
     test.assert_damage_matches_full().expect("damage matches");
@@ -1590,4 +1593,750 @@ fn widget_gallery_themes_scales_and_damage() {
             }
         }
     }
+}
+
+#[test]
+fn button_with_menu_state_isolation_toggle_close_and_submenu() {
+    struct MenuBtnApp {
+        choice: Option<usize>,
+    }
+    impl App for MenuBtnApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            ui.column_with(col(8.0, 16.0), |ui| {
+                let items = [
+                    MenuItem::new("New"),
+                    MenuItem::new("Transform")
+                        .submenu(vec![MenuItem::new("Flip"), MenuItem::new("Rotate")]),
+                    MenuItem::new("Close"),
+                ];
+                if let Some(idx) = ui.button_with_menu("Tools", &items) {
+                    self.choice = Some(idx);
+                }
+            });
+        }
+    }
+
+    let mut test =
+        TestApp::new(MenuBtnApp { choice: None }, cfg(480.0, 320.0)).expect("create MenuBtnApp");
+    let btn_rect = test.widget_rect("Tools").expect("Tools button rect");
+
+    // Open menu, navigate with keyboard to Transform, open submenu via Right, and click Flip.
+    click_rect_center(&mut test, btn_rect);
+    assert!(test.overlays().iter().any(|o| o.is_popup()));
+    test.press_key(KEY_DOWN, Modifiers::NONE);
+    test.press_key(KEY_DOWN, Modifiers::NONE);
+    test.press_key(KEY_RIGHT, Modifiers::NONE);
+    let flip_rect = test
+        .widget_rect("Flip")
+        .expect("submenu Flip should open via persisted PopupMenuState");
+    click_rect_center(&mut test, flip_rect);
+    assert_eq!(test.app().choice, Some(1));
+    test.step();
+    assert!(
+        test.overlays().is_empty(),
+        "submenu activation should close popup"
+    );
+
+    // Toggle-close by clicking the anchor button again.
+    click_rect_center(&mut test, btn_rect);
+    assert!(test.overlays().iter().any(|o| o.is_popup()));
+    click_rect_center(&mut test, btn_rect);
+    assert!(
+        test.overlays().is_empty(),
+        "clicking anchor button while open should toggle-close the menu"
+    );
+
+    // Outside click dismisses popup.
+    click_rect_center(&mut test, btn_rect);
+    assert!(test.overlays().iter().any(|o| o.is_popup()));
+    test.click_at(440.0, 290.0);
+    assert!(
+        test.overlays().is_empty(),
+        "clicking outside anchor and popup should close menu"
+    );
+
+    // Escape dismisses popup.
+    click_rect_center(&mut test, btn_rect);
+    assert!(test.overlays().iter().any(|o| o.is_popup()));
+    test.press_key(KEY_ESC, Modifiers::NONE);
+    assert!(test.overlays().is_empty(), "Escape should close menu");
+}
+
+#[test]
+fn slider_keyboard_enter_space_nan_and_equal_bounds() {
+    struct SliderEdgeApp {
+        val: f32,
+        deg_val: f32,
+        changed_count: usize,
+        val_rect: RectF,
+        deg_rect: RectF,
+    }
+    impl App for SliderEdgeApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            ui.column_with(col(10.0, 16.0), |ui| {
+                let r1 = ui.slider("Main", &mut self.val, 0.0, 100.0);
+                self.val_rect = r1.rect;
+                if r1.changed {
+                    self.changed_count += 1;
+                }
+                let r2 = ui.slider("Locked", &mut self.deg_val, 42.0, 42.0);
+                self.deg_rect = r2.rect;
+            });
+        }
+    }
+
+    let mut test = TestApp::new(
+        SliderEdgeApp {
+            val: 50.0,
+            deg_val: 42.0,
+            changed_count: 0,
+            val_rect: ZERO_RECT,
+            deg_rect: ZERO_RECT,
+        },
+        cfg(360.0, 180.0),
+    )
+    .expect("create SliderEdgeApp");
+
+    let r1 = test.app().val_rect;
+    // Focus slider via Tab and move pointer over far-left of track.
+    test.press_key(KEY_TAB, Modifiers::NONE);
+    test.move_to(r1.x + 2.0, r1.y + r1.h * 0.5);
+    let before = test.app().changed_count;
+    test.press_key(KEY_ENTER, Modifiers::NONE);
+    test.press_key(KEY_SPACE, Modifiers::NONE);
+    assert!(
+        (test.app().val - 50.0).abs() < 1e-4,
+        "Enter/Space must not snap slider to pointer position, got {}",
+        test.app().val
+    );
+    assert_eq!(test.app().changed_count, before);
+
+    // NaN value recovers on pointer interaction.
+    test.app_mut().val = f32::NAN;
+    test.step();
+    test.click_at(r1.x + 80.0, r1.y + r1.h * 0.5);
+    assert!(
+        test.app().val.is_finite() && (0.0..=100.0).contains(&test.app().val),
+        "pointer click must recover NaN slider value"
+    );
+
+    // NaN value recovers on keyboard interaction.
+    test.app_mut().val = f32::NAN;
+    test.step();
+    test.press_key(KEY_HOME, Modifiers::NONE);
+    assert!(
+        test.app().val.is_finite() && (test.app().val - 0.0).abs() < 1e-4,
+        "keyboard Home must recover NaN slider value"
+    );
+
+    // Degenerate lo == hi never exceeds hi on pointer drag or keyboard.
+    let r2 = test.app().deg_rect;
+    test.drag(
+        Point::new(r2.x + 10.0, r2.y + r2.h * 0.5),
+        Point::new(r2.right(), r2.y + r2.h * 0.5),
+    );
+    test.press_key(KEY_RIGHT, Modifiers::NONE);
+    test.press_key(KEY_END, Modifiers::NONE);
+    assert!(
+        test.app().deg_val == 42.0,
+        "degenerate lo==hi slider must stay clamped at 42.0, got {}",
+        test.app().deg_val
+    );
+}
+
+#[test]
+fn combo_box_scrolling_shrink_clamp_and_usize_max() {
+    struct ComboEdgeApp {
+        items: alloc::vec::Vec<&'static str>,
+        selected: usize,
+        combo_rect: RectF,
+    }
+    impl App for ComboEdgeApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            ui.column_with(col(8.0, 16.0), |ui| {
+                self.combo_rect = ui.combo_box("Items", &self.items, &mut self.selected).rect;
+            });
+        }
+    }
+
+    let items = vec![
+        "Item 0", "Item 1", "Item 2", "Item 3", "Item 4", "Item 5", "Item 6", "Item 7", "Item 8",
+        "Item 9", "Item 10", "Item 11", "Item 12", "Item 13", "Item 14",
+    ];
+    let mut test = TestApp::new(
+        ComboEdgeApp {
+            items,
+            selected: 0,
+            combo_rect: ZERO_RECT,
+        },
+        cfg(400.0, 420.0),
+    )
+    .expect("create ComboEdgeApp");
+
+    let rect = test.app().combo_rect;
+    click_rect_center(&mut test, rect);
+    let popup_rect = test
+        .overlays()
+        .iter()
+        .find(|o| o.is_popup())
+        .expect("combo popup open")
+        .rect;
+    // Item 14 should not be rendered outside the 8-row viewport initially.
+    assert!(
+        test.find_by_label("Item 14").is_none(),
+        "item beyond 8-row viewport should be clipped until scrolled"
+    );
+
+    // Keyboard End scrolls Item 14 into view inside the popup bounds so it can be clicked.
+    test.press_key(KEY_END, Modifiers::NONE);
+    let item14_rect = test
+        .widget_rect("Item 14")
+        .expect("Item 14 should scroll into view on KEY_END");
+    assert!(
+        item14_rect.y >= popup_rect.y && item14_rect.bottom() <= popup_rect.bottom() + 1.0,
+        "scrolled Item 14 must lie within popup rect"
+    );
+    click_rect_center(&mut test, item14_rect);
+    assert_eq!(test.app().selected, 14);
+
+    // Reopen at selected=14, scroll up via wheel to reach Item 0, then shrink items while open.
+    click_rect_center(&mut test, rect);
+    test.move_to(popup_rect.x + 20.0, popup_rect.y + 20.0);
+    test.scroll(0.0, 400.0);
+    assert!(
+        test.find_by_label("Item 0").is_some(),
+        "wheel scroll should bring Item 0 into view"
+    );
+
+    // Shrink list to 2 items while open and press Down + Enter without panic or OOB.
+    test.press_key(KEY_END, Modifiers::NONE);
+    test.app_mut().items.truncate(2);
+    test.press_key(KEY_DOWN, Modifiers::NONE);
+    test.press_key(KEY_ENTER, Modifiers::NONE);
+    assert!(
+        test.app().selected < 2,
+        "clamped selection must stay in bounds after shrink, got {}",
+        test.app().selected
+    );
+
+    // Closed combo with selected = usize::MAX does not overflow on KEY_DOWN.
+    test.app_mut().selected = usize::MAX;
+    test.step();
+    test.press_key(KEY_DOWN, Modifiers::NONE);
+    assert_eq!(test.app().selected, 1);
+}
+
+#[test]
+fn search_field_with_results_escape_persistence_height_and_changed() {
+    struct SearchApp {
+        query: String,
+        chosen: Option<usize>,
+        last_changed: bool,
+        search_rect: RectF,
+    }
+    impl App for SearchApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            ui.column_with(col(8.0, 16.0), |ui| {
+                let results = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+                let (resp, pick) =
+                    ui.search_field_with_results(&mut self.query, "Find...", &results);
+                self.search_rect = resp.rect;
+                self.last_changed = resp.changed;
+                if pick.is_some() {
+                    self.chosen = pick;
+                }
+                ui.button("Blur Target");
+            });
+        }
+    }
+
+    let mut test = TestApp::new(
+        SearchApp {
+            query: String::from("a"),
+            chosen: None,
+            last_changed: false,
+            search_rect: ZERO_RECT,
+        },
+        cfg(360.0, 360.0),
+    )
+    .expect("create SearchApp");
+
+    let sr = test.app().search_rect;
+    test.click_at(sr.x + 20.0, sr.y + sr.h * 0.5);
+    let popup_rect = test
+        .overlays()
+        .iter()
+        .find(|o| o.is_popup())
+        .expect("search results popup should open")
+        .rect;
+    let last_row = test.widget_rect("zeta").expect("6th search result");
+    assert!(
+        last_row.bottom() <= popup_rect.bottom() + 0.5,
+        "popup height must fit 6 list_item rows without overflow: row bottom {} > popup bottom {}",
+        last_row.bottom(),
+        popup_rect.bottom()
+    );
+
+    // Escape closes popup and keeps it closed on subsequent frames while still focused.
+    test.press_key(KEY_ESC, Modifiers::NONE);
+    assert!(test.overlays().is_empty(), "Escape must close search popup");
+    test.step();
+    assert!(
+        test.overlays().is_empty(),
+        "search popup must stay closed on next frame while focused"
+    );
+
+    // Typing a new character reopens the popup.
+    test.type_text("l");
+    assert!(
+        test.overlays().iter().any(|o| o.is_popup()),
+        "editing query must reopen dismissed search popup"
+    );
+
+    // Dismiss again, blur by focusing another control, and re-focus to reopen.
+    test.press_key(KEY_ESC, Modifiers::NONE);
+    assert!(test.overlays().is_empty());
+    test.click_label("Blur Target").expect("blur search field");
+    test.click_at(sr.x + 20.0, sr.y + sr.h * 0.5);
+    assert!(
+        test.overlays().iter().any(|o| o.is_popup()),
+        "re-focusing search field must reopen popup"
+    );
+
+    // Picking a result sets resp.changed = true and closes popup persistently.
+    let beta_rect = test.widget_rect("beta").expect("beta result");
+    click_rect_center(&mut test, beta_rect);
+    assert_eq!(test.app().chosen, Some(1));
+    assert_eq!(test.app().query, "beta");
+    assert!(
+        test.app().last_changed,
+        "picking a search result must set resp.changed = true"
+    );
+    test.step();
+    assert!(
+        test.overlays().is_empty(),
+        "popup must remain closed after choosing a result"
+    );
+}
+
+#[test]
+fn popup_menu_escape_no_flicker_hover_repaint_and_submenu_enter_guard() {
+    struct SubmenuApp {
+        open: bool,
+        choice: Option<usize>,
+    }
+    impl App for SubmenuApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            let items = [
+                MenuItem::new("Copy"),
+                MenuItem::new("More").submenu(vec![MenuItem::new("Sub A"), MenuItem::new("Sub B")]),
+                MenuItem::new("Delete"),
+            ];
+            if let Some(idx) = ui.context_menu_at(
+                Id::new("sub_test_menu"),
+                RectF::new(20.0, 20.0, 1.0, 1.0),
+                &mut self.open,
+                &items,
+            ) {
+                self.choice = Some(idx);
+            }
+        }
+    }
+
+    let mut test = TestApp::new(
+        SubmenuApp {
+            open: true,
+            choice: None,
+        },
+        cfg(480.0, 320.0),
+    )
+    .expect("create SubmenuApp");
+
+    // Hovering submenu item opens submenu and requests a repaint.
+    let more_rect = test.widget_rect("More").expect("More menu item");
+    test.move_to(
+        more_rect.x + more_rect.w * 0.5,
+        more_rect.y + more_rect.h * 0.5,
+    );
+    assert!(
+        test.find_by_label("Sub A").is_some(),
+        "hovering submenu row should show submenu"
+    );
+    assert!(
+        test.repaint_after().is_some(),
+        "hovering submenu row should request repaint"
+    );
+
+    // Highlight Sub A inside submenu so it would be stale if not reset on reopen.
+    test.press_key(KEY_DOWN, Modifiers::NONE);
+
+    // Move pointer away from More so hover does not reopen submenu, then press Escape.
+    test.move_to(450.0, 300.0);
+    test.press_key(KEY_ESC, Modifiers::NONE);
+    assert!(test.app().open, "Escape must keep parent menu open");
+    assert!(
+        test.find_by_label("Sub A").is_none(),
+        "Escape must close submenu immediately"
+    );
+    assert!(
+        test.find_by_label("Copy").is_some(),
+        "parent menu must still render on the same Escape frame without vanishing"
+    );
+
+    // Reopen submenu with Enter on More: must NOT immediately activate stale Sub A on same frame.
+    test.press_key(KEY_ENTER, Modifiers::NONE);
+    assert!(
+        test.app().open && test.app().choice.is_none(),
+        "opening submenu via Enter must suppress child activation on the opening frame"
+    );
+    assert!(
+        test.find_by_label("Sub A").is_some(),
+        "submenu should be open after Enter on parent submenu item"
+    );
+
+    // Close submenu with Escape and reopen via Space: also must not activate child on same frame.
+    test.press_key(KEY_ESC, Modifiers::NONE);
+    test.press_key(KEY_SPACE, Modifiers::NONE);
+    assert!(
+        test.app().open && test.app().choice.is_none(),
+        "opening submenu via Space must suppress child activation on the opening frame"
+    );
+}
+
+#[test]
+fn segmented_control_and_tabs_oob_clamp_and_modal_occlusion() {
+    struct SegTabApp {
+        seg: usize,
+        tab: usize,
+        show_modal: bool,
+        seg_rect: RectF,
+        tab_rect: RectF,
+    }
+    impl App for SegTabApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            ui.column_with(col(10.0, 16.0), |ui| {
+                self.seg_rect = ui
+                    .segmented_control(&["One", "Two", "Three"], &mut self.seg)
+                    .rect;
+                self.tab_rect = ui.tabs(&["Alpha", "Beta", "Gamma"], &mut self.tab).rect;
+            });
+            if self.show_modal {
+                let _ = ui.message_box("Modal", "Blocking dialog", MessageBoxButtons::Ok);
+            }
+        }
+    }
+
+    let mut test = TestApp::new(
+        SegTabApp {
+            seg: usize::MAX,
+            tab: usize::MAX,
+            show_modal: false,
+            seg_rect: ZERO_RECT,
+            tab_rect: ZERO_RECT,
+        },
+        cfg(480.0, 320.0),
+    )
+    .expect("create SegTabApp");
+
+    // Focus first segment via Tab and press Right/Left with out-of-bounds initial value.
+    test.press_key(KEY_TAB, Modifiers::NONE);
+    test.press_key(KEY_RIGHT, Modifiers::NONE);
+    assert_eq!(test.app().seg, 0);
+    test.press_key(KEY_LEFT, Modifiers::NONE);
+    assert_eq!(test.app().seg, 2);
+
+    // Move focus to tabs and verify OOB clamping on Right/Left.
+    test.app_mut().tab = usize::MAX;
+    let alpha_rect = test.widget_rect("Alpha").expect("Alpha tab");
+    test.press_key(KEY_TAB, Modifiers::NONE);
+    while test.focused_id() != test.find_by_label("Alpha").map(|w| w.id) {
+        test.press_key(KEY_TAB, Modifiers::NONE);
+    }
+    test.press_key(KEY_RIGHT, Modifiers::NONE);
+    assert_eq!(test.app().tab, 0);
+    test.press_key(KEY_LEFT, Modifiers::NONE);
+    assert_eq!(test.app().tab, 2);
+
+    // Modal occlusion: hovering behind a modal must not paint hover state on segment or tab.
+    test.app_mut().show_modal = true;
+    test.move_to(470.0, 310.0);
+    test.step();
+    let baseline = test.surface().pixels().to_vec();
+
+    let two_rect = test.widget_rect("Two").expect("Two segment");
+    test.move_to(two_rect.x + two_rect.w * 0.5, two_rect.y + two_rect.h * 0.5);
+    assert_ne!(test.pointer_shape(), PointerShape::Hand);
+    assert_eq!(
+        test.surface().pixels(),
+        baseline.as_slice(),
+        "occluded segmented_control must not paint hover fill behind modal"
+    );
+
+    test.move_to(
+        alpha_rect.x + alpha_rect.w * 0.5,
+        alpha_rect.y + alpha_rect.h * 0.5,
+    );
+    assert_ne!(test.pointer_shape(), PointerShape::Hand);
+    assert_eq!(
+        test.surface().pixels(),
+        baseline.as_slice(),
+        "occluded tabs must not paint hover fill behind modal"
+    );
+}
+
+#[test]
+fn number_field_large_floats_escape_restore_cmd_guard_and_nan_step() {
+    struct NumEdgeApp {
+        val: f64,
+        min: f64,
+        max: f64,
+        rect: RectF,
+    }
+    impl App for NumEdgeApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            ui.column_with(col(8.0, 16.0), |ui| {
+                self.rect = ui
+                    .number_field("Amount", &mut self.val, self.min, self.max)
+                    .rect;
+            });
+        }
+    }
+
+    let mut test = TestApp::new(
+        NumEdgeApp {
+            val: 1e20,
+            min: -1e30,
+            max: 1e30,
+            rect: ZERO_RECT,
+        },
+        cfg(360.0, 160.0),
+    )
+    .expect("create NumEdgeApp");
+
+    let r = test.app().rect;
+    // Large float must not saturate via i64 formatting when focused and committed.
+    test.click_at(r.x + 20.0, r.y + r.h * 0.5);
+    test.press_key(KEY_ENTER, Modifiers::NONE);
+    assert!(
+        (test.app().val - 1e20).abs() / 1e20 < 1e-6,
+        "large float must not saturate via i64, got {}",
+        test.app().val
+    );
+
+    // Escape restores pre-edit value even after typing valid digits.
+    test.app_mut().val = 10.0;
+    test.app_mut().min = 0.0;
+    test.app_mut().max = 100.0;
+    test.step();
+    test.press_shortcut("Ctrl+A").expect("Ctrl+A");
+    test.type_text("42");
+    test.press_key(KEY_ESC, Modifiers::NONE);
+    assert!(
+        (test.app().val - 10.0).abs() < 1e-6,
+        "Escape must restore pre-edit value 10.0 after typing valid digits, got {}",
+        test.app().val
+    );
+
+    // Command-modified key event carrying text must not insert into number_field.
+    test.send_event(UiEvent::Key(KeyEvent {
+        code: KEY_5,
+        action: KeyAction::Pressed,
+        modifiers: CTRL,
+        symbol: Some('5'),
+        text: String::from("5"),
+    }));
+    assert!(
+        (test.app().val - 10.0).abs() < 1e-6,
+        "Ctrl+5 must not insert digit into number_field, got {}",
+        test.app().val
+    );
+
+    // Non-finite value recovers on stepper click.
+    test.app_mut().val = f64::NAN;
+    test.step();
+    test.click_label("Amount increase").expect("click +");
+    assert!(
+        test.app().val.is_finite() && (0.0..=100.0).contains(&test.app().val),
+        "apply_step must recover non-finite value, got {}",
+        test.app().val
+    );
+}
+
+#[test]
+fn file_chooser_state_reset_and_long_filename_layout() {
+    struct ChooserResetApp {
+        open: bool,
+        path: String,
+        result: Option<FileChooserResult>,
+    }
+    impl App for ChooserResetApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            if self.open {
+                let res = ui.file_chooser(FileChooserMode::OpenFile, &mut self.path);
+                if res != FileChooserResult::Pending {
+                    self.result = Some(res);
+                    self.open = false;
+                }
+            }
+        }
+    }
+
+    let dir_a = String::from("/tmp/ferrite_fc_reset_a");
+    let dir_b = String::from("/tmp/ferrite_fc_reset_b");
+    let _ = fs::create_dir(&dir_a);
+    let _ = fs::create_dir(&dir_b);
+    let long_name =
+        "extremely_long_filename_for_overlap_check_0123456789_abcdefghijklmnopqrstuvwxyz_end.txt";
+    let long_path = format!("{dir_a}/{long_name}");
+    let hidden_a = format!("{dir_a}/.hidden_a");
+    let file_b = format!("{dir_b}/second.txt");
+    let _ = fs::write(&long_path, b"0123456789abcdef");
+    let _ = fs::write(&hidden_a, b"h");
+    let _ = fs::write(&file_b, b"b");
+
+    let mut test = TestApp::new(
+        ChooserResetApp {
+            open: true,
+            path: dir_a.clone(),
+            result: None,
+        },
+        cfg(520.0, 420.0),
+    )
+    .expect("create ChooserResetApp");
+
+    assert!(test.find_by_label(long_name).is_some());
+    test.click_label("Hidden").expect("enable Hidden in dir_a");
+    test.step();
+    assert!(test.find_by_label(".hidden_a").is_some());
+    test.assert_damage_matches_full().expect("damage matches");
+
+    // Cancel and reopen pointed at dir_b: state must reset to dir_b (and Hidden=false).
+    test.click_label("Cancel").expect("Cancel chooser");
+    assert_eq!(test.app().result, Some(FileChooserResult::Cancelled));
+
+    test.app_mut().path = dir_b.clone();
+    test.app_mut().result = None;
+    test.app_mut().open = true;
+    test.step();
+    assert!(
+        test.find_by_label("second.txt").is_some(),
+        "reopening file_chooser after Cancel must load new path_input directory"
+    );
+    assert!(
+        test.find_by_label(long_name).is_none(),
+        "stale directory entries must be cleared on close"
+    );
+
+    let _ = fs::remove_file(&long_path);
+    let _ = fs::remove_file(&hidden_a);
+    let _ = fs::remove_file(&file_b);
+    let _ = fs::remove_dir(&dir_a);
+    let _ = fs::remove_dir(&dir_b);
+}
+
+#[test]
+fn text_field_drag_over_clear_numpad_nav_table_resize_and_progress_ids() {
+    struct MinorApp {
+        text: String,
+        widths: [f32; 2],
+        text_rect: RectF,
+    }
+    impl App for MinorApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            ui.column_with(col(8.0, 12.0), |ui| {
+                self.text_rect = ui
+                    .text_field_with(
+                        "Query",
+                        &mut self.text,
+                        &TextFieldOptions::default().clear_button(true),
+                    )
+                    .rect;
+                let mut cols = [
+                    TableColumn {
+                        title: "ColA",
+                        width: self.widths[0],
+                        sortable: true,
+                        resizable: true,
+                    },
+                    TableColumn {
+                        title: "ColB",
+                        width: self.widths[1],
+                        sortable: false,
+                        resizable: false,
+                    },
+                ];
+                let (_, resized) = ui.table_header_resizable(
+                    Id::new("minor_tbl"),
+                    &mut cols,
+                    None,
+                    SortOrder::Ascending,
+                );
+                if resized {
+                    self.widths = [cols[0].width, cols[1].width];
+                }
+                ui.row_with(row(8.0), |ui| {
+                    ui.progress_bar(0.25);
+                    ui.progress_bar(0.75);
+                });
+            });
+        }
+    }
+
+    let mut test = TestApp::new(
+        MinorApp {
+            text: String::from("abcdef"),
+            widths: [120.0, 100.0],
+            text_rect: ZERO_RECT,
+        },
+        cfg(480.0, 260.0),
+    )
+    .expect("create MinorApp");
+
+    // Two progress bars on the same row must have distinct widget IDs.
+    let pbars: alloc::vec::Vec<Id> = test
+        .widgets()
+        .iter()
+        .filter(|w| w.kind == "progress_bar")
+        .map(|w| w.id)
+        .collect();
+    assert_eq!(pbars.len(), 2);
+    assert_ne!(
+        pbars[0], pbars[1],
+        "horizontal progress bars on the same row must not collide IDs"
+    );
+
+    // Drag selection starting in text and crossing onto clear button continues selecting.
+    let tr = test.app().text_rect;
+    let cy = tr.y + tr.h * 0.5;
+    test.mouse_down(tr.x + 8.0, cy, PointerButton::Primary);
+    test.move_to(tr.right() - 10.0, cy);
+    test.mouse_up(tr.right() - 10.0, cy, PointerButton::Primary);
+    test.press_shortcut("Ctrl+C").expect("Ctrl+C");
+    assert!(
+        test.last_commands()
+            .iter()
+            .any(|c| matches!(c, WindowCommand::SetClipboard(t) if t.ends_with("ef"))),
+        "drag selection must continue when pointer crosses clear button"
+    );
+
+    // Numpad KP4 with NumLock off acts as KEY_LEFT via navigation_code().
+    test.press_key(KEY_END, Modifiers::NONE);
+    test.press_key(KEY_KP4, Modifiers::NONE);
+    test.type_text("X");
+    assert_eq!(test.app().text, "abcdeXf");
+
+    // Table header resize updates recorded column cell width on the same drag frame.
+    let col_a = test.widget_rect("ColA").expect("ColA rect");
+    let div_x = col_a.right();
+    let div_y = col_a.y + col_a.h * 0.5;
+    test.mouse_down(div_x, div_y, PointerButton::Primary);
+    test.move_to(div_x + 30.0, div_y);
+    let col_a_after = test.widget_rect("ColA").expect("ColA rect during drag");
+    assert!(
+        (col_a_after.w - test.app().widths[0]).abs() < 0.5,
+        "recorded ColA cell width {} must match resized width {} on same frame",
+        col_a_after.w,
+        test.app().widths[0]
+    );
+    test.mouse_up(div_x + 30.0, div_y, PointerButton::Primary);
 }

@@ -20,7 +20,7 @@ use crate::geom::{Direction, Edges, Size, floor_f32};
 use crate::layout::StackLayout;
 use crate::text::{EditBuffer, Selection};
 
-use super::menus::draw_popup_menu;
+use super::menus::draw_popup_menu_with_options;
 use super::text_edit::{ctrl_shortcut_key, measure_caret_x, measure_hit_test_x, word_range_at};
 use super::{
     BadgeTone, ButtonStyle, LabelStyle, MenuItem, ToastKind, draw_focus_ring, resolve_label_style,
@@ -39,6 +39,7 @@ struct ToggleAnim {
 struct NumberFieldState {
     buffer: EditBuffer,
     last_value_bits: u64,
+    pre_edit_value: f64,
     editing: bool,
 }
 
@@ -454,6 +455,7 @@ impl Ui<'_> {
             (measured.w + metrics.space_3 * 2.0 + metrics.icon_small + metrics.space_1).max(80.0);
         let rect = self.allocate(Size::new(width, metrics.control_height));
         let id = self.make_id(("button_menu", label));
+        let open_id = id.with_str("open");
         let popup_id = id.with_str("popup");
         let resp = self.interact(id, rect, true);
         self.record_widget(id, "button_menu", label, rect);
@@ -462,13 +464,14 @@ impl Ui<'_> {
             self.set_pointer(PointerShape::Hand);
         }
 
-        let mut open = self.state().get::<bool>(popup_id).copied().unwrap_or(false);
+        let mut open = self.state().get::<bool>(open_id).copied().unwrap_or(false);
+        let mut opened_this_frame = false;
         if resp.clicked && enabled {
             open = !open;
-            self.request_repaint();
-        }
-        if open && self.popup_dismissed(popup_id) {
-            open = false;
+            opened_this_frame = open;
+            if !open {
+                self.state_mut().remove(popup_id);
+            }
             self.request_repaint();
         }
 
@@ -512,14 +515,26 @@ impl Ui<'_> {
         }
 
         let mut chosen = None;
-        if open
-            && enabled
-            && let Some(idx) = draw_popup_menu(self, popup_id, rect, items, &mut open)
-        {
-            chosen = Some(idx);
-            open = false;
+        if open && enabled {
+            if opened_this_frame {
+                self.state_mut().remove(popup_id);
+            }
+            if let Some(idx) = draw_popup_menu_with_options(
+                self,
+                popup_id,
+                rect,
+                items,
+                &mut open,
+                opened_this_frame,
+            ) {
+                chosen = Some(idx);
+                open = false;
+            }
+            if !open {
+                self.state_mut().remove(popup_id);
+            }
         }
-        *self.state_mut().get_or_insert_with(popup_id, || false) = open;
+        *self.state_mut().get_or_insert_with(open_id, || false) = open;
         chosen
     }
 
@@ -807,11 +822,13 @@ impl Ui<'_> {
         }
 
         let mut focused_idx = None;
+        let mut hovered_flags = Vec::with_capacity(options.len());
         for (i, &opt) in options.iter().enumerate() {
             let seg = RectF::new(rect.x + i as f32 * seg_w, rect.y, seg_w, rect.h);
             let seg_id = root_id.with_index(i);
             let mut resp = self.interact(seg_id, seg, true);
             self.record_widget(seg_id, "segment", opt, seg);
+            hovered_flags.push(resp.hovered && enabled);
             if resp.hovered && enabled {
                 self.set_pointer(PointerShape::Hand);
             }
@@ -829,14 +846,11 @@ impl Ui<'_> {
         if enabled && focused_idx.is_some() && !options.is_empty() {
             let len = options.len();
             let prev = *selected;
+            let cur = (*selected).min(len - 1);
             if self.input().key_pressed(KEY_LEFT) {
-                *selected = if *selected == 0 {
-                    len - 1
-                } else {
-                    *selected - 1
-                };
+                *selected = if cur == 0 { len - 1 } else { cur - 1 };
             } else if self.input().key_pressed(KEY_RIGHT) {
-                *selected = (*selected + 1) % len;
+                *selected = (cur + 1) % len;
             } else if self.input().key_pressed(KEY_HOME) {
                 *selected = 0;
             } else if self.input().key_pressed(KEY_END) {
@@ -854,9 +868,7 @@ impl Ui<'_> {
             let seg = RectF::new(rect.x + i as f32 * seg_w, rect.y, seg_w, rect.h);
             let seg_id = root_id.with_index(i);
             let is_sel = *selected == i;
-            let hovered = self.input().pointer.pos.is_some_and(|pt| {
-                enabled && seg.contains(pt.x, pt.y) && self.clip_rect().contains(pt.x, pt.y)
-            });
+            let hovered = hovered_flags.get(i).copied().unwrap_or(false);
             let fg = if !enabled {
                 colors.text3
             } else if is_sel {
@@ -914,51 +926,64 @@ impl Ui<'_> {
 
         let lo = min.min(max);
         let hi = max.max(min);
-        let span = (hi - lo).max(f32::EPSILON);
+        let range = (hi - lo).max(0.0);
         let readout_w = 44.0_f32;
         let thumb_pad = 7.0_f32;
         let track_x = rect.x + thumb_pad;
         let track_w = (rect.w - readout_w - thumb_pad * 2.0).max(32.0);
 
         if enabled {
-            if (resp.pressed || resp.dragged || resp.clicked)
-                && let Some(pos) = self.input().pointer.pos
-            {
+            let pointer_active = resp.pressed
+                || resp.dragged
+                || (resp.hovered && self.input().pointer.primary_released());
+            if pointer_active && let Some(pos) = self.input().pointer.pos {
                 let t = ((pos.x - track_x) / track_w).clamp(0.0, 1.0);
-                let next = lo + t * span;
-                if (next - *value).abs() > f32::EPSILON {
+                let next = (lo + t * range).clamp(lo, hi);
+                if !value.is_finite() || (next - *value).abs() > f32::EPSILON {
                     *value = next;
                     resp.changed = true;
                     self.request_repaint();
                 }
             }
             if resp.focused {
-                let small_step = span
+                let small_step = range
                     * if self.input().modifiers.shift {
                         0.1
                     } else {
                         0.02
                     };
-                let big_step = span * 0.1;
-                let mut next = *value;
+                let big_step = range * 0.1;
+                let base = if value.is_finite() {
+                    value.clamp(lo, hi)
+                } else {
+                    lo
+                };
+                let mut next = base;
+                let mut key_handled = false;
                 if self.input().key_pressed_or_repeat(KEY_LEFT)
                     || self.input().key_pressed_or_repeat(KEY_DOWN)
                 {
-                    next = (*value - small_step).clamp(lo, hi);
+                    next = (base - small_step).clamp(lo, hi);
+                    key_handled = true;
                 } else if self.input().key_pressed_or_repeat(KEY_RIGHT)
                     || self.input().key_pressed_or_repeat(KEY_UP)
                 {
-                    next = (*value + small_step).clamp(lo, hi);
+                    next = (base + small_step).clamp(lo, hi);
+                    key_handled = true;
                 } else if self.input().key_pressed_or_repeat(KEY_PAGEDOWN) {
-                    next = (*value - big_step).clamp(lo, hi);
+                    next = (base - big_step).clamp(lo, hi);
+                    key_handled = true;
                 } else if self.input().key_pressed_or_repeat(KEY_PAGEUP) {
-                    next = (*value + big_step).clamp(lo, hi);
+                    next = (base + big_step).clamp(lo, hi);
+                    key_handled = true;
                 } else if self.input().key_pressed(KEY_HOME) {
                     next = lo;
+                    key_handled = true;
                 } else if self.input().key_pressed(KEY_END) {
                     next = hi;
+                    key_handled = true;
                 }
-                if (next - *value).abs() > f32::EPSILON {
+                if key_handled && (!value.is_finite() || (next - *value).abs() > f32::EPSILON) {
                     *value = next;
                     resp.changed = true;
                     self.request_repaint();
@@ -971,7 +996,11 @@ impl Ui<'_> {
         } else {
             lo
         };
-        let frac = ((clamped - lo) / span).clamp(0.0, 1.0);
+        let frac = if range > 0.0 {
+            ((clamped - lo) / range).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let cy = rect.y + rect.h * 0.5;
         let track = RectF::new(track_x, cy - 2.0, track_w, 4.0);
         let fill = RectF::new(track_x, cy - 2.0, track_w * frac, 4.0);
@@ -993,7 +1022,7 @@ impl Ui<'_> {
             colors.accent
         };
 
-        let readout = format_slider_value(clamped, span);
+        let readout = format_slider_value(clamped, range);
         let readout_style = self
             .fonts()
             .caption
@@ -1070,22 +1099,31 @@ impl Ui<'_> {
             .get_or_insert_with(id, || NumberFieldState {
                 buffer: EditBuffer::from_text(&format_number(*value)),
                 last_value_bits: value.to_bits(),
+                pre_edit_value: *value,
                 editing: false,
             })
             .clone();
 
-        if !st.editing && st.last_value_bits != value.to_bits() {
+        if st.last_value_bits != value.to_bits() {
             st.buffer.set_text(&format_number(*value));
             st.last_value_bits = value.to_bits();
+            st.pre_edit_value = *value;
+            st.editing = false;
         }
 
         let mut changed = false;
         let apply_step = |val: &mut f64, delta: f64, st: &mut NumberFieldState| -> bool {
-            let next = (*val + delta).clamp(lo, hi);
-            if (next - *val).abs() > f64::EPSILON {
+            let base = if val.is_finite() {
+                val.clamp(lo, hi)
+            } else {
+                lo
+            };
+            let next = (base + delta).clamp(lo, hi);
+            if !val.is_finite() || (next - *val).abs() > f64::EPSILON {
                 *val = next;
                 st.buffer.set_text(&format_number(next));
                 st.last_value_bits = next.to_bits();
+                st.pre_edit_value = next;
                 st.editing = false;
                 true
             } else {
@@ -1111,14 +1149,21 @@ impl Ui<'_> {
                 changed |= apply_step(value, step * mult, &mut st);
             }
             if resp.focused {
-                st.editing = true;
+                if !st.editing {
+                    st.editing = true;
+                    st.pre_edit_value = *value;
+                }
                 let shift = self.input().modifiers.shift;
+                let frame_has_cmd_key = self.input().keys.iter().any(|k| {
+                    k.is_pressed_or_repeat()
+                        && (k.modifiers.ctrl || k.modifiers.alt || k.modifiers.meta)
+                });
                 if ctrl_shortcut_key(self.input(), fe_abi::input::KEY_A, 'a', false) {
                     st.buffer.select_all();
                     self.request_repaint();
                 }
                 let typed = self.input().text.clone();
-                if !typed.is_empty() {
+                if !typed.is_empty() && !frame_has_cmd_key {
                     let filtered: String = typed
                         .chars()
                         .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
@@ -1129,7 +1174,7 @@ impl Ui<'_> {
                             && parsed.is_finite()
                         {
                             let clamped = parsed.clamp(lo, hi);
-                            if (clamped - *value).abs() > f64::EPSILON {
+                            if !value.is_finite() || (clamped - *value).abs() > f64::EPSILON {
                                 *value = clamped;
                                 st.last_value_bits = clamped.to_bits();
                                 changed = true;
@@ -1144,7 +1189,7 @@ impl Ui<'_> {
                         && parsed.is_finite()
                     {
                         let clamped = parsed.clamp(lo, hi);
-                        if (clamped - *value).abs() > f64::EPSILON {
+                        if !value.is_finite() || (clamped - *value).abs() > f64::EPSILON {
                             *value = clamped;
                             st.last_value_bits = clamped.to_bits();
                             changed = true;
@@ -1157,7 +1202,7 @@ impl Ui<'_> {
                         && parsed.is_finite()
                     {
                         let clamped = parsed.clamp(lo, hi);
-                        if (clamped - *value).abs() > f64::EPSILON {
+                        if !value.is_finite() || (clamped - *value).abs() > f64::EPSILON {
                             *value = clamped;
                             st.last_value_bits = clamped.to_bits();
                             changed = true;
@@ -1194,17 +1239,23 @@ impl Ui<'_> {
                         && parsed.is_finite()
                     {
                         let clamped = parsed.clamp(lo, hi);
-                        if (clamped - *value).abs() > f64::EPSILON {
+                        if !value.is_finite() || (clamped - *value).abs() > f64::EPSILON {
                             *value = clamped;
                             changed = true;
                         }
                     }
                     st.buffer.set_text(&format_number(*value));
                     st.last_value_bits = value.to_bits();
+                    st.pre_edit_value = *value;
                     st.editing = false;
                     self.request_repaint();
                 }
                 if self.input().key_pressed(KEY_ESC) {
+                    let restore = st.pre_edit_value;
+                    if restore.to_bits() != value.to_bits() {
+                        *value = restore;
+                        changed = true;
+                    }
                     st.buffer.set_text(&format_number(*value));
                     st.last_value_bits = value.to_bits();
                     st.editing = false;
@@ -1215,13 +1266,14 @@ impl Ui<'_> {
                     && parsed.is_finite()
                 {
                     let clamped = parsed.clamp(lo, hi);
-                    if (clamped - *value).abs() > f64::EPSILON {
+                    if !value.is_finite() || (clamped - *value).abs() > f64::EPSILON {
                         *value = clamped;
                         changed = true;
                     }
                 }
                 st.buffer.set_text(&format_number(*value));
                 st.last_value_bits = value.to_bits();
+                st.pre_edit_value = *value;
                 st.editing = false;
             }
         }
@@ -1327,7 +1379,7 @@ impl Ui<'_> {
             self.available_size().w.max(80.0)
         };
         let rect = self.allocate(Size::new(width, 8.0));
-        let id = self.make_id(("progress_bar", rect.y.to_bits()));
+        let id = self.make_id(("progress_bar", rect.x.to_bits(), rect.y.to_bits()));
         self.record_widget(id, "progress_bar", "", rect);
         let f = if fraction.is_finite() {
             fraction.clamp(0.0, 1.0)
@@ -1413,6 +1465,7 @@ impl Ui<'_> {
 
         let mut focused_idx = None;
         let mut tab_rects: Vec<RectF> = Vec::with_capacity(titles.len());
+        let mut hovered_flags: Vec<bool> = Vec::with_capacity(titles.len());
         let mut x = rect.x;
         let label_style = self.fonts().label;
         for (i, &title) in titles.iter().enumerate() {
@@ -1424,6 +1477,7 @@ impl Ui<'_> {
             let tab_id = root_id.with_index(i);
             let mut resp = self.interact(tab_id, tab_rect, true);
             self.record_widget(tab_id, "tab", title, tab_rect);
+            hovered_flags.push(resp.hovered && enabled);
             if resp.hovered && enabled {
                 self.set_pointer(PointerShape::Hand);
             }
@@ -1442,10 +1496,11 @@ impl Ui<'_> {
         if enabled && focused_idx.is_some() && !titles.is_empty() {
             let len = titles.len();
             let prev = *active;
+            let cur = (*active).min(len - 1);
             if self.input().key_pressed(KEY_LEFT) {
-                *active = if *active == 0 { len - 1 } else { *active - 1 };
+                *active = if cur == 0 { len - 1 } else { cur - 1 };
             } else if self.input().key_pressed(KEY_RIGHT) {
-                *active = (*active + 1) % len;
+                *active = (cur + 1) % len;
             } else if self.input().key_pressed(KEY_HOME) {
                 *active = 0;
             } else if self.input().key_pressed(KEY_END) {
@@ -1468,9 +1523,7 @@ impl Ui<'_> {
             }
             let tab_id = root_id.with_index(i);
             let is_active = *active == i;
-            let hovered = self.input().pointer.pos.is_some_and(|pt| {
-                enabled && tab_rect.contains(pt.x, pt.y) && self.clip_rect().contains(pt.x, pt.y)
-            });
+            let hovered = hovered_flags.get(i).copied().unwrap_or(false);
             let fg = if !enabled {
                 colors.text3
             } else if is_active || hovered {
@@ -2012,13 +2065,22 @@ fn format_number(v: f64) -> String {
     if !v.is_finite() {
         return String::from("0");
     }
-    let rounded = if v >= 0.0 {
-        ((v * 1000.0 + 0.5) as i64) as f64 / 1000.0
+    if v == 0.0 {
+        return String::from("0");
+    }
+    let abs = v.abs();
+    if !(1e-3..1e12).contains(&abs) {
+        return format!("{v:e}");
+    }
+    let scaled = v * 1000.0;
+    let rounded_int = if scaled >= 0.0 {
+        (scaled + 0.5) as i64
     } else {
-        ((v * 1000.0 - 0.5) as i64) as f64 / 1000.0
+        (scaled - 0.5) as i64
     };
-    if (rounded - (rounded as i64 as f64)).abs() < 1e-6 {
-        format!("{}", rounded as i64)
+    let rounded = rounded_int as f64 / 1000.0;
+    if rounded_int % 1000 == 0 {
+        format!("{}", rounded_int / 1000)
     } else {
         let s = format!("{rounded:.3}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()

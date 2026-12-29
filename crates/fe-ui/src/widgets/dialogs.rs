@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use fe_abi::input::{KEY_ENTER, KEY_ESC, KEY_KPENTER};
-use fe_gfx::{Point, RectF};
+
 use fe_theme::icon_for_file;
 
 use crate::context::{DialogSpec, Ui};
@@ -257,26 +257,21 @@ impl Ui<'_> {
                     ui.empty_state("folder", "Empty folder", "No files or folders here.");
                 } else {
                     let count = st.entries.len();
-                    let colors = *ui.colors();
-                    let metrics = *ui.metrics();
-                    let size_style = ui.fonts().caption.color(colors.text2.premultiplied());
-                    ui.virtual_list(list_id, count, row_h, list_h, |vui, idx, row_rect| {
+                    ui.virtual_list(list_id, count, row_h, list_h, |vui, idx, _| {
                         let entry = &st.entries[idx];
                         let icon = icon_for_file(&entry.name, entry.is_dir);
                         let is_sel = st.selected_entry == Some(idx);
-                        let r = vui.list_item(&entry.name, Some(icon), is_sel);
-                        if !entry.is_dir {
-                            let sz = format_size(entry.size);
-                            let sm = vui.measure_text(&sz, size_style);
-                            vui.painter().text(
-                                Point::new(
-                                    (row_rect.right() - sm.w - metrics.space_2).max(row_rect.x),
-                                    row_rect.y + (row_rect.h - sm.h) * 0.5,
-                                ),
-                                sz,
-                                size_style,
-                            );
-                        }
+                        let size_text = if entry.is_dir {
+                            None
+                        } else {
+                            Some(format_size(entry.size))
+                        };
+                        let r = vui.list_item_with_trailing(
+                            &entry.name,
+                            Some(icon),
+                            size_text.as_deref(),
+                            is_sel,
+                        );
                         if r.double_clicked {
                             if entry.is_dir {
                                 navigate_to = Some(entry.full_path.clone());
@@ -342,8 +337,10 @@ impl Ui<'_> {
             self.request_repaint();
         }
 
-        let _ = RectF::new(0.0, 0.0, 0.0, 0.0);
-        if let Some(slot) = self.state_mut().get_mut::<FileChooserState>(id) {
+        if result != FileChooserResult::Pending {
+            self.state_mut().remove(id);
+            self.state_mut().remove(list_id);
+        } else if let Some(slot) = self.state_mut().get_mut::<FileChooserState>(id) {
             *slot = st;
         }
         result

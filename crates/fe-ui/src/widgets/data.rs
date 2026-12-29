@@ -16,6 +16,16 @@ const MIN_COLUMN_WIDTH: f32 = 48.0;
 impl Ui<'_> {
     /// Draws a list row with optional icon and selection highlight.
     pub fn list_item(&mut self, label: &str, icon: Option<&str>, selected: bool) -> Response {
+        self.list_item_with_trailing(label, icon, None, selected)
+    }
+
+    pub(crate) fn list_item_with_trailing(
+        &mut self,
+        label: &str,
+        icon: Option<&str>,
+        trailing: Option<&str>,
+        selected: bool,
+    ) -> Response {
         let metrics = *self.metrics();
         let colors = *self.colors();
         let enabled = self.is_enabled();
@@ -57,6 +67,11 @@ impl Ui<'_> {
         } else {
             self.fonts().body.color(fg.premultiplied())
         };
+        let trailing_style = self
+            .fonts()
+            .caption
+            .color(if enabled { colors.text2 } else { colors.text3 }.premultiplied());
+        let trailing_measured = trailing.map(|t| (t, self.measure_text(t, trailing_style)));
 
         {
             let mut p = self.painter();
@@ -74,7 +89,12 @@ impl Ui<'_> {
                 p.icon(icon_name, ir, icon_fg);
                 tx = ir.right() + metrics.space_2;
             }
-            let max_w = (rect.right() - tx - metrics.space_2).max(0.0);
+            let right_limit = if let Some((_, tm)) = trailing_measured {
+                (rect.right() - tm.w - metrics.space_2 * 2.0).max(tx)
+            } else {
+                rect.right() - metrics.space_2
+            };
+            let max_w = (right_limit - tx).max(0.0);
             let opts = LayoutOptions {
                 max_width: Some(max_w),
                 ellipsis: Ellipsis::End,
@@ -88,6 +108,16 @@ impl Ui<'_> {
                 style,
                 &opts,
             );
+            if let Some((t, tm)) = trailing_measured {
+                p.text(
+                    Point::new(
+                        (rect.right() - tm.w - metrics.space_2).max(rect.x),
+                        rect.y + (rect.h - tm.h) * 0.5,
+                    ),
+                    t,
+                    trailing_style,
+                );
+            }
         }
         if resp.keyboard_focused {
             draw_focus_ring(self, rect, metrics.radius_control);
@@ -323,7 +353,7 @@ impl Ui<'_> {
 
         for (i, col) in columns.iter_mut().enumerate() {
             let col_w = col.width.max(MIN_COLUMN_WIDTH);
-            let cell = RectF::new(x, rect.y, col_w, rect.h);
+            let mut cell = RectF::new(x, rect.y, col_w, rect.h);
             let handle_rect = RectF::new(cell.right() - handle_w * 0.5, cell.y, handle_w, cell.h);
             let handle_id = id.with_str("resize").with_index(i);
 
@@ -348,6 +378,7 @@ impl Ui<'_> {
             } else {
                 None
             };
+            cell.w = col.width.max(MIN_COLUMN_WIDTH);
 
             let left_inset = if prev_resizable { handle_w * 0.5 } else { 0.0 };
             let right_inset = if col.resizable { handle_w * 0.5 } else { 0.0 };

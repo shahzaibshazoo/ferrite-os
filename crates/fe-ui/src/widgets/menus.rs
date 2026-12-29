@@ -14,7 +14,7 @@ use crate::context::{PopupSpec, Ui};
 use crate::event::Response;
 use crate::geom::Size;
 use crate::id::Id;
-use crate::layout::StackLayout;
+use crate::layout::{ScrollState, StackLayout};
 
 use super::{MenuItem, draw_focus_ring};
 
@@ -67,6 +67,7 @@ impl Ui<'_> {
             highlighted: (*selected).min(items.len().saturating_sub(1)),
             popup_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
         });
+        st.highlighted = st.highlighted.min(items.len().saturating_sub(1));
 
         if st.open {
             let outside_click =
@@ -81,9 +82,11 @@ impl Ui<'_> {
         }
 
         let mut committed_open_key = false;
+        let mut scroll_to_highlighted = false;
         if st.open && enabled && !items.is_empty() {
             if self.input().key_pressed_or_repeat(KEY_DOWN) {
                 st.highlighted = (st.highlighted + 1) % items.len();
+                scroll_to_highlighted = true;
                 self.request_repaint();
             } else if self.input().key_pressed_or_repeat(KEY_UP) {
                 st.highlighted = if st.highlighted == 0 {
@@ -91,6 +94,15 @@ impl Ui<'_> {
                 } else {
                     st.highlighted - 1
                 };
+                scroll_to_highlighted = true;
+                self.request_repaint();
+            } else if self.input().key_pressed(KEY_HOME) {
+                st.highlighted = 0;
+                scroll_to_highlighted = true;
+                self.request_repaint();
+            } else if self.input().key_pressed(KEY_END) {
+                st.highlighted = items.len() - 1;
+                scroll_to_highlighted = true;
                 self.request_repaint();
             } else if self.input().key_pressed(KEY_ENTER) || self.input().key_pressed(KEY_KPENTER) {
                 if *selected != st.highlighted {
@@ -107,13 +119,16 @@ impl Ui<'_> {
             if resp.clicked {
                 st.open = !st.open;
                 st.highlighted = (*selected).min(items.len() - 1);
+                if st.open {
+                    scroll_to_highlighted = true;
+                }
                 self.request_repaint();
             } else if resp.focused && !st.open {
                 let prev = *selected;
                 if self.input().key_pressed(KEY_DOWN) {
-                    *selected = (*selected + 1).min(items.len() - 1);
+                    *selected = selected.saturating_add(1).min(items.len() - 1);
                 } else if self.input().key_pressed(KEY_UP) {
-                    *selected = selected.saturating_sub(1);
+                    *selected = selected.saturating_sub(1).min(items.len() - 1);
                 } else if self.input().key_pressed(KEY_HOME) {
                     *selected = 0;
                 } else if self.input().key_pressed(KEY_END) {
@@ -198,11 +213,31 @@ impl Ui<'_> {
         if st.open && enabled && !items.is_empty() {
             let row_h = metrics.menu_row_height;
             let visible = items.len().min(8);
-            let popup_h = visible as f32 * row_h
-                + (visible.saturating_sub(1) as f32) * metrics.space_1
-                + metrics.space_2 * 2.0;
+            let scrollable = items.len() > 8;
+            let viewport_h = if scrollable {
+                visible as f32 * row_h
+            } else {
+                visible as f32 * row_h + (visible.saturating_sub(1) as f32) * metrics.space_1
+            };
+            let popup_h = viewport_h + metrics.space_2 * 2.0;
             let popup_w = rect.w.max(140.0);
             let popup_size = Size::new(popup_w, popup_h);
+            let scroll_id = popup_id.with_str("scroll");
+            if scrollable && scroll_to_highlighted {
+                let scroll = self
+                    .state_mut()
+                    .get_or_insert_with(scroll_id, ScrollState::default);
+                let item_top = st.highlighted as f32 * row_h;
+                let item_bottom = item_top + row_h;
+                if item_top < scroll.offset.y {
+                    scroll.offset.y = item_top;
+                } else if item_bottom > scroll.offset.y + viewport_h {
+                    scroll.offset.y = (item_bottom - viewport_h).max(0.0);
+                }
+                let max_y = (items.len() as f32 * row_h - viewport_h).max(0.0);
+                scroll.offset.y = scroll.offset.y.clamp(0.0, max_y);
+            }
+
             let mut chosen = None;
             let mut hovered_idx = None;
             let mut captured_rect = RectF::new(0.0, 0.0, 0.0, 0.0);
@@ -216,72 +251,45 @@ impl Ui<'_> {
                 },
                 |ui| {
                     captured_rect = ui.clip_rect();
-                    for (i, &item) in items.iter().enumerate() {
-                        let row_rect = ui.allocate(Size::new(ui.available_size().w, row_h));
-                        let row_id = popup_id.with_index(i);
-                        let row_resp = ui.interact(row_id, row_rect, false);
-                        ui.record_widget(row_id, "combo_item", item, row_rect);
-                        if row_resp.hovered {
-                            ui.set_pointer(PointerShape::Hand);
-                            hovered_idx = Some(i);
-                        }
-                        if row_resp.clicked {
-                            chosen = Some(i);
-                        }
-                        let is_sel = *selected == i;
-                        let is_hl = st.highlighted == i || row_resp.hovered;
-                        let bg = if is_hl {
-                            colors.hover
-                        } else if is_sel {
-                            colors.accent_soft
-                        } else {
-                            Color::TRANSPARENT
-                        };
-                        let item_style = if is_sel {
-                            ui.fonts().strong.color(colors.text.premultiplied())
-                        } else {
-                            ui.fonts().body.color(colors.text.premultiplied())
-                        };
-                        let mut p = ui.painter();
-                        if bg != Color::TRANSPARENT {
-                            p.fill_round_rect(row_rect, metrics.radius_small, bg);
-                        }
-                        let check_w = metrics.icon_small;
-                        if is_sel {
-                            p.icon(
-                                "check",
-                                RectF::new(
-                                    row_rect.x + metrics.space_1,
-                                    row_rect.y + (row_rect.h - check_w) * 0.5,
-                                    check_w,
-                                    check_w,
-                                ),
-                                colors.accent,
+                    if scrollable {
+                        ui.virtual_list(scroll_id, items.len(), row_h, viewport_h, |vui, i, _| {
+                            let row_rect = vui.allocate(Size::new(vui.available_size().w, row_h));
+                            draw_combo_row(
+                                vui,
+                                popup_id,
+                                i,
+                                items[i],
+                                row_rect,
+                                *selected == i,
+                                st.highlighted == i,
+                                &mut hovered_idx,
+                                &mut chosen,
+                            );
+                        });
+                    } else {
+                        for (i, &item) in items.iter().enumerate() {
+                            let row_rect = ui.allocate(Size::new(ui.available_size().w, row_h));
+                            draw_combo_row(
+                                ui,
+                                popup_id,
+                                i,
+                                item,
+                                row_rect,
+                                *selected == i,
+                                st.highlighted == i,
+                                &mut hovered_idx,
+                                &mut chosen,
                             );
                         }
-                        let tx = row_rect.x + metrics.space_2 + check_w;
-                        let opts = LayoutOptions {
-                            max_width: Some((row_rect.right() - tx - metrics.space_2).max(0.0)),
-                            ellipsis: Ellipsis::End,
-                            align: Align::Left,
-                            wrap: Wrap::None,
-                            ..LayoutOptions::default()
-                        };
-                        p.text_layout(
-                            Point::new(
-                                tx,
-                                row_rect.y + (row_rect.h - item_style.size * 1.35) * 0.5,
-                            ),
-                            item,
-                            item_style,
-                            &opts,
-                        );
                     }
                 },
             );
             st.popup_rect = captured_rect;
-            if let Some(hi) = hovered_idx {
+            if let Some(hi) = hovered_idx
+                && st.highlighted != hi
+            {
                 st.highlighted = hi;
+                self.request_repaint();
             }
             if let Some(idx) = chosen {
                 if *selected != idx {
@@ -528,6 +536,17 @@ pub(crate) fn draw_popup_menu(
     items: &[MenuItem],
     open: &mut bool,
 ) -> Option<usize> {
+    draw_popup_menu_with_options(ui, popup_id, anchor, items, open, false)
+}
+
+pub(crate) fn draw_popup_menu_with_options(
+    ui: &mut Ui<'_>,
+    popup_id: Id,
+    anchor: RectF,
+    items: &[MenuItem],
+    open: &mut bool,
+    suppress_keyboard: bool,
+) -> Option<usize> {
     if !*open || items.is_empty() {
         return None;
     }
@@ -539,17 +558,34 @@ pub(crate) fn draw_popup_menu(
         .get_or_insert_with(popup_id, PopupMenuState::default);
 
     // Check dismissal against both parent menu rect and active submenu rect.
-    if ui.input().popup_dismissed || ui.input().key_pressed(KEY_ESC) {
-        if st.open_submenu.is_some() && ui.input().key_pressed(KEY_ESC) {
-            st.open_submenu = None;
-            st.submenu_rect = None;
-        } else {
-            *open = false;
-        }
+    if ui.input().popup_dismissed {
+        *open = false;
+        st.highlighted = None;
+        st.open_submenu = None;
+        st.submenu_rect = None;
         *ui.state_mut()
             .get_or_insert_with(popup_id, PopupMenuState::default) = st;
         ui.request_repaint();
         return None;
+    }
+
+    let mut closed_submenu_this_frame = false;
+    if !suppress_keyboard && ui.input().key_pressed(KEY_ESC) {
+        if st.open_submenu.is_some() {
+            st.open_submenu = None;
+            st.submenu_rect = None;
+            closed_submenu_this_frame = true;
+            ui.request_repaint();
+        } else {
+            *open = false;
+            st.highlighted = None;
+            st.open_submenu = None;
+            st.submenu_rect = None;
+            *ui.state_mut()
+                .get_or_insert_with(popup_id, PopupMenuState::default) = st;
+            ui.request_repaint();
+            return None;
+        }
     }
 
     if ui.input().pointer.primary_pressed()
@@ -562,6 +598,7 @@ pub(crate) fn draw_popup_menu(
         let in_anchor = anchor.w > 1.0 && anchor.h > 1.0 && anchor.contains(pos.x, pos.y);
         if st.menu_rect.w > 0.0 && !in_main && !in_sub && !in_anchor {
             *open = false;
+            st.highlighted = None;
             st.open_submenu = None;
             st.submenu_rect = None;
             *ui.state_mut()
@@ -573,44 +610,52 @@ pub(crate) fn draw_popup_menu(
 
     // Keyboard navigation when no submenu currently owns navigation.
     let mut kb_activate = None;
-    if st.open_submenu.is_none() {
-        if ui.input().key_pressed_or_repeat(KEY_DOWN) {
-            st.highlighted = next_enabled_item(items, st.highlighted, true);
-            ui.request_repaint();
-        } else if ui.input().key_pressed_or_repeat(KEY_UP) {
-            st.highlighted = next_enabled_item(items, st.highlighted, false);
-            ui.request_repaint();
-        } else if ui.input().key_pressed(KEY_RIGHT)
-            && let Some(idx) = st.highlighted
-            && items
-                .get(idx)
-                .is_some_and(|it| it.enabled && !it.submenu.is_empty())
-        {
-            st.open_submenu = Some(idx);
-            ui.request_repaint();
-        } else if (ui.input().key_pressed(KEY_ENTER)
-            || ui.input().key_pressed(KEY_KPENTER)
-            || ui.input().key_pressed(KEY_SPACE))
-            && let Some(idx) = st.highlighted
-            && let Some(it) = items.get(idx)
-            && it.enabled
-        {
-            if !it.submenu.is_empty() {
+    let mut opened_submenu_this_frame = false;
+    if !suppress_keyboard && !closed_submenu_this_frame {
+        if st.open_submenu.is_none() {
+            if ui.input().key_pressed_or_repeat(KEY_DOWN) {
+                st.highlighted = next_enabled_item(items, st.highlighted, true);
+                ui.request_repaint();
+            } else if ui.input().key_pressed_or_repeat(KEY_UP) {
+                st.highlighted = next_enabled_item(items, st.highlighted, false);
+                ui.request_repaint();
+            } else if ui.input().key_pressed(KEY_RIGHT)
+                && let Some(idx) = st.highlighted
+                && items
+                    .get(idx)
+                    .is_some_and(|it| it.enabled && !it.submenu.is_empty())
+            {
                 st.open_submenu = Some(idx);
-            } else {
-                kb_activate = Some(idx);
+                opened_submenu_this_frame = true;
+                ui.request_repaint();
+            } else if (ui.input().key_pressed(KEY_ENTER)
+                || ui.input().key_pressed(KEY_KPENTER)
+                || ui.input().key_pressed(KEY_SPACE))
+                && let Some(idx) = st.highlighted
+                && let Some(it) = items.get(idx)
+                && it.enabled
+            {
+                if !it.submenu.is_empty() {
+                    st.open_submenu = Some(idx);
+                    opened_submenu_this_frame = true;
+                } else {
+                    kb_activate = Some(idx);
+                }
+                ui.request_repaint();
             }
+        } else if ui.input().key_pressed(KEY_LEFT) {
+            st.open_submenu = None;
+            st.submenu_rect = None;
             ui.request_repaint();
         }
-    } else if ui.input().key_pressed(KEY_LEFT) {
-        st.open_submenu = None;
-        st.submenu_rect = None;
-        ui.request_repaint();
     }
 
+    let prev_highlighted = st.highlighted;
+    let prev_open_submenu = st.open_submenu;
     let size = measure_menu_size(ui, items);
     let mut chosen = kb_activate;
     let mut hovered_row = None;
+    let mut hovered_row_rect = None;
     let mut submenu_anchor = None;
     let mut menu_rect = RectF::new(0.0, 0.0, 0.0, 0.0);
 
@@ -652,10 +697,15 @@ pub(crate) fn draw_popup_menu(
                 if item.enabled && row_resp.hovered {
                     pui.set_pointer(PointerShape::Hand);
                     hovered_row = Some(i);
+                    hovered_row_rect = Some(row_r);
                 }
                 if item.enabled && row_resp.clicked {
                     if !item.submenu.is_empty() {
+                        if st.open_submenu != Some(i) {
+                            opened_submenu_this_frame = true;
+                        }
                         st.open_submenu = Some(i);
+                        submenu_anchor = Some(row_r);
                     } else {
                         chosen = Some(i);
                     }
@@ -774,11 +824,20 @@ pub(crate) fn draw_popup_menu(
     if let Some(hi) = hovered_row {
         st.highlighted = Some(hi);
         if items.get(hi).is_some_and(|it| !it.submenu.is_empty()) {
+            if st.open_submenu != Some(hi) {
+                opened_submenu_this_frame = true;
+            }
             st.open_submenu = Some(hi);
+            if submenu_anchor.is_none() {
+                submenu_anchor = hovered_row_rect;
+            }
         } else if st.open_submenu.is_some() {
             st.open_submenu = None;
             st.submenu_rect = None;
         }
+    }
+    if st.highlighted != prev_highlighted || st.open_submenu != prev_open_submenu {
+        ui.request_repaint();
     }
 
     // Render active nested submenu as a side-anchored popup.
@@ -788,10 +847,23 @@ pub(crate) fn draw_popup_menu(
         && let Some(row_r) = submenu_anchor
     {
         let sub_id = popup_id.with_str("sub").with_index(sub_idx);
+        if opened_submenu_this_frame
+            && let Some(sub_st) = ui.state_mut().get_mut::<PopupMenuState>(sub_id)
+        {
+            sub_st.highlighted = None;
+            sub_st.open_submenu = None;
+            sub_st.submenu_rect = None;
+        }
         let sub_anchor = RectF::new(row_r.right() + 2.0, row_r.y - metrics.space_2, 1.0, 1.0);
         let mut sub_open = true;
-        let sub_choice =
-            draw_popup_menu(ui, sub_id, sub_anchor, &parent_item.submenu, &mut sub_open);
+        let sub_choice = draw_popup_menu_with_options(
+            ui,
+            sub_id,
+            sub_anchor,
+            &parent_item.submenu,
+            &mut sub_open,
+            opened_submenu_this_frame,
+        );
         let sub_rect = ui
             .state()
             .get::<PopupMenuState>(sub_id)
@@ -812,6 +884,7 @@ pub(crate) fn draw_popup_menu(
 
     if chosen.is_some() {
         *open = false;
+        st.highlighted = None;
         st.open_submenu = None;
         st.submenu_rect = None;
         ui.request_repaint();
@@ -820,6 +893,76 @@ pub(crate) fn draw_popup_menu(
     *ui.state_mut()
         .get_or_insert_with(popup_id, PopupMenuState::default) = st;
     chosen
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_combo_row(
+    ui: &mut Ui<'_>,
+    popup_id: Id,
+    i: usize,
+    item: &str,
+    row_rect: RectF,
+    is_sel: bool,
+    is_highlighted: bool,
+    hovered_idx: &mut Option<usize>,
+    chosen: &mut Option<usize>,
+) {
+    let metrics = *ui.metrics();
+    let colors = *ui.colors();
+    let row_id = popup_id.with_index(i);
+    let row_resp = ui.interact(row_id, row_rect, false);
+    ui.record_widget(row_id, "combo_item", item, row_rect);
+    if row_resp.hovered {
+        ui.set_pointer(PointerShape::Hand);
+        *hovered_idx = Some(i);
+    }
+    if row_resp.clicked {
+        *chosen = Some(i);
+    }
+    let is_hl = is_highlighted || row_resp.hovered;
+    let bg = if is_hl {
+        colors.hover
+    } else if is_sel {
+        colors.accent_soft
+    } else {
+        Color::TRANSPARENT
+    };
+    let item_style = if is_sel {
+        ui.fonts().strong.color(colors.text.premultiplied())
+    } else {
+        ui.fonts().body.color(colors.text.premultiplied())
+    };
+    let mut p = ui.painter();
+    if bg != Color::TRANSPARENT {
+        p.fill_round_rect(row_rect, metrics.radius_small, bg);
+    }
+    let check_w = metrics.icon_small;
+    if is_sel {
+        p.icon(
+            "check",
+            RectF::new(
+                row_rect.x + metrics.space_1,
+                row_rect.y + (row_rect.h - check_w) * 0.5,
+                check_w,
+                check_w,
+            ),
+            colors.accent,
+        );
+    }
+    let tx = row_rect.x + metrics.space_2 + check_w;
+    let opts = LayoutOptions {
+        max_width: Some((row_rect.right() - tx - metrics.space_2).max(0.0)),
+        ellipsis: Ellipsis::End,
+        align: Align::Left,
+        wrap: Wrap::None,
+        ..LayoutOptions::default()
+    };
+    p.text_layout(
+        Point::new(tx, row_rect.y + (row_rect.h - item_style.size * 1.35) * 0.5),
+        item,
+        item_style,
+        &opts,
+    );
 }
 
 fn measure_menu_size(ui: &Ui<'_>, items: &[MenuItem]) -> Size {
