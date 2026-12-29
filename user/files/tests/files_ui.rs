@@ -706,3 +706,117 @@ fn render_screenshots_light_and_dark_all_states() {
         }
     }
 }
+
+#[test]
+fn search_focus_isolates_backspace_delete_and_ctrl_l_focuses_location() {
+    let sb = TestSandbox::new("search_focus_isolation");
+    let sub = sb.home.join("work");
+    let target_dir = sb.home.join("dest");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&target_dir).unwrap();
+    let keep_file = sub.join("report.txt");
+    std::fs::write(&keep_file, b"important").unwrap();
+
+    let (app, _) = sb.make_app(
+        Some(sub.to_string_lossy().into_owned()),
+        FilesConfig::default(),
+    );
+    let mut ta = TestApp::new(app, TestConfig::new(1024.0, 640.0)).expect("TestApp");
+    ta.step();
+
+    // Select report.txt so Delete would trash it if search focus were broken.
+    let row = ta
+        .find_by_label("report.txt")
+        .expect("report.txt row")
+        .center();
+    ta.click_at(row.x, row.y);
+    assert_eq!(ta.app().selected_paths().len(), 1);
+
+    // Ctrl+F must genuinely focus the fe-ui search field.
+    ta.press_key(
+        fe_abi::input::KEY_F,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.step();
+    ta.type_text("rep");
+    ta.step();
+    // Backspace while search is focused must edit query, NOT navigate up to parent folder.
+    ta.press_key(fe_abi::input::KEY_BACKSPACE, Modifiers::default());
+    ta.step();
+    assert_eq!(ta.app().current_dir(), sub.to_string_lossy());
+    // Delete while search is focused must NOT move report.txt to Trash.
+    ta.press_key(fe_abi::input::KEY_DELETE, Modifiers::default());
+    ta.step();
+    assert!(
+        keep_file.exists(),
+        "Delete inside focused search field must not trash selection"
+    );
+
+    // Ctrl+L must genuinely focus the Location text field so typing + Enter navigates there.
+    ta.press_key(
+        fe_abi::input::KEY_L,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.step();
+    ta.press_key(
+        fe_abi::input::KEY_A,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.type_text(&target_dir.to_string_lossy());
+    ta.press_key(KEY_ENTER, Modifiers::default());
+    ta.step();
+    assert_eq!(ta.app().current_dir(), target_dir.to_string_lossy());
+}
+
+#[test]
+fn twenty_thousand_entries_select_all_stays_fast() {
+    let sb = TestSandbox::new("perf_20k_select_all");
+    let big = sb.home.join("huge_sel");
+    std::fs::create_dir_all(&big).unwrap();
+    for i in 0..20_000usize {
+        let p = big.join(format!("item_{i:05}.txt"));
+        std::fs::File::create(&p).unwrap();
+    }
+
+    let (app, _) = sb.make_app(
+        Some(big.to_string_lossy().into_owned()),
+        FilesConfig::default(),
+    );
+    let mut ta = TestApp::new(app, TestConfig::new(1280.0, 720.0)).expect("TestApp");
+    ta.step();
+    assert_eq!(ta.app().entries().len(), 20_000);
+
+    // Ctrl+A selects all 20,000 entries; rendering must remain O(visible * log N), not O(N^2).
+    ta.press_key(
+        fe_abi::input::KEY_A,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.step();
+    assert_eq!(ta.app().selected_paths().len(), 20_000);
+
+    let mut samples = Vec::new();
+    for _ in 0..15 {
+        let t0 = Instant::now();
+        ta.step();
+        samples.push(t0.elapsed());
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    eprintln!("20,000 entries ALL-SELECTED list median frame time: {median:?}");
+    assert!(
+        median < Duration::from_millis(25),
+        "20k all-selected median frame time too slow: {median:?}"
+    );
+}

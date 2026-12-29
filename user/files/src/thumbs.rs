@@ -47,6 +47,7 @@ struct CacheItem {
 
 struct ThumbShared {
     queue: VecDeque<ThumbKey>,
+    in_flight: Option<ThumbKey>,
     cache: Vec<CacheItem>,
     tick: u64,
     shutdown: bool,
@@ -64,6 +65,7 @@ impl ThumbCache {
         let shared = Arc::new((
             Mutex::new(ThumbShared {
                 queue: VecDeque::new(),
+                in_flight: None,
                 cache: Vec::new(),
                 tick: 0,
                 shutdown: false,
@@ -108,7 +110,7 @@ impl ThumbCache {
             };
         }
 
-        if !guard.queue.iter().any(|k| k == &key) {
+        if guard.in_flight.as_ref() != Some(&key) && !guard.queue.iter().any(|k| k == &key) {
             if guard.queue.len() >= MAX_PENDING_JOBS {
                 guard.queue.pop_back();
             }
@@ -164,7 +166,9 @@ fn thumb_worker_loop(shared: Arc<(Mutex<ThumbShared>, Condvar)>, proxy: Option<P
             if guard.shutdown {
                 return;
             }
-            guard.queue.pop_front()
+            let popped = guard.queue.pop_front();
+            guard.in_flight = popped.clone();
+            popped
         };
         let Some(key) = key else { continue };
 
@@ -174,6 +178,7 @@ fn thumb_worker_loop(shared: Arc<(Mutex<ThumbShared>, Condvar)>, proxy: Option<P
         };
 
         let mut guard = lock_unpoison(lock);
+        guard.in_flight = None;
         if guard.shutdown {
             return;
         }

@@ -348,7 +348,7 @@ fn is_user_visible_mount(dev: &str, mount: &str, fstype: &str) -> bool {
 }
 
 fn unescape_proc_mount(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut raw = Vec::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -357,14 +357,14 @@ fn unescape_proc_mount(s: &str) -> String {
             && let Ok(oct) = core::str::from_utf8(&bytes[i + 1..i + 4])
             && let Ok(val) = u8::from_str_radix(oct, 8)
         {
-            out.push(val as char);
+            raw.push(val);
             i += 4;
             continue;
         }
-        out.push(bytes[i] as char);
+        raw.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&raw).into_owned()
 }
 
 /// Builds the full Places sidebar list for `home_dir` and `trash_root`.
@@ -943,6 +943,7 @@ impl SearchWorker {
 
 impl Drop for SearchWorker {
     fn drop(&mut self) {
+        self.gen_counter.fetch_add(1, AtomicOrd::SeqCst);
         self.cancel_flag.store(true, AtomicOrd::SeqCst);
         let (lock, cvar) = &*self.shared;
         {
@@ -973,13 +974,16 @@ fn search_worker_loop(
             if guard.shutdown {
                 return;
             }
-            guard.pending.take()
+            let next = guard.pending.take();
+            if next.is_some() {
+                cancel_flag.store(false, AtomicOrd::SeqCst);
+            }
+            next
         };
         let Some(req) = req else { continue };
         if gen_counter.load(AtomicOrd::SeqCst) != req.generation {
             continue;
         }
-        cancel_flag.store(false, AtomicOrd::SeqCst);
 
         let q = req.query.trim().to_ascii_lowercase();
         let mut stack: Vec<(String, String, usize)> =

@@ -1,11 +1,11 @@
 //! Main graphical file manager application built on `fe-ui`.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicBool;
 use core::time::Duration;
 
 use fe_abi::input::{
@@ -16,7 +16,7 @@ use fe_abi::input::{
 use fe_font::{Align, Ellipsis, LayoutOptions, Wrap};
 use fe_gfx::{Color, Point, RectF};
 use fe_ui::{
-    App, DialogSpec, KeyAction, LabelStyle, MenuItem, Modifiers, PointerButton, PointerShape,
+    App, DialogSpec, Id, KeyAction, LabelStyle, MenuItem, Modifiers, PointerButton, PointerShape,
     Proxy, Size, SortOrder, StackLayout, TableColumn, TextFieldOptions, Ui, UiEvent,
 };
 use fe_ulib::process::{Child, Command, Stdio};
@@ -281,6 +281,10 @@ pub struct FilesApp {
     entries: Vec<FileEntry>,
     load_error: Option<String>,
     selected_paths: Vec<String>,
+    selected_set: BTreeSet<String>,
+    selected_bytes: u64,
+    current_dir_free_space: Option<u64>,
+    search_field_id: Option<Id>,
     focus_index: Option<usize>,
     anchor_index: Option<usize>,
     last_mtime_token: Option<(i64, u64)>,
@@ -366,6 +370,10 @@ impl FilesApp {
             entries: Vec::new(),
             load_error: None,
             selected_paths: Vec::new(),
+            selected_set: BTreeSet::new(),
+            selected_bytes: 0,
+            current_dir_free_space: None,
+            search_field_id: None,
             focus_index: None,
             anchor_index: None,
             last_mtime_token: None,
@@ -515,7 +523,7 @@ impl FilesApp {
         self.location_text = self.current_dir.clone();
         self.clear_search();
         self.inline_rename = None;
-        self.selected_paths.clear();
+        self.clear_selection();
         self.focus_index = None;
         self.anchor_index = None;
         self.thumbs.clear_pending();
@@ -537,7 +545,7 @@ impl FilesApp {
             self.location_editing = false;
             self.location_text = prev;
             self.clear_search();
-            self.selected_paths.clear();
+            self.clear_selection();
             self.focus_index = None;
             self.anchor_index = None;
             self.thumbs.clear_pending();
@@ -554,7 +562,7 @@ impl FilesApp {
             self.location_editing = false;
             self.location_text = next;
             self.clear_search();
-            self.selected_paths.clear();
+            self.clear_selection();
             self.focus_index = None;
             self.anchor_index = None;
             self.thumbs.clear_pending();
@@ -603,11 +611,12 @@ impl FilesApp {
             Err(err) => {
                 self.entries.clear();
                 self.load_error = Some(err);
-                self.selected_paths.clear();
+                self.clear_selection();
                 self.focus_index = None;
                 self.anchor_index = None;
             }
         }
+        self.current_dir_free_space = model::volume_space(&self.current_dir).map(|(free, _)| free);
         self.last_mtime_token = model::folder_mtime_token(&self.current_dir, self.in_trash);
         self.last_mtime_check = Instant::now();
         self.refresh_trash_count();
@@ -746,9 +755,31 @@ impl FilesApp {
         }
     }
 
+    fn clear_selection(&mut self) {
+        self.selected_paths.clear();
+        self.selected_set.clear();
+        self.selected_bytes = 0;
+    }
+
+    fn recompute_selection_cache(&mut self) {
+        self.selected_set.clear();
+        for p in &self.selected_paths {
+            self.selected_set.insert(p.clone());
+        }
+        self.selected_bytes = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir && self.selected_set.contains(&e.path))
+            .map(|e| e.size)
+            .sum();
+    }
+
     fn prune_selection(&mut self) {
-        self.selected_paths
-            .retain(|p| self.entries.iter().any(|e| &e.path == p));
+        if !self.selected_paths.is_empty() {
+            let present: BTreeSet<&str> = self.entries.iter().map(|e| e.path.as_str()).collect();
+            self.selected_paths.retain(|p| present.contains(p.as_str()));
+        }
+        self.recompute_selection_cache();
         if let Some(idx) = self.focus_index
             && idx >= self.entries.len()
         {
@@ -762,13 +793,18 @@ impl FilesApp {
     }
 
     fn is_selected(&self, path: &str) -> bool {
-        self.selected_paths.iter().any(|p| p == path)
+        self.selected_set.contains(path)
     }
 
     fn select_single(&mut self, idx: usize) {
         if let Some(ent) = self.entries.get(idx) {
+            let path = ent.path.clone();
+            let bytes = if ent.is_dir { 0 } else { ent.size };
             self.selected_paths.clear();
-            self.selected_paths.push(ent.path.clone());
+            self.selected_set.clear();
+            self.selected_paths.push(path.clone());
+            self.selected_set.insert(path);
+            self.selected_bytes = bytes;
             self.focus_index = Some(idx);
             self.anchor_index = Some(idx);
         }
@@ -776,10 +812,17 @@ impl FilesApp {
 
     fn toggle_select(&mut self, idx: usize) {
         if let Some(ent) = self.entries.get(idx) {
-            if let Some(pos) = self.selected_paths.iter().position(|p| p == &ent.path) {
-                self.selected_paths.remove(pos);
+            let path = ent.path.clone();
+            let bytes = if ent.is_dir { 0 } else { ent.size };
+            if self.selected_set.remove(&path) {
+                if let Some(pos) = self.selected_paths.iter().position(|p| p == &path) {
+                    self.selected_paths.remove(pos);
+                }
+                self.selected_bytes = self.selected_bytes.saturating_sub(bytes);
             } else {
-                self.selected_paths.push(ent.path.clone());
+                self.selected_set.insert(path.clone());
+                self.selected_paths.push(path);
+                self.selected_bytes = self.selected_bytes.saturating_add(bytes);
             }
             self.focus_index = Some(idx);
             self.anchor_index = Some(idx);
@@ -798,19 +841,32 @@ impl FilesApp {
             (target, anchor)
         };
         if !additive {
-            self.selected_paths.clear();
+            self.clear_selection();
         }
         for i in lo..=hi {
-            let p = &self.entries[i].path;
-            if !self.selected_paths.iter().any(|s| s == p) {
-                self.selected_paths.push(p.clone());
+            let ent = &self.entries[i];
+            if self.selected_set.insert(ent.path.clone()) {
+                self.selected_paths.push(ent.path.clone());
+                if !ent.is_dir {
+                    self.selected_bytes = self.selected_bytes.saturating_add(ent.size);
+                }
             }
         }
         self.focus_index = Some(target);
     }
 
     fn select_all(&mut self) {
-        self.selected_paths = self.entries.iter().map(|e| e.path.clone()).collect();
+        self.selected_paths.clear();
+        self.selected_set.clear();
+        self.selected_bytes = 0;
+        self.selected_paths.reserve(self.entries.len());
+        for ent in &self.entries {
+            self.selected_paths.push(ent.path.clone());
+            self.selected_set.insert(ent.path.clone());
+            if !ent.is_dir {
+                self.selected_bytes = self.selected_bytes.saturating_add(ent.size);
+            }
+        }
         if !self.entries.is_empty() && self.focus_index.is_none() {
             self.focus_index = Some(0);
             self.anchor_index = Some(0);
@@ -1090,7 +1146,7 @@ impl FilesApp {
             self.set_error(format!("Could not read properties for \"{target_path}\"."));
             return;
         };
-        let perm_bits = ent.mode & 0o777;
+        let perm_bits = ent.mode & 0o7777;
         self.properties_dialog = Some(PropertiesDialog {
             path: ent.path,
             name: ent.name,
@@ -1143,10 +1199,20 @@ impl FilesApp {
             || self.ops.snapshot().conflict.is_some()
     }
 
+    fn has_blocking_modal(&self) -> bool {
+        self.create_dialog.is_some()
+            || self.properties_dialog.is_some()
+            || self.confirm_modal.is_some()
+            || self.ops.snapshot().conflict.is_some()
+    }
+
     fn handle_keyboard(&mut self, ui: &mut Ui<'_>) {
-        // Check whether search field currently owns focus.
-        let search_id = ui.make_id("files_search_field");
+        // Check whether search field currently owns focus using its actual fe-ui widget Id.
+        let search_id = self
+            .search_field_id
+            .unwrap_or_else(|| ui.make_id(("text_field", "search")));
         let search_focused = ui.is_focused(search_id);
+        let blocking_modal = self.has_blocking_modal();
 
         let keys: Vec<_> = ui.input().keys.clone();
         for ev in keys {
@@ -1155,14 +1221,15 @@ impl FilesApp {
             }
             let m = ev.modifiers;
 
-            // Global shortcuts that work even from search/location bars.
-            if m.ctrl && !m.alt && !m.shift && ev.code == KEY_L {
+            // Global shortcuts that work from main view or search/location bars,
+            // but must not hijack focus while a modal dialog is open.
+            if !blocking_modal && m.ctrl && !m.alt && !m.shift && ev.code == KEY_L {
                 self.location_editing = true;
                 self.location_text = self.current_dir.clone();
                 self.location_focus_requested = true;
                 continue;
             }
-            if m.ctrl && !m.alt && !m.shift && ev.code == KEY_F {
+            if !blocking_modal && m.ctrl && !m.alt && !m.shift && ev.code == KEY_F {
                 self.location_editing = false;
                 self.search_focus_requested = true;
                 continue;
@@ -1204,7 +1271,7 @@ impl FilesApp {
                     continue;
                 }
                 if !self.selected_paths.is_empty() {
-                    self.selected_paths.clear();
+                    self.clear_selection();
                     continue;
                 }
             }
@@ -1320,7 +1387,8 @@ impl FilesApp {
                 };
                 if let Some(next_idx) = next_opt {
                     if self.focus_index.is_none() {
-                        self.select_single(0);
+                        let initial = if ev.code == KEY_END { len - 1 } else { 0 };
+                        self.select_single(initial);
                     } else if m.shift {
                         self.select_range(next_idx, false);
                     } else {
@@ -1418,7 +1486,7 @@ impl FilesApp {
         if self.location_editing {
             let mut commit_path: Option<String> = None;
             ui.with_rect(loc_rect, StackLayout::row(0.0), |ui| {
-                let loc_id = ui.make_id("files_location_input");
+                let loc_id = ui.make_id(("text_field", "Location"));
                 if self.location_focus_requested {
                     ui.request_focus(loc_id);
                     self.location_focus_requested = false;
@@ -1549,12 +1617,13 @@ impl FilesApp {
         let search_rect = RectF::new(right_start, btn_y, search_w, btn_sz);
         let prev_query = self.search_query.clone();
         ui.with_rect(search_rect, StackLayout::row(0.0), |ui| {
-            let sid = ui.make_id("files_search_field");
+            let sid = ui.make_id(("text_field", "search"));
             if self.search_focus_requested {
                 ui.request_focus(sid);
                 self.search_focus_requested = false;
             }
-            let _ = ui.search_field(&mut self.search_query, "Search folder...");
+            let resp = ui.search_field(&mut self.search_query, "Search folder...");
+            self.search_field_id = Some(resp.id);
         });
         if self.search_query != prev_query {
             self.start_background_search();
@@ -2064,7 +2133,7 @@ impl FilesApp {
                     30.0,
                 );
                 ui.with_rect(input_r, StackLayout::row(0.0), |ui| {
-                    let rid = ui.make_id("files_inline_rename_input");
+                    let rid = ui.make_id(("text_field", "New name"));
                     if ren.focus_requested {
                         ui.request_focus(rid);
                         ren.focus_requested = false;
@@ -2255,21 +2324,21 @@ impl FilesApp {
         let mut folder_drops: Vec<(String, RectF, bool)> = Vec::new();
 
         let entries_ptr = &self.entries;
-        let selected_ref = &self.selected_paths;
+        let selected_ref = &self.selected_set;
         let hover_drop_ref = self.hover_drop_target.as_deref();
         let in_trash = self.in_trash;
         let is_search = !self.search_query.trim().is_empty();
-        let cut_paths: &[String] = match &self.clipboard {
-            Some(c) if c.mode == ClipboardMode::Cut => &c.paths,
-            _ => &[],
+        let cut_set: BTreeSet<&str> = match &self.clipboard {
+            Some(c) if c.mode == ClipboardMode::Cut => c.paths.iter().map(String::as_str).collect(),
+            _ => BTreeSet::new(),
         };
 
         ui.with_rect(vp, StackLayout::column(0.0), |ui| {
             let _range =
                 ui.virtual_list(list_id, count, LIST_ROW_HEIGHT, vp.h, |ui, idx, row_r| {
                     let ent = &entries_ptr[idx];
-                    let selected = selected_ref.iter().any(|p| p == &ent.path);
-                    let is_cut = cut_paths.iter().any(|p| p == &ent.path);
+                    let selected = selected_ref.contains(&ent.path);
+                    let is_cut = !cut_set.is_empty() && cut_set.contains(ent.path.as_str());
                     let drop_hot = ent.is_dir && hover_drop_ref == Some(ent.path.as_str());
 
                     let id = ui.make_id(("files_row", idx));
@@ -2458,13 +2527,13 @@ impl FilesApp {
         let mut folder_drops: Vec<(String, RectF, bool)> = Vec::new();
 
         let entries_ptr = &self.entries;
-        let selected_ref = &self.selected_paths;
+        let selected_ref = &self.selected_set;
         let hover_drop_ref = self.hover_drop_target.as_deref();
         let in_trash = self.in_trash;
         let thumbs = &self.thumbs;
-        let cut_paths: &[String] = match &self.clipboard {
-            Some(c) if c.mode == ClipboardMode::Cut => &c.paths,
-            _ => &[],
+        let cut_set: BTreeSet<&str> = match &self.clipboard {
+            Some(c) if c.mode == ClipboardMode::Cut => c.paths.iter().map(String::as_str).collect(),
+            _ => BTreeSet::new(),
         };
 
         ui.with_rect(vp, StackLayout::column(0.0), |ui| {
@@ -2482,8 +2551,8 @@ impl FilesApp {
                         let ent = &entries_ptr[idx];
                         let card_x = row_r.x + pad + c as f32 * (ICON_CELL_W + ICON_GRID_GAP);
                         let card_r = RectF::new(card_x, row_r.y + 4.0, ICON_CELL_W, ICON_CELL_H);
-                        let selected = selected_ref.iter().any(|p| p == &ent.path);
-                        let is_cut = cut_paths.iter().any(|p| p == &ent.path);
+                        let selected = selected_ref.contains(&ent.path);
+                        let is_cut = !cut_set.is_empty() && cut_set.contains(ent.path.as_str());
                         let drop_hot = ent.is_dir && hover_drop_ref == Some(ent.path.as_str());
 
                         let id = ui.make_id(("files_card", idx));
@@ -2625,6 +2694,9 @@ impl FilesApp {
         clicked_item: Option<(usize, Modifiers, u8)>,
         right_clicked_item: Option<(usize, Point)>,
     ) {
+        if self.has_blocking_modal() || self.context_menu.open || self.more_menu_open {
+            return;
+        }
         let ptr = ui.input().pointer;
         let mods = ui.input().modifiers;
 
@@ -2653,7 +2725,7 @@ impl FilesApp {
                 .any(|(_, r)| r.contains(pos.x, pos.y))
         {
             if !mods.ctrl {
-                self.selected_paths.clear();
+                self.clear_selection();
             }
             self.drag = DragMode::ArmedRubberBand {
                 origin: pos,
@@ -2691,6 +2763,9 @@ impl FilesApp {
     }
 
     fn handle_empty_area_context_menu(&mut self, ui: &mut Ui<'_>, area: RectF) {
+        if self.has_blocking_modal() || self.context_menu.open || self.more_menu_open {
+            return;
+        }
         let ptr = ui.input().pointer;
         if ptr.just_pressed == Some(PointerButton::Secondary)
             && let Some(pos) = ptr.pos
@@ -2830,15 +2905,17 @@ impl FilesApp {
                 } else {
                     Vec::new()
                 };
+                let mut seen: BTreeSet<String> = next_sel.iter().cloned().collect();
                 for (idx, item_r) in &self.visible_item_rects {
                     if rects_intersect(band, *item_r)
                         && let Some(ent) = self.entries.get(*idx)
-                        && !next_sel.iter().any(|p| p == &ent.path)
+                        && seen.insert(ent.path.clone())
                     {
                         next_sel.push(ent.path.clone());
                     }
                 }
                 self.selected_paths = next_sel;
+                self.recompute_selection_cache();
 
                 if ptr.primary_down {
                     ui.painter().fill_rect(band, colors.accent.with_alpha(48));
@@ -2963,12 +3040,7 @@ impl FilesApp {
         let total = self.entries.len();
         let left = if !self.selected_paths.is_empty() {
             let sel_n = self.selected_paths.len();
-            let sel_bytes: u64 = self
-                .entries
-                .iter()
-                .filter(|e| !e.is_dir && self.is_selected(&e.path))
-                .map(|e| e.size)
-                .sum();
+            let sel_bytes = self.selected_bytes;
             if sel_bytes > 0 {
                 format!(
                     "{sel_n} of {total} selected ({})",
@@ -2995,7 +3067,7 @@ impl FilesApp {
             };
             right_parts.push(format!("{} {verb}", clip.paths.len()));
         }
-        if let Some((free, _total)) = model::volume_space(&self.current_dir) {
+        if let Some(free) = self.current_dir_free_space {
             right_parts.push(format!("{} free", model::format_size(free)));
         }
         let right = right_parts.join("  |  ");
@@ -3153,7 +3225,8 @@ impl FilesApp {
             if cancel_all {
                 self.ops.cancel();
             } else if let Some(choice) = decision {
-                self.ops.resolve_conflict(choice, self.conflict_apply_all);
+                self.ops
+                    .resolve_conflict(conflict.conflict_id, choice, self.conflict_apply_all);
             }
         }
 
@@ -3175,7 +3248,7 @@ impl FilesApp {
             let mut cancel = false;
             ui.dialog(spec, |ui| {
                 if let Some(ref mut dlg) = self.create_dialog {
-                    let fid = ui.make_id("files_create_input");
+                    let fid = ui.make_id(("text_field", "Name"));
                     if dlg.focus_requested {
                         ui.request_focus(fid);
                         dlg.focus_requested = false;
@@ -3253,26 +3326,17 @@ impl FilesApp {
                         paths, from_trash, ..
                     } => {
                         if from_trash {
-                            let mut err_out = None;
-                            for p in paths {
-                                if let Some(name) = path::file_name(&p)
-                                    && let Err(e) = ops::delete_from_trash(
-                                        &self.trash_root,
-                                        name,
-                                        &AtomicBool::new(false),
-                                    )
-                                {
-                                    err_out = Some(e);
-                                    break;
-                                }
+                            let names: Vec<String> = paths
+                                .iter()
+                                .filter_map(|p| path::file_name(p).map(String::from))
+                                .collect();
+                            match self
+                                .ops
+                                .start_delete_from_trash(names, self.trash_root.clone())
+                            {
+                                Ok(_) => self.last_op_running = true,
+                                Err(e) => self.set_error(e),
                             }
-                            if let Some(e) = err_out {
-                                self.set_error(e);
-                            } else {
-                                self.set_notice(String::from("Deleted permanently from Trash."));
-                            }
-                            self.reload_current_dir();
-                            self.refresh_places();
                         } else {
                             match self.ops.start_permanent_delete(paths) {
                                 Ok(_) => self.last_op_running = true,
@@ -3476,7 +3540,7 @@ impl App for FilesApp {
     }
 
     fn on_close_requested(&mut self) -> bool {
-        self.ops.cancel();
+        self.ops.shutdown_and_join();
         self.save_config();
         true
     }

@@ -34,6 +34,7 @@ const COPY_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_TRASHINFO_BYTES: usize = 16 * 1024;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static CONFLICT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// High-level category of a file operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +51,8 @@ pub enum OpKind {
     Restore,
     /// Permanently delete entries from disk.
     PermanentDelete,
+    /// Permanently delete selected entries from Trash.
+    TrashDelete,
     /// Permanently remove all entries in Trash.
     EmptyTrash,
 }
@@ -64,6 +67,7 @@ impl OpKind {
             OpKind::Trash => "Moving to Trash",
             OpKind::Restore => "Restoring from Trash",
             OpKind::PermanentDelete => "Deleting permanently",
+            OpKind::TrashDelete => "Deleting from Trash",
             OpKind::EmptyTrash => "Emptying Trash",
         }
     }
@@ -77,6 +81,7 @@ impl OpKind {
             OpKind::Trash => "Moved to Trash",
             OpKind::Restore => "Restored",
             OpKind::PermanentDelete => "Deleted permanently",
+            OpKind::TrashDelete => "Deleted from Trash",
             OpKind::EmptyTrash => "Emptied Trash",
         }
     }
@@ -96,6 +101,8 @@ pub enum ConflictChoice {
 /// Interactive conflict question surfaced by a running background operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConflictPrompt {
+    /// Unique identifier for this prompt so stale UI clicks cannot answer a newer conflict.
+    pub conflict_id: u64,
     /// Source path being copied, moved, or restored.
     pub source_path: String,
     /// Existing destination path that collides.
@@ -321,8 +328,9 @@ pub fn create_empty_file(parent_dir: &str, name: &str) -> OpResult<String> {
 
 /// Renames `old_name` inside `parent_dir` to `new_name`, refusing silent overwrites.
 pub fn rename_entry(parent_dir: &str, old_name: &str, new_name: &str) -> OpResult<String> {
+    let clean_old = validate_entry_name(old_name)?;
     let clean = validate_entry_name(new_name.trim())?;
-    let src = path::join(parent_dir, old_name);
+    let src = path::join(parent_dir, clean_old);
     let dst = path::join(parent_dir, clean);
     if src == dst {
         return Ok(dst);
@@ -377,7 +385,7 @@ pub fn copy_file_verified(
         return Err(format!("'{src}' is not a regular file."));
     }
     let expected_size = src_meta.len();
-    let mode = src_meta.mode() & 0o7777;
+    let mode = src_meta.mode() & 0o0777;
     let atime = src_meta.accessed().ok();
     let mtime = src_meta.modified().ok();
 
@@ -457,17 +465,75 @@ pub fn copy_file_verified(
     Ok(written)
 }
 
-/// Copies a symlink without dereferencing its target.
+/// Moves an existing destination entry aside to a collision-free sibling backup path.
+fn stage_backup_aside(dst: &str) -> OpResult<String> {
+    let parent = path::parent(dst).filter(|p| !p.is_empty()).unwrap_or(".");
+    for _ in 0..1024 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bak = path::join(parent, &format!(".files-replace-backup-{seq}.tmp"));
+        if fs::symlink_metadata(&bak).is_ok() {
+            continue;
+        }
+        match fs::rename(dst, &bak) {
+            Ok(()) => return Ok(bak),
+            Err(Errno::EEXIST) | Err(Errno::ENOTEMPTY) => continue,
+            Err(e) => return Err(format_op_error("stage replacement for", dst, e)),
+        }
+    }
+    Err(format!(
+        "Could not allocate a backup slot to replace '{dst}'."
+    ))
+}
+
+/// Copies a symlink without dereferencing its target, replacing an existing entry atomically
+/// (or via staged backup when replacing a directory) so failures never leave `dst` missing.
 pub fn copy_symlink_safe(src: &str, dst: &str, replace_existing: bool) -> OpResult<()> {
     let target = fs::read_link(src).map_err(|e| format_op_error("read link", src, e))?;
-    if replace_existing && fs::symlink_metadata(dst).is_ok() {
-        remove_entry_recursive(dst, &AtomicBool::new(false))?;
+    match fs::symlink_metadata(dst) {
+        Err(_) => fs::symlink(&target, dst).map_err(|e| format_op_error("create link", dst, e)),
+        Ok(existing) => {
+            if !replace_existing {
+                return Err(format!("Destination '{dst}' already exists."));
+            }
+            if !existing.is_dir() {
+                let parent = path::parent(dst).filter(|p| !p.is_empty()).unwrap_or(".");
+                for _ in 0..1024 {
+                    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp = path::join(parent, &format!(".files-link-{seq}.tmp"));
+                    match fs::symlink(&target, &tmp) {
+                        Ok(()) => {
+                            if let Err(e) = fs::rename(&tmp, dst) {
+                                let _ = fs::remove_file(&tmp);
+                                return Err(format_op_error("replace link", dst, e));
+                            }
+                            return Ok(());
+                        }
+                        Err(Errno::EEXIST) => continue,
+                        Err(e) => return Err(format_op_error("create link", dst, e)),
+                    }
+                }
+                return Err(format!(
+                    "Could not allocate a temporary link in '{parent}'."
+                ));
+            }
+            let bak = stage_backup_aside(dst)?;
+            match fs::symlink(&target, dst) {
+                Ok(()) => {
+                    let _ = remove_entry_recursive(&bak, &AtomicBool::new(false));
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = fs::rename(&bak, dst);
+                    Err(format_op_error("create link", dst, e))
+                }
+            }
+        }
     }
-    fs::symlink(&target, dst).map_err(|e| format_op_error("create link", dst, e))
 }
 
 /// Recursively copies a file, symlink, or directory tree while verifying every
-/// file's size and preserving permissions and timestamps.
+/// file's size and preserving permissions and timestamps without losing an existing
+/// destination on failure or cancellation.
 pub fn copy_entry_verified(
     src: &str,
     dst: &str,
@@ -485,8 +551,28 @@ pub fn copy_entry_verified(
     }
     if meta.is_file() {
         on_item(path::file_name(src).unwrap_or(src));
-        copy_file_verified(src, dst, cancel, &mut *on_bytes)?;
-        return Ok(());
+        // If replacing an existing directory with a regular file, stage the directory aside first
+        // so failure or cancellation restores the original directory intact.
+        let staged_dir = match fs::symlink_metadata(dst) {
+            Ok(existing) if existing.is_dir() => Some(stage_backup_aside(dst)?),
+            _ => None,
+        };
+        let res = copy_file_verified(src, dst, cancel, &mut *on_bytes);
+        match res {
+            Ok(_) => {
+                if let Some(bak) = staged_dir {
+                    let _ = remove_entry_recursive(&bak, &AtomicBool::new(false));
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                if let Some(bak) = staged_dir {
+                    let _ = remove_entry_recursive(dst, &AtomicBool::new(false));
+                    let _ = fs::rename(&bak, dst);
+                }
+                return Err(err);
+            }
+        }
     }
     if !meta.is_dir() {
         return Err(format!("Cannot copy special file '{src}'."));
@@ -495,41 +581,70 @@ pub fn copy_entry_verified(
         return Err(format!("Cannot copy folder '{src}' into itself."));
     }
 
-    let dir_mode = meta.mode() & 0o7777;
+    let dir_mode = meta.mode() & 0o0777;
     let dir_atime = meta.accessed().ok();
     let dir_mtime = meta.modified().ok();
 
-    if let Ok(existing) = fs::symlink_metadata(dst) {
+    let mut staged_non_dir: Option<String> = None;
+    let created_dst_dir = if let Ok(existing) = fs::symlink_metadata(dst) {
         if !existing.is_dir() {
-            fs::remove_file(dst).map_err(|e| format_op_error("replace", dst, e))?;
-            fs::create_dir(dst).map_err(|e| format_op_error("create folder", dst, e))?;
+            let bak = stage_backup_aside(dst)?;
+            if let Err(e) = fs::create_dir(dst) {
+                let _ = fs::rename(&bak, dst);
+                return Err(format_op_error("create folder", dst, e));
+            }
+            staged_non_dir = Some(bak);
+            true
+        } else {
+            false
         }
     } else {
         fs::create_dir(dst).map_err(|e| format_op_error("create folder", dst, e))?;
-    }
+        true
+    };
+
     // Ensure owner write/exec bits while populating children.
-    let _ = fs::set_permissions(dst, Permissions::from_mode((dir_mode | 0o700) & 0o7777));
+    let _ = fs::set_permissions(dst, Permissions::from_mode((dir_mode | 0o700) & 0o0777));
 
-    let rd = fs::read_dir(src).map_err(|e| format_op_error("list folder", src, e))?;
-    let mut children = Vec::new();
-    for entry in rd {
-        let entry = entry.map_err(|e| format_op_error("read folder", src, e))?;
-        children.push(entry.file_name());
-    }
-
-    for name in children {
-        if cancel.load(Ordering::Acquire) {
-            return Err(String::from("Operation cancelled."));
+    let copy_children = (|| -> OpResult<()> {
+        let rd = fs::read_dir(src).map_err(|e| format_op_error("list folder", src, e))?;
+        let mut children = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| format_op_error("read folder", src, e))?;
+            children.push(entry.file_name());
         }
-        let child_src = path::join(src, &name);
-        let child_dst = path::join(dst, &name);
-        copy_entry_verified(&child_src, &child_dst, cancel, on_bytes, on_item)?;
-    }
 
-    // Restore original directory mode and timestamps after all children are written.
-    let _ = fs::set_permissions(dst, Permissions::from_mode(dir_mode));
-    let _ = fs::set_times(dst, dir_atime, dir_mtime);
-    Ok(())
+        for name in children {
+            if cancel.load(Ordering::Acquire) {
+                return Err(String::from("Operation cancelled."));
+            }
+            let child_src = path::join(src, &name);
+            let child_dst = path::join(dst, &name);
+            copy_entry_verified(&child_src, &child_dst, cancel, on_bytes, on_item)?;
+        }
+        Ok(())
+    })();
+
+    match copy_children {
+        Ok(()) => {
+            // Restore original directory mode and timestamps after all children are written.
+            let _ = fs::set_permissions(dst, Permissions::from_mode(dir_mode));
+            let _ = fs::set_times(dst, dir_atime, dir_mtime);
+            if let Some(bak) = staged_non_dir {
+                let _ = remove_entry_recursive(&bak, &AtomicBool::new(false));
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if let Some(bak) = staged_non_dir {
+                if created_dst_dir {
+                    let _ = remove_entry_recursive(dst, &AtomicBool::new(false));
+                }
+                let _ = fs::rename(&bak, dst);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Moves `src` to `dst`: tries atomic `rename` first, falling back to verified
@@ -589,28 +704,37 @@ pub fn move_entry_safe(
     }
 
     // If destination exists and replacement was approved, move existing aside first
-    // so if anything fails we can roll back without data loss.
+    // so if anything fails before destination commits we can roll back without data loss.
     let dst_exists = fs::symlink_metadata(dst).is_ok();
     let backup_path = if dst_exists {
-        let parent = path::parent(dst).filter(|p| !p.is_empty()).unwrap_or(".");
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let bak = path::join(parent, &format!(".files-replace-backup-{seq}.tmp"));
-        fs::rename(dst, &bak).map_err(|e| format_op_error("stage replacement for", dst, e))?;
-        Some(bak)
+        Some(stage_backup_aside(dst)?)
     } else {
         None
     };
 
+    // Track whether `dst` already holds a complete verified copy of `src`.
+    // Once committed, never overwrite `dst` with `backup_path` even if removing `src` fails.
+    let mut dst_committed = false;
+
     // Try fast atomic rename again now that destination slot is clear.
     let move_result = match fs::rename(src, dst) {
         Ok(()) => {
+            dst_committed = true;
             on_item(path::file_name(src).unwrap_or(src));
             Ok(())
         }
         Err(Errno::EXDEV) => {
             let copied = copy_entry_verified(src, dst, cancel, on_bytes, on_item);
             match copied {
-                Ok(()) => remove_entry_recursive(src, cancel),
+                Ok(()) => {
+                    dst_committed = true;
+                    remove_entry_recursive(src, cancel).map_err(|err| {
+                        format!(
+                            "Copied '{}' safely to '{}', but could not remove original: {}",
+                            src, dst, err
+                        )
+                    })
+                }
                 Err(err) => {
                     let _ = remove_entry_recursive(dst, &AtomicBool::new(false));
                     Err(err)
@@ -629,8 +753,14 @@ pub fn move_entry_safe(
         }
         Err(err) => {
             if let Some(bak) = backup_path {
-                // Restore original destination if move failed or was cancelled.
-                let _ = fs::rename(&bak, dst);
+                if dst_committed {
+                    // Destination already holds the verified new data; discard the old backup
+                    // rather than overwriting the newly committed destination.
+                    let _ = remove_entry_recursive(&bak, &AtomicBool::new(false));
+                } else {
+                    // Restore original destination if move failed or was cancelled before commit.
+                    let _ = fs::rename(&bak, dst);
+                }
             }
             Err(err)
         }
@@ -681,25 +811,52 @@ pub fn move_to_trash(
         .filter(|n| !n.is_empty())
         .ok_or_else(|| format!("Cannot move '{src}' to Trash."))?;
 
-    let mut chosen_name = base_name.to_string();
-    for n in 2u32..100_000 {
-        let fpath = path::join(&files_dir, &chosen_name);
-        let ipath = path::join(&info_dir, &format!("{chosen_name}.trashinfo"));
-        if fs::symlink_metadata(&fpath).is_err() && fs::symlink_metadata(&ipath).is_err() {
-            break;
-        }
-        chosen_name = format!("{base_name}.{n}");
-    }
-
-    let dst_file = path::join(&files_dir, &chosen_name);
-    let info_file = path::join(&info_dir, &format!("{chosen_name}.trashinfo"));
     let orig_norm = path::normalize(src);
     let del_date = format_iso_utc(SystemTime::now());
     let encoded_path = percent_encode_path(&orig_norm);
     let info_body = format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={del_date}\n");
 
-    fs::write_atomic(&info_file, info_body.as_bytes())
-        .map_err(|e| format_op_error("write Trash metadata", &info_file, e))?;
+    // Atomically reserve a unique `<name>.trashinfo` slot using O_CREAT|O_EXCL so concurrent
+    // trash operations cannot collide or overwrite an existing entry.
+    let mut reserved: Option<(String, String, String)> = None;
+    for attempt in 1u32..100_000 {
+        let candidate = if attempt == 1 {
+            base_name.to_string()
+        } else {
+            format!("{base_name}.{attempt}")
+        };
+        let fpath = path::join(&files_dir, &candidate);
+        let ipath = path::join(&info_dir, &format!("{candidate}.trashinfo"));
+        if fs::symlink_metadata(&fpath).is_ok() {
+            continue;
+        }
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&ipath)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f
+                    .write_all(info_body.as_bytes())
+                    .and_then(|()| f.sync_data())
+                {
+                    drop(f);
+                    let _ = fs::remove_file(&ipath);
+                    return Err(format_op_error("write Trash metadata", &ipath, e));
+                }
+                reserved = Some((candidate, fpath, ipath));
+                break;
+            }
+            Err(Errno::EEXIST) => continue,
+            Err(e) => return Err(format_op_error("reserve Trash metadata", &ipath, e)),
+        }
+    }
+    let Some((chosen_name, dst_file, info_file)) = reserved else {
+        return Err(format!(
+            "Could not allocate a free Trash slot for '{base_name}'."
+        ));
+    };
 
     if let Err(err) = move_entry_safe(src, &dst_file, false, cancel, on_bytes, on_item) {
         let _ = fs::remove_file(&info_file);
@@ -730,7 +887,7 @@ pub fn list_trash(trash_root: &str) -> OpResult<Vec<TrashEntry>> {
         let trash_name = entry.file_name();
         let trashed_path = path::join(&files_dir, &trash_name);
         let info_path = path::join(&info_dir, &format!("{trash_name}.trashinfo"));
-        let (original_path, deletion_date) = parse_trashinfo(&info_path);
+        let (original_path, deletion_date) = parse_trashinfo(&info_path, trash_root);
         out.push(TrashEntry {
             trash_name,
             trashed_path,
@@ -751,16 +908,17 @@ pub fn restore_from_trash(
     on_bytes: &mut dyn FnMut(u64),
     on_item: &mut dyn FnMut(&str),
 ) -> OpResult<Option<String>> {
+    let clean_name = validate_entry_name(trash_name)?;
     let files_dir = path::join(trash_root, "files");
     let info_dir = path::join(trash_root, "info");
-    let trashed_path = path::join(&files_dir, trash_name);
-    let info_path = path::join(&info_dir, &format!("{trash_name}.trashinfo"));
+    let trashed_path = path::join(&files_dir, clean_name);
+    let info_path = path::join(&info_dir, &format!("{clean_name}.trashinfo"));
     if fs::symlink_metadata(&trashed_path).is_err() {
-        return Err(format!("Trashed item '{trash_name}' no longer exists."));
+        return Err(format!("Trashed item '{clean_name}' no longer exists."));
     }
 
-    let (original_path, _) = parse_trashinfo(&info_path);
-    let target = original_path.unwrap_or_else(|| path::join(fallback_dir, trash_name));
+    let (original_path, _) = parse_trashinfo(&info_path, trash_root);
+    let target = original_path.unwrap_or_else(|| path::join(fallback_dir, clean_name));
     let parent = path::parent(&target)
         .filter(|p| !p.is_empty())
         .unwrap_or("/");
@@ -796,10 +954,11 @@ pub fn restore_from_trash(
 
 /// Permanently removes a single item and its `.trashinfo` from `trash_root`.
 pub fn delete_from_trash(trash_root: &str, trash_name: &str, cancel: &AtomicBool) -> OpResult<()> {
+    let clean_name = validate_entry_name(trash_name)?;
     let files_dir = path::join(trash_root, "files");
     let info_dir = path::join(trash_root, "info");
-    let trashed_path = path::join(&files_dir, trash_name);
-    let info_path = path::join(&info_dir, &format!("{trash_name}.trashinfo"));
+    let trashed_path = path::join(&files_dir, clean_name);
+    let info_path = path::join(&info_dir, &format!("{clean_name}.trashinfo"));
     if fs::symlink_metadata(&trashed_path).is_ok() {
         remove_entry_recursive(&trashed_path, cancel)?;
     }
@@ -884,6 +1043,10 @@ enum OpRequest {
     PermanentDelete {
         targets: Vec<String>,
     },
+    TrashDelete {
+        trash_names: Vec<String>,
+        trash_root: String,
+    },
     EmptyTrash {
         trash_root: String,
     },
@@ -891,7 +1054,7 @@ enum OpRequest {
 
 struct SharedOpState {
     progress: Mutex<OpProgress>,
-    conflict_answer: Mutex<Option<(ConflictChoice, bool)>>,
+    conflict_answer: Mutex<Option<(u64, ConflictChoice, bool)>>,
     conflict_cv: Condvar,
     cancel: AtomicBool,
 }
@@ -901,6 +1064,7 @@ pub struct OpManager {
     shared: Arc<SharedOpState>,
     next_job: AtomicU64,
     proxy: Option<Proxy>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl Default for OpManager {
@@ -921,6 +1085,7 @@ impl OpManager {
             }),
             next_job: AtomicU64::new(1),
             proxy,
+            worker: Mutex::new(None),
         }
     }
 
@@ -961,7 +1126,7 @@ impl OpManager {
             g.conflict = None;
         }
         if let Ok(mut ans) = self.shared.conflict_answer.lock() {
-            *ans = Some((ConflictChoice::Skip, true));
+            *ans = Some((0, ConflictChoice::Skip, true));
             self.shared.conflict_cv.notify_all();
         }
         if let Some(p) = &self.proxy {
@@ -969,13 +1134,27 @@ impl OpManager {
         }
     }
 
-    /// Supplies the user's decision for the active conflict prompt.
-    pub fn resolve_conflict(&self, choice: ConflictChoice, apply_to_all: bool) {
+    /// Cancels any active operation and joins the worker thread cleanly.
+    pub fn shutdown_and_join(&self) {
+        self.cancel();
+        let handle = self.worker.lock().ok().and_then(|mut g| g.take());
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+
+    /// Supplies the user's decision for the active conflict prompt identified by `conflict_id`.
+    pub fn resolve_conflict(&self, conflict_id: u64, choice: ConflictChoice, apply_to_all: bool) {
         if let Ok(mut g) = self.shared.progress.lock() {
-            g.conflict = None;
+            match &g.conflict {
+                Some(active) if active.conflict_id == conflict_id => {
+                    g.conflict = None;
+                }
+                _ => return,
+            }
         }
         if let Ok(mut ans) = self.shared.conflict_answer.lock() {
-            *ans = Some((choice, apply_to_all));
+            *ans = Some((conflict_id, choice, apply_to_all));
             self.shared.conflict_cv.notify_all();
         }
         if let Some(p) = &self.proxy {
@@ -1034,6 +1213,21 @@ impl OpManager {
         )
     }
 
+    /// Starts a background permanent deletion of specific entries from `trash_root`.
+    pub fn start_delete_from_trash(
+        &self,
+        trash_names: Vec<String>,
+        trash_root: String,
+    ) -> OpResult<u64> {
+        self.spawn(
+            OpKind::TrashDelete,
+            OpRequest::TrashDelete {
+                trash_names,
+                trash_root,
+            },
+        )
+    }
+
     /// Starts a background Empty Trash operation on `trash_root`.
     pub fn start_empty_trash(&self, trash_root: String) -> OpResult<u64> {
         self.spawn(OpKind::EmptyTrash, OpRequest::EmptyTrash { trash_root })
@@ -1042,6 +1236,22 @@ impl OpManager {
     fn spawn(&self, kind: OpKind, req: OpRequest) -> OpResult<u64> {
         let job_id = self.next_job.fetch_add(1, Ordering::Relaxed);
         {
+            let g = self
+                .shared
+                .progress
+                .lock()
+                .map_err(|_| String::from("File operation lock failed."))?;
+            if g.running {
+                return Err(String::from(
+                    "Another file operation is already in progress. Wait for it to finish or cancel it.",
+                ));
+            }
+            // Join any previous finished worker handle before launching a new one.
+            let prev = self.worker.lock().ok().and_then(|mut w| w.take());
+            drop(g);
+            if let Some(h) = prev {
+                let _ = h.join();
+            }
             let mut g = self
                 .shared
                 .progress
@@ -1081,24 +1291,37 @@ impl OpManager {
                 run_worker(shared, proxy, kind, req);
             });
 
-        if let Err(e) = spawn_res {
-            if let Ok(mut g) = self.shared.progress.lock() {
-                g.running = false;
-                g.error = Some(format!(
+        match spawn_res {
+            Ok(handle) => {
+                if let Ok(mut w) = self.worker.lock() {
+                    *w = Some(handle);
+                }
+            }
+            Err(e) => {
+                if let Ok(mut g) = self.shared.progress.lock() {
+                    g.running = false;
+                    g.error = Some(format!(
+                        "Could not start background worker thread: {}",
+                        explain_errno(e)
+                    ));
+                }
+                return Err(format!(
                     "Could not start background worker thread: {}",
                     explain_errno(e)
                 ));
             }
-            return Err(format!(
-                "Could not start background worker thread: {}",
-                explain_errno(e)
-            ));
         }
 
         if let Some(p) = &self.proxy {
             p.wake();
         }
         Ok(job_id)
+    }
+}
+
+impl Drop for OpManager {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
     }
 }
 
@@ -1120,6 +1343,7 @@ fn ask_conflict(
     if let Some(choice) = *cached_all {
         return Some(choice);
     }
+    let expected_id = prompt.conflict_id;
     if let Ok(mut ans) = shared.conflict_answer.lock() {
         *ans = None;
     }
@@ -1131,20 +1355,23 @@ fn ask_conflict(
     let Ok(mut ans) = shared.conflict_answer.lock() else {
         return None;
     };
-    while ans.is_none() && !shared.cancel.load(Ordering::Acquire) {
+    loop {
+        if shared.cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some((cid, choice, apply_all)) = ans.take()
+            && cid == expected_id
+        {
+            if apply_all {
+                *cached_all = Some(choice);
+            }
+            return Some(choice);
+        }
         ans = match shared.conflict_cv.wait(ans) {
             Ok(g) => g,
             Err(_) => return None,
         };
     }
-    if shared.cancel.load(Ordering::Acquire) {
-        return None;
-    }
-    let (choice, apply_all) = ans.take()?;
-    if apply_all {
-        *cached_all = Some(choice);
-    }
-    Some(choice)
 }
 
 fn run_worker(shared: Arc<SharedOpState>, proxy: Option<Proxy>, kind: OpKind, req: OpRequest) {
@@ -1210,6 +1437,7 @@ fn run_worker(shared: Arc<SharedOpState>, proxy: Option<Proxy>, kind: OpKind, re
                     target = unique_dest_path(&dest_dir, name, src_meta.is_dir(), true);
                 } else if let Ok(dst_meta) = fs::symlink_metadata(&target) {
                     let prompt = ConflictPrompt {
+                        conflict_id: CONFLICT_SEQ.fetch_add(1, Ordering::Relaxed),
                         source_path: src.clone(),
                         dest_path: target.clone(),
                         dest_is_dir: dst_meta.is_dir(),
@@ -1276,6 +1504,7 @@ fn run_worker(shared: Arc<SharedOpState>, proxy: Option<Proxy>, kind: OpKind, re
                 let mut replace = false;
                 if let Ok(dst_meta) = fs::symlink_metadata(&target) {
                     let prompt = ConflictPrompt {
+                        conflict_id: CONFLICT_SEQ.fetch_add(1, Ordering::Relaxed),
                         source_path: src.clone(),
                         dest_path: target.clone(),
                         dest_is_dir: dst_meta.is_dir(),
@@ -1384,12 +1613,13 @@ fn run_worker(shared: Arc<SharedOpState>, proxy: Option<Proxy>, kind: OpKind, re
                 }
                 let trashed_path = path::join(&files_dir, name);
                 let info_path = path::join(&info_dir, &format!("{name}.trashinfo"));
-                let (orig, _) = parse_trashinfo(&info_path);
+                let (orig, _) = parse_trashinfo(&info_path, &trash_root);
                 let target = orig.unwrap_or_else(|| path::join(&fallback_dir, name));
                 let mut choice = ConflictChoice::KeepBoth;
                 if let Ok(dst_meta) = fs::symlink_metadata(&target) {
                     let src_meta = fs::symlink_metadata(&trashed_path).ok();
                     let prompt = ConflictPrompt {
+                        conflict_id: CONFLICT_SEQ.fetch_add(1, Ordering::Relaxed),
                         source_path: trashed_path.clone(),
                         dest_path: target.clone(),
                         dest_is_dir: dst_meta.is_dir(),
@@ -1436,6 +1666,25 @@ fn run_worker(shared: Arc<SharedOpState>, proxy: Option<Proxy>, kind: OpKind, re
                 }
                 on_item(path::file_name(target).unwrap_or(target));
                 if let Err(err) = remove_entry_recursive(target, &shared.cancel) {
+                    if first_error.is_none() && !shared.cancel.load(Ordering::Acquire) {
+                        first_error = Some(err);
+                    }
+                } else {
+                    completed_top += 1;
+                }
+            }
+        }
+        OpRequest::TrashDelete {
+            trash_names,
+            trash_root,
+        } => {
+            set_totals(trash_names.len(), 0);
+            for name in &trash_names {
+                if shared.cancel.load(Ordering::Acquire) {
+                    break;
+                }
+                on_item(name);
+                if let Err(err) = delete_from_trash(&trash_root, name, &shared.cancel) {
                     if first_error.is_none() && !shared.cancel.load(Ordering::Acquire) {
                         first_error = Some(err);
                     }
@@ -1505,15 +1754,43 @@ fn create_sibling_temp(dir: &str, mode: u32) -> OpResult<(String, File)> {
     Err(format!("Could not allocate a temporary file in '{dir}'."))
 }
 
-fn parse_trashinfo(info_path: &str) -> (Option<String>, Option<String>) {
+fn is_safe_trash_restore_path(decoded: &str, trash_root: &str) -> bool {
+    if decoded.is_empty() || !decoded.starts_with('/') || decoded.contains('\0') {
+        return false;
+    }
+    for seg in decoded.split('/') {
+        if seg == "." || seg == ".." {
+            return false;
+        }
+    }
+    let norm = path::normalize(decoded);
+    norm != "/" && !is_same_or_descendant(trash_root, &norm)
+}
+
+fn parse_trashinfo(info_path: &str, trash_root: &str) -> (Option<String>, Option<String>) {
     let Ok(text) = crate::config::read_bounded_text(info_path, MAX_TRASHINFO_BYTES) else {
         return (None, None);
     };
+    let mut in_trash_section = false;
     let mut orig = None;
     let mut date = None;
-    for line in text.lines() {
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_trash_section = line == "[Trash Info]";
+            continue;
+        }
+        if !in_trash_section {
+            continue;
+        }
         if let Some(val) = line.strip_prefix("Path=") {
-            orig = Some(percent_decode(val.trim()));
+            let decoded = percent_decode(val.trim());
+            if is_safe_trash_restore_path(&decoded, trash_root) {
+                orig = Some(path::normalize(&decoded));
+            }
         } else if let Some(val) = line.strip_prefix("DeletionDate=") {
             date = Some(val.trim().to_string());
         }

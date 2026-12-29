@@ -309,18 +309,24 @@ fn op_manager_conflict_replace_keep_both_skip_and_apply_all() {
 
     // 1st conflict (a.txt): Replace
     let c1 = wait_op_conflict(&mgr, Duration::from_secs(5));
+    let id1 = c1.conflict.as_ref().unwrap().conflict_id;
     assert!(c1.conflict.as_ref().unwrap().dest_path.ends_with("a.txt"));
-    mgr.resolve_conflict(ConflictChoice::Replace, false);
+    // Stale conflict ID must be ignored without resolving the active prompt.
+    mgr.resolve_conflict(id1.wrapping_add(999), ConflictChoice::Skip, true);
+    assert!(mgr.snapshot().conflict.is_some());
+    mgr.resolve_conflict(id1, ConflictChoice::Replace, false);
 
     // 2nd conflict (b.txt): Keep Both
     let c2 = wait_op_conflict(&mgr, Duration::from_secs(5));
+    let id2 = c2.conflict.as_ref().unwrap().conflict_id;
     assert!(c2.conflict.as_ref().unwrap().dest_path.ends_with("b.txt"));
-    mgr.resolve_conflict(ConflictChoice::KeepBoth, false);
+    mgr.resolve_conflict(id2, ConflictChoice::KeepBoth, false);
 
     // 3rd conflict (c.txt): Skip
     let c3 = wait_op_conflict(&mgr, Duration::from_secs(5));
+    let id3 = c3.conflict.as_ref().unwrap().conflict_id;
     assert!(c3.conflict.as_ref().unwrap().dest_path.ends_with("c.txt"));
-    mgr.resolve_conflict(ConflictChoice::Skip, false);
+    mgr.resolve_conflict(id3, ConflictChoice::Skip, false);
 
     let done = wait_op_idle(&mgr, Duration::from_secs(5));
     assert!(done.succeeded, "copy job failed: {:?}", done.error);
@@ -347,8 +353,139 @@ fn op_manager_conflict_replace_keep_both_skip_and_apply_all() {
         dst_dir.clone(),
     )
     .expect("start_copy apply_all");
-    let _ = wait_op_conflict(&mgr, Duration::from_secs(5));
-    mgr.resolve_conflict(ConflictChoice::Skip, true);
+    let c_all = wait_op_conflict(&mgr, Duration::from_secs(5));
+    let id_all = c_all.conflict.as_ref().unwrap().conflict_id;
+    mgr.resolve_conflict(id_all, ConflictChoice::Skip, true);
     let done2 = wait_op_idle(&mgr, Duration::from_secs(5));
     assert!(done2.succeeded);
+}
+
+#[test]
+fn replace_failure_and_cancellation_preserve_existing_entries() {
+    let td = TempDir::new("replace_safety");
+    let src_file = td.p("incoming.txt");
+    let dst_dir = td.p("target_dir");
+    let dst_dir_child = format!("{dst_dir}/precious.txt");
+    fs::write(&src_file, b"new-content").unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+    fs::write(&dst_dir_child, b"keep-me").unwrap();
+
+    // Cancelled file-over-dir copy must leave existing directory intact.
+    let pre_cancel = AtomicBool::new(true);
+    let err = copy_entry_verified(&src_file, &dst_dir, &pre_cancel, &mut |_| {}, &mut |_| {});
+    assert!(err.is_err());
+    assert_eq!(fs::read(&dst_dir_child).unwrap(), b"keep-me");
+
+    // Dir-over-file copy that cancels after reading children must restore the original file.
+    let src_dir = td.p("src_dir");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(format!("{src_dir}/child.bin"), vec![0x5Au8; 128 * 1024]).unwrap();
+    let dst_file = td.p("target_file.txt");
+    fs::write(&dst_file, b"original-file").unwrap();
+
+    let mid_cancel = AtomicBool::new(false);
+    let err = copy_entry_verified(
+        &src_dir,
+        &dst_file,
+        &mid_cancel,
+        &mut |_| {
+            mid_cancel.store(true, Ordering::Release);
+        },
+        &mut |_| {},
+    );
+    assert!(err.is_err());
+    assert!(fs::symlink_metadata(&dst_file).unwrap().is_file());
+    assert_eq!(fs::read(&dst_file).unwrap(), b"original-file");
+
+    // Symlink-over-file and symlink-over-dir replacement must succeed atomically/safely.
+    let link_src = td.p("sym_src");
+    std::os::unix::fs::symlink("/some/target", &link_src).unwrap();
+    let link_dst_file = td.p("sym_over_file");
+    fs::write(&link_dst_file, b"old").unwrap();
+    files::ops::copy_symlink_safe(&link_src, &link_dst_file, true).unwrap();
+    assert_eq!(
+        fs::read_link(&link_dst_file).unwrap(),
+        Path::new("/some/target")
+    );
+
+    let link_dst_dir = td.p("sym_over_dir");
+    fs::create_dir_all(format!("{link_dst_dir}/nested")).unwrap();
+    files::ops::copy_symlink_safe(&link_src, &link_dst_dir, true).unwrap();
+    assert_eq!(
+        fs::read_link(&link_dst_dir).unwrap(),
+        Path::new("/some/target")
+    );
+}
+
+#[test]
+fn trash_rejects_traversal_and_malicious_trashinfo_and_deletes_async() {
+    let td = TempDir::new("trash_security");
+    let trash_root = td.p("Trash");
+    let fallback = td.p("fallback");
+    fs::create_dir_all(&fallback).unwrap();
+    let (files_dir, info_dir) = files::ops::ensure_trash_dirs(&trash_root).unwrap();
+
+    // Outside file that a traversal attack tries to touch.
+    let victim = td.p("victim.txt");
+    fs::write(&victim, b"do-not-delete").unwrap();
+
+    // Traversal trash_name must be rejected by both restore_from_trash and delete_from_trash.
+    let cancel = AtomicBool::new(false);
+    assert!(
+        restore_from_trash(
+            &trash_root,
+            "../../victim.txt",
+            &fallback,
+            ConflictChoice::Replace,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .is_err()
+    );
+    assert!(delete_from_trash(&trash_root, "../../victim.txt", &cancel).is_err());
+    assert_eq!(fs::read(&victim).unwrap(), b"do-not-delete");
+
+    // Malicious .trashinfo entries (traversal, NUL, missing header, inside trash_root) must be ignored
+    // so restore falls back safely into `fallback`.
+    let bad_self = format!("[Trash Info]\nPath={trash_root}/files/bad_self.txt\n");
+    let bad_cases = [
+        ("bad_dotdot.txt", "[Trash Info]\nPath=/tmp/../etc/passwd\n"),
+        ("bad_nul.txt", "[Trash Info]\nPath=/tmp/evil%00name\n"),
+        ("bad_rel.txt", "[Trash Info]\nPath=relative/path.txt\n"),
+        ("bad_nohdr.txt", "Path=/tmp/untrusted.txt\n"),
+        ("bad_self.txt", bad_self.as_str()),
+    ];
+    for (name, body) in bad_cases {
+        fs::write(format!("{files_dir}/{name}"), b"payload").unwrap();
+        fs::write(format!("{info_dir}/{name}.trashinfo"), body.as_bytes()).unwrap();
+        let restored = restore_from_trash(
+            &trash_root,
+            name,
+            &fallback,
+            ConflictChoice::Replace,
+            &cancel,
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(restored, format!("{fallback}/{name}"));
+        assert_eq!(fs::read(&restored).unwrap(), b"payload");
+    }
+
+    // Rename must also reject traversal in old_name.
+    assert!(rename_entry(&fallback, "../victim.txt", "renamed.txt").is_err());
+
+    // Async OpManager::start_delete_from_trash must remove both file and .trashinfo off UI thread.
+    let victim2 = td.p("trash_me.txt");
+    fs::write(&victim2, b"gone-soon").unwrap();
+    let entry = move_to_trash(&victim2, &trash_root, &cancel, &mut |_| {}, &mut |_| {}).unwrap();
+    let mgr = OpManager::new(None);
+    mgr.start_delete_from_trash(vec![entry.trash_name.clone()], trash_root.clone())
+        .unwrap();
+    let done = wait_op_idle(&mgr, Duration::from_secs(5));
+    assert!(done.succeeded, "async trash delete failed: {done:?}");
+    assert!(list_trash(&trash_root).unwrap().is_empty());
+    mgr.shutdown_and_join();
 }
