@@ -46,7 +46,7 @@ Real-QEMU test: `FE_QEMU=$FERRITE_BUILD/bin/qemu-pi4 cargo test -p fe-xhci --tes
 * One transfer at a time per endpoint
 * A dead controller is restarted at most once per 60 s, a second death within that time is final
 * A bulk transfer that times out returns only Timeout, data already moved is not reported (the trait has no way to report it)
-* Not booted inside the kernel yet: integration with fe-pcie, the GIC and fe-usb is untested
+* Booted inside the kernel in QEMU (`raspi4b`) with `fe-pcie`, GIC IRQ 175, and `fe-usb` (`kernel/src/dev/usb/`, tested by `kernel/tools/test.sh usb`). Still untested on a real Raspberry Pi 4 VL805
 * The QEMU test is ignored by default because it needs FE_QEMU and Linux
 * fe-abi is listed in Cargo.toml but unused
 * Specification and reference downloads remain in $FERRITE_BUILD/target/xhci/tmp/ref

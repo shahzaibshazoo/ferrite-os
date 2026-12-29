@@ -18,6 +18,7 @@ fe-sd = { workspace = true }
 fe-tty = { workspace = true }
 fe-usb = { workspace = true }
 fe-vfs = { workspace = true }
+fe-xhci = { workspace = true }
 chacha20 = { version = "0.10", default-features = false, features = ["cipher"] }
 lock_api = "0.4"
 sha2 = { version = "0.11", default-features = false }

@@ -9,6 +9,7 @@ pub mod screen;
 pub mod sd;
 pub mod serial;
 pub mod tty;
+pub mod usb;
 
 use crate::file::tree::Node;
 use crate::file::{File, OpenFile};

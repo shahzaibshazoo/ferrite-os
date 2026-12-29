@@ -15,6 +15,7 @@ mod raw;
 mod sockets;
 mod speed;
 mod terminals;
+mod usb;
 
 use fe_ulib::prelude::*;
 use fe_ulib::{env, io, time::Instant};
@@ -88,6 +89,10 @@ const CHECKS: &[(&str, fn() -> Check)] = &[
     ("udp", inet::udp),
     ("disk-fat", disks::fat),
     ("disk-ext2", disks::ext2),
+    ("usb-enum", usb::enumeration),
+    ("usb-hid", usb::hid),
+    ("usb-storage", usb::storage),
+    ("usb-hotplug", usb::hotplug),
     ("bad-pointers", hostile::pointers),
     ("bad-numbers", hostile::numbers),
     ("speed", speed::all),

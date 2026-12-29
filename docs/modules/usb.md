@@ -45,7 +45,7 @@ Board: PCIe bridge 0xFD500000, GIC 175 (INTA), 179 (bridge), 180 (MSI). These be
 
 ## Not checked on hardware
 
-* Nothing has run on a Raspberry Pi 4, in QEMU, or on top of the real fe-xhci
+* Tested in the kernel on QEMU (`raspi4b` with `qemu-xhci`, `usb-kbd`, `usb-tablet`, `usb-storage`) on top of `fe-pcie` and `fe-xhci` via `kernel/tools/test.sh usb` (`usb-enum`, `usb-hid`, `usb-storage`, `usb-hotplug`). Nothing has run on a real Raspberry Pi 4 yet
 * QEMU device behaviour was taken from the QEMU v10.0.0 USB sources fetched from GitHub, not 11.2. Ref/qemu has no USB device models
 * The QEMU command line in the README is assumed, not tried (MSI is not emulated per docs_system_arm_raspi.rst)
 * Timeouts and retry counts are judgement calls: control 1 s, data and status 30 s, one disk operation 120 s, not-ready patience 30 s, 4 enumeration attempts

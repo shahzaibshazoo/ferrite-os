@@ -26,7 +26,7 @@ fn partitions(end: &str) -> Result<Vec<String>, Errno> {
 }
 
 /// Contents that differ from block to block.
-fn pattern(len: usize, seed: u32) -> Vec<u8> {
+pub(crate) fn pattern(len: usize, seed: u32) -> Vec<u8> {
     let mut x = seed.wrapping_mul(2_654_435_761) | 1;
     (0..len)
         .map(|_| {
@@ -54,7 +54,7 @@ fn remove_old(dir: &str) -> Check {
     Ok(())
 }
 
-fn exercise(device: &str, kind: &str, place: &str) -> Check {
+pub(crate) fn exercise(device: &str, kind: &str, place: &str) -> Check {
     ok!(fs::create_dir_all(place));
     ok!(fs::mount(device, place, kind, 0));
     // One mount at a time, and nobody writes behind its back.
@@ -150,7 +150,7 @@ fn exercise(device: &str, kind: &str, place: &str) -> Check {
 }
 
 /// How fast blocks come from the disk. They must not have been read before.
-fn raw_rate(device: &str) -> Check {
+pub(crate) fn raw_rate(device: &str) -> Check {
     let f = ok!(fs::File::open(device));
     let size = ok!(f.metadata()).len();
     const PART: usize = 256 << 10;
@@ -167,7 +167,7 @@ fn raw_rate(device: &str) -> Check {
 }
 
 /// How fast a file goes to the disk and comes back from the cache.
-fn rates(device: &str, kind: &str, place: &str) -> Check {
+pub(crate) fn rates(device: &str, kind: &str, place: &str) -> Check {
     ok!(fs::mount(device, place, kind, 0));
     let file = format!("{place}/ktest directory/speed");
     let data = pattern(8 << 20, 3);

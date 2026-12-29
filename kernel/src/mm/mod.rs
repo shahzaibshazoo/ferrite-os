@@ -12,6 +12,8 @@ pub const PAGE_SIZE: usize = 4096;
 /// All physical memory and all devices are mapped here, address 0 first.
 pub const KERNEL_BASE: usize = 0xFFFF_FF80_0000_0000;
 const GIB: u64 = 1 << 30;
+/// Keep DMA buffers below 960 MiB on BCM2711 for PCIe/VL805 inbound safety.
+const DMA_LIMIT: u64 = 0x3C00_0000;
 
 #[inline]
 pub const fn phys_to_virt(phys: u64) -> usize {
@@ -101,11 +103,11 @@ impl Reserved {
         }
     }
 
-    /// Finds room in memory below 1 GiB, as high as possible, and reserves it.
-    fn take(&mut self, ram: &[Region], len: u64, align: u64) -> Option<Region> {
+    /// Finds room in memory below `limit`, as high as possible, and reserves it.
+    fn take(&mut self, ram: &[Region], len: u64, align: u64, limit: u64) -> Option<Region> {
         let mut best: Option<Region> = None;
         for r in ram {
-            let mut end = r.end.min(GIB) & !(align - 1);
+            let mut end = r.end.min(limit) & !(align - 1);
             while end >= r.start + len {
                 let c = Region {
                     start: end - len,
@@ -158,10 +160,10 @@ pub fn init(boot: &BootInfo) {
         16 << 20
     };
     let pool = reserved
-        .take(ram, pool_len, block)
+        .take(ram, pool_len, block, DMA_LIMIT)
         .expect("no room for device memory");
     let state = reserved
-        .take(ram, page_up(frames) as u64, PAGE_SIZE as u64)
+        .take(ram, page_up(frames) as u64, PAGE_SIZE as u64, GIB)
         .expect("no room for the frame table");
 
     let mut map = paging::KernelMap::new();
