@@ -63,7 +63,7 @@ Romfs layout inside `system.img` (mounted read-only with `allow_suid` at `/`):
 * `/usr/share/defaults/etc/services`: default service definitions (`*.conf`) copied from `user/init/share/services`
 * `/usr/share/defaults/home`: default home skeleton copied from `assets/defaults/home` (read by `fe-users`)
 * `/usr/share/defaults/version`: single-line defaults version stamp tracked by `init` across upgrades
-* `/usr/share/<program>`: any additional `user/<program>/share` directories (other than `user/init/share/services`)
+* `/usr/share`: overlaid from every `user/<program>/share` directory (such as `applications/*.conf`, `handlers.conf`, and `help/*.md`, excluding `user/init/share/services`)
 
 ## Exact `/boot/setup.conf` contract shared with `init`
 

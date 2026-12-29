@@ -1133,8 +1133,7 @@ pub fn build_romfs_entries(
                 } else {
                     None
                 };
-                let prefix = format!("{ROMFS_USR_SHARE_DIR}/{prog}");
-                collect_dir_entries(&share_dir, &prefix, skip, &mut entries)?;
+                collect_dir_entries(&share_dir, ROMFS_USR_SHARE_DIR, skip, &mut entries)?;
             }
         }
     }
@@ -1530,6 +1529,14 @@ mod tests {
         let plex = fs.lookup(fonts, "plex").unwrap();
         assert!(fs.lookup(plex, "IBMPlexSans-Regular.ttf").is_ok());
         assert!(fs.lookup(plex, "LICENSE.txt").is_ok());
+
+        // Verify desktop applications, handlers, and help pages overlay /usr/share directly.
+        let apps = fs.lookup(share, "applications").unwrap();
+        assert!(fs.lookup(apps, "terminal.conf").is_ok());
+        assert!(fs.lookup(apps, "help.conf").is_ok());
+        assert!(fs.lookup(share, "handlers.conf").is_ok());
+        let help = fs.lookup(share, "help").unwrap();
+        assert!(fs.lookup(help, "getting-started.md").is_ok());
     }
 
     #[test]

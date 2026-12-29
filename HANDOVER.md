@@ -1,8 +1,8 @@
 # Handover, 29 December 2026
 
-Ferrite is an operating system for the Raspberry Pi 4 written from scratch in pure Rust and AArch64 assembly, with its own kernel, shell, utilities, init, network daemon, SSH server, and desktop stack.
+Ferrite is an operating system for the Raspberry Pi 4 written from scratch in pure Rust and AArch64 assembly, with its own kernel, shell, utilities, init, network daemon, SSH server, compositor, desktop, remote desktop server, and 12 graphical applications.
 
-**Current milestone in QEMU:** Ferrite builds a bootable Raspberry Pi 4 image, boots in QEMU `raspi4b` to `ferrite login:`, logs in with password authentication, persists files across reboots on ext2, accepts SSH connections (`SSH-2.0-FerriteSSH_1.0`) with command execution and `scp`, and captures headless framebuffer screenshots.
+**Current milestone in QEMU:** Ferrite builds all 24 workspace libraries, the kernel, and all 25 AArch64 userland and desktop binaries into a 22.8 MB `system.img` (136 applet links), boots in QEMU `raspi4b` to `ferrite login:`, logs in with password authentication, persists files across reboots on ext2, accepts SSH connections (`SSH-2.0-FerriteSSH_1.0`) with command execution and `scp`, and captures live 1280x720 framebuffer screenshots.
 Nothing has run on a real Raspberry Pi yet.
 
 ## 1. Try Ferrite in QEMU right now
@@ -42,23 +42,22 @@ FERRITE_TEST_USER=testuser FERRITE_TEST_PASSWORD=<password> FERRITE_TEST_SSH_KEY
 
 | Part | State |
 |---|---|
-| Kernel (Tracks 1, 2) | Core and hardware issues 1 to 15 fixed, 111 `fe-vfs` tests, 42 `fe-bcm` tests, 8 of 8 QEMU kernel suites pass |
-| Userland core (Tracks 4 to 11, 13, 14, 17) | `accounts` + `fe-users` (88 tests), `sh` (93 tests), `coreutils` (155 tests), `sysutils` (97 tests), `init` (41 tests), `netd` (47 tests), `sshd` + `sftp-server` (62 tests) |
-| Image and test tooling (Tracks 15, 16) | `xtask` (`build`, `image`, `flash`, `update`, `run`, `test`), 71 tests pass, Cortex-A72 ELF crypto scanner enforces pure-software crypto |
-| Libraries (23 of 24) | `fe-ulib`, `fe-gfx`, `fe-font`, `fe-ssh`, `fe-vfs`, `fe-bcm`, `fe-genet`, `fe-usb`, `fe-sd`, `fe-pcie`, `fe-xhci`, `fe-ext2`, `fe-fat`, `fe-net`, `fe-tty`, `fe-term`, `fe-image`, `fe-theme`, `fe-display`, `fe-users`, `fe-util`, `fe-abi`, `fe-hal` |
-| Live QEMU `raspi4b` end-to-end | 5 of 5 pass: `boot` (4.24s), `login` (5.36s), `persist` (13.17s), `ssh` (7.48s, exec + scp sha256), `screenshot` (1.49s, 1280x720 PNG) |
+| Kernel (Tracks 1 to 3, 40) | Hardened memory, VFS, devices, USB stack, `/dev/fb0`, `/proc/net_mem`, HDMI boot/panic console, ACT LED stages, UDP 6666 board log broadcast, zero clippy warnings, all 10 QEMU kernel test groups pass (31 of 31 kernel selftests) |
+| Libraries (all 24 crates, Tracks 18, 19, 22 to 31) | `fe-abi`, `fe-hal`, `fe-bcm`, `fe-display`, `fe-ext2`, `fe-fat`, `fe-font`, `fe-genet`, `fe-gfx`, `fe-image`, `fe-net`, `fe-pcie`, `fe-sd`, `fe-ssh`, `fe-term`, `fe-theme`, `fe-tty`, `fe-ui`, `fe-ulib`, `fe-usb`, `fe-users`, `fe-util`, `fe-vfs`, `fe-xhci` |
+| Core userland (Tracks 4 to 14, 17) | `accounts`, `sh`, `coreutils`, `sysutils`, `init`, `netd`, `sshd`, `sftp-server`, `edit` |
+| Desktop stack and GUI apps (Tracks 20, 21, 32 to 39) | `compositor`, `uictl`, `desktop`, `open`, `remoted`, `terminal`, `files`, `textedit`, `viewer`, `paint`, `settings`, `monitor`, `clock`, `calculator`, `games`, `help` (with `/usr/share/applications`, `/usr/share/handlers.conf`, `/usr/share/help`) |
+| Image and test tooling (Tracks 15, 16) | `xtask` (`build`, `image`, `flash`, `update`, `run`, `test`), Cortex-A72 ELF crypto scanner enforces pure-software crypto |
+| Live QEMU `raspi4b` end-to-end | 5 of 5 pass: `boot` (3.78s), `login` (4.95s), `persist` (12.77s), `ssh` (7.49s, exec + scp sha256), `screenshot` (1.47s, 1280x720 PNG) |
 | Real Raspberry Pi 4 | **not tested** |
 
-## 3. What is in review or remaining
+## 3. What is remaining
 
 | Area | State |
 |---|---|
-| Kernel USB stack (Track 3) | Authored and pushed on `t03-kernel-usb`, awaiting review and merge |
-| UI toolkit `fe-ui` (Tracks 18, 19) | Authored and pushed on `t18-fe-ui-core` and `t19-fe-ui-widgets`, awaiting review and merge |
-| Desktop stack (Tracks 20, 32, 21) | `compositor`, `desktop`, and pure-Rust VNC/RFB `remoted` |
-| Terminal editor and GUI apps (Tracks 12, 33 to 39) | `edit`, `terminal`, `files`, `textedit`, `viewer`, `paint`, `settings`, `monitor`, `clock`, `calculator`, `games`, `help` |
-| Kernel newer half and crate reviews (Tracks 40, 22 to 31) | Code review of remaining 10 crates and newer kernel files |
-| Pins, buses, AI engine, board abstraction, Pi 3B+ (Tracks 41 to 46) | After desktop and contract signoff, see `docs/pins-and-ai.md` |
+| Board abstraction (Track 45) | Next: move Pi 4 hardware addresses into `kernel/src/board/` |
+| Pins and buses (Tracks 41, 42) | Contract in `DESIGN.md` and `fe-abi`, kernel drivers (`/dev/gpio` 0 to 27, I2C, SPI, PWM, UART, `gpio` group, user realtime class), `fe-pins`, CLI commands, desktop header app |
+| Pure-Rust AI engine and apps (Tracks 43, 44) | `fe-ai` (tensors, NEON Cortex-A72 quantized matmul, GGUF, tokenizer, sampling, chat templates, image classifier), `aid`, `ai`, desktop assistant |
+| Raspberry Pi 3 Model B+ (Track 46) | Board file, DWC2 USB host controller, LAN7515 USB Ethernet |
 
 ## 4. Tests
 
