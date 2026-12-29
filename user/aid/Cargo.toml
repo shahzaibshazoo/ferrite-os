@@ -1,0 +1,10 @@
+[package]
+name = "aid"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Ferrite OS local AI inference daemon (127.0.0.1 HTTP and local socket)"
+
+[dependencies]
+fe-ai = { workspace = true }
+fe-ulib = { workspace = true }

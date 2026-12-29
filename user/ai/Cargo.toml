@@ -1,0 +1,11 @@
+[package]
+name = "ai"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Ferrite OS local AI command-line client (status, models, inspect, ask, classify)"
+
+[dependencies]
+fe-ai = { workspace = true }
+fe-image = { workspace = true }
+fe-ulib = { workspace = true }

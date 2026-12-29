@@ -9,6 +9,7 @@ edition = "2024"
 
 [workspace.dependencies]
 fe-abi = { path = "crates/fe-abi" }
+fe-ai = { path = "crates/fe-ai" }
 fe-hal = { path = "crates/fe-hal" }
 fe-image = { path = "crates/fe-image" }
 fe-bcm = { path = "crates/fe-bcm" }
