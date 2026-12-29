@@ -935,7 +935,7 @@ impl Ui<'_> {
         if enabled {
             let pointer_active = resp.pressed
                 || resp.dragged
-                || (resp.hovered && self.input().pointer.primary_released());
+                || (resp.clicked && self.input().pointer.primary_released());
             if pointer_active && let Some(pos) = self.input().pointer.pos {
                 let t = ((pos.x - track_x) / track_w).clamp(0.0, 1.0);
                 let next = (lo + t * range).clamp(lo, hi);

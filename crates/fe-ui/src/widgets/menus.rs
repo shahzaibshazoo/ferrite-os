@@ -31,6 +31,7 @@ struct PopupMenuState {
     open_submenu: Option<usize>,
     menu_rect: RectF,
     submenu_rect: Option<RectF>,
+    hover_suppressed_pos: Option<Point>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -557,12 +558,17 @@ pub(crate) fn draw_popup_menu_with_options(
         .state_mut()
         .get_or_insert_with(popup_id, PopupMenuState::default);
 
+    if st.hover_suppressed_pos.is_some() && ui.input().pointer.pos != st.hover_suppressed_pos {
+        st.hover_suppressed_pos = None;
+    }
+
     // Check dismissal against both parent menu rect and active submenu rect.
     if ui.input().popup_dismissed {
         *open = false;
         st.highlighted = None;
         st.open_submenu = None;
         st.submenu_rect = None;
+        st.hover_suppressed_pos = None;
         *ui.state_mut()
             .get_or_insert_with(popup_id, PopupMenuState::default) = st;
         ui.request_repaint();
@@ -575,12 +581,14 @@ pub(crate) fn draw_popup_menu_with_options(
             st.open_submenu = None;
             st.submenu_rect = None;
             closed_submenu_this_frame = true;
+            st.hover_suppressed_pos = ui.input().pointer.pos;
             ui.request_repaint();
         } else {
             *open = false;
             st.highlighted = None;
             st.open_submenu = None;
             st.submenu_rect = None;
+            st.hover_suppressed_pos = None;
             *ui.state_mut()
                 .get_or_insert_with(popup_id, PopupMenuState::default) = st;
             ui.request_repaint();
@@ -601,6 +609,7 @@ pub(crate) fn draw_popup_menu_with_options(
             st.highlighted = None;
             st.open_submenu = None;
             st.submenu_rect = None;
+            st.hover_suppressed_pos = None;
             *ui.state_mut()
                 .get_or_insert_with(popup_id, PopupMenuState::default) = st;
             ui.request_repaint();
@@ -626,6 +635,7 @@ pub(crate) fn draw_popup_menu_with_options(
                     .is_some_and(|it| it.enabled && !it.submenu.is_empty())
             {
                 st.open_submenu = Some(idx);
+                st.hover_suppressed_pos = None;
                 opened_submenu_this_frame = true;
                 ui.request_repaint();
             } else if (ui.input().key_pressed(KEY_ENTER)
@@ -637,6 +647,7 @@ pub(crate) fn draw_popup_menu_with_options(
             {
                 if !it.submenu.is_empty() {
                     st.open_submenu = Some(idx);
+                    st.hover_suppressed_pos = None;
                     opened_submenu_this_frame = true;
                 } else {
                     kb_activate = Some(idx);
@@ -646,6 +657,8 @@ pub(crate) fn draw_popup_menu_with_options(
         } else if ui.input().key_pressed(KEY_LEFT) {
             st.open_submenu = None;
             st.submenu_rect = None;
+            closed_submenu_this_frame = true;
+            st.hover_suppressed_pos = ui.input().pointer.pos;
             ui.request_repaint();
         }
     }
@@ -705,6 +718,7 @@ pub(crate) fn draw_popup_menu_with_options(
                             opened_submenu_this_frame = true;
                         }
                         st.open_submenu = Some(i);
+                        st.hover_suppressed_pos = None;
                         submenu_anchor = Some(row_r);
                     } else {
                         chosen = Some(i);
@@ -821,15 +835,18 @@ pub(crate) fn draw_popup_menu_with_options(
     );
 
     st.menu_rect = menu_rect;
+    let suppress_hover_submenu = closed_submenu_this_frame || st.hover_suppressed_pos.is_some();
     if let Some(hi) = hovered_row {
         st.highlighted = Some(hi);
         if items.get(hi).is_some_and(|it| !it.submenu.is_empty()) {
-            if st.open_submenu != Some(hi) {
-                opened_submenu_this_frame = true;
-            }
-            st.open_submenu = Some(hi);
-            if submenu_anchor.is_none() {
-                submenu_anchor = hovered_row_rect;
+            if !suppress_hover_submenu {
+                if st.open_submenu != Some(hi) {
+                    opened_submenu_this_frame = true;
+                }
+                st.open_submenu = Some(hi);
+                if submenu_anchor.is_none() {
+                    submenu_anchor = hovered_row_rect;
+                }
             }
         } else if st.open_submenu.is_some() {
             st.open_submenu = None;
@@ -887,6 +904,7 @@ pub(crate) fn draw_popup_menu_with_options(
         st.highlighted = None;
         st.open_submenu = None;
         st.submenu_rect = None;
+        st.hover_suppressed_pos = None;
         ui.request_repaint();
     }
 

@@ -1711,6 +1711,23 @@ fn slider_keyboard_enter_space_nan_and_equal_bounds() {
     );
     assert_eq!(test.app().changed_count, before);
 
+    // Pressing outside the slider and releasing over it must not snap the value.
+    let before_outside = test.app().changed_count;
+    let slider_y = r1.y + r1.h * 0.5;
+    test.mouse_down(r1.right() + 24.0, slider_y, PointerButton::Primary);
+    test.move_to(r1.x + 12.0, slider_y);
+    test.mouse_up(r1.x + 12.0, slider_y, PointerButton::Primary);
+    assert!(
+        (test.app().val - 50.0).abs() < 1e-4,
+        "releasing an outside drag over slider must leave value unchanged, got {}",
+        test.app().val
+    );
+    assert_eq!(
+        test.app().changed_count,
+        before_outside,
+        "releasing an outside drag over slider must leave changed == false"
+    );
+
     // NaN value recovers on pointer interaction.
     test.app_mut().val = f32::NAN;
     test.step();
@@ -1970,13 +1987,12 @@ fn popup_menu_escape_no_flicker_hover_repaint_and_submenu_enter_guard() {
     // Highlight Sub A inside submenu so it would be stale if not reset on reopen.
     test.press_key(KEY_DOWN, Modifiers::NONE);
 
-    // Move pointer away from More so hover does not reopen submenu, then press Escape.
-    test.move_to(450.0, 300.0);
+    // With pointer stationary over More, Escape must close the submenu without hover reopening it.
     test.press_key(KEY_ESC, Modifiers::NONE);
     assert!(test.app().open, "Escape must keep parent menu open");
     assert!(
         test.find_by_label("Sub A").is_none(),
-        "Escape must close submenu immediately"
+        "Escape must close submenu even while pointer stays stationary over parent row"
     );
     assert!(
         test.find_by_label("Copy").is_some(),
@@ -1992,6 +2008,24 @@ fn popup_menu_escape_no_flicker_hover_repaint_and_submenu_enter_guard() {
     assert!(
         test.find_by_label("Sub A").is_some(),
         "submenu should be open after Enter on parent submenu item"
+    );
+
+    // With pointer still stationary over More, Left arrow must close submenu without hover reopen.
+    test.press_key(KEY_LEFT, Modifiers::NONE);
+    assert!(test.app().open, "Left arrow must keep parent menu open");
+    assert!(
+        test.find_by_label("Sub A").is_none(),
+        "Left arrow must close submenu even while pointer stays stationary over parent row"
+    );
+
+    // Moving the pointer on More resumes hover-open behavior.
+    test.move_to(
+        more_rect.x + more_rect.w * 0.5 + 2.0,
+        more_rect.y + more_rect.h * 0.5,
+    );
+    assert!(
+        test.find_by_label("Sub A").is_some(),
+        "moving pointer on parent row should reopen submenu on hover"
     );
 
     // Close submenu with Escape and reopen via Space: also must not activate child on same frame.
