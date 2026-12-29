@@ -6,10 +6,12 @@ publish = false
 description = "Image viewer"
 
 [dependencies]
-fe-util = { workspace = true }
-fe-image = { workspace = true }
-fe-ulib = { workspace = true }
-fe-ui = { workspace = true }
-fe-gfx = { workspace = true }
+fe-abi = { workspace = true }
+fe-display = { workspace = true }
 fe-font = { workspace = true }
+fe-gfx = { workspace = true }
+fe-image = { workspace = true }
 fe-theme = { workspace = true }
+fe-ui = { workspace = true }
+fe-ulib = { workspace = true }
+fe-util = { workspace = true }
