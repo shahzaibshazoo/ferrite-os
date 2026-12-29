@@ -289,12 +289,13 @@ fn real_local_control_socket_enforces_client_limit_and_serves_commands() {
 
     let mut srv = ControlServer::bind(&cfg.control).unwrap();
 
-    // Connect 2 idle clients up to limit, then a 3rd client that must be rejected.
+    // Connect 2 idle clients up to limit, plus a 3rd client waiting in the listen backlog.
     let mut c1 = LocalStream::connect(&sock_name).unwrap();
     let c2 = LocalStream::connect(&sock_name).unwrap();
     let mut c3 = LocalStream::connect(&sock_name).unwrap();
 
-    srv.service(10 * NS_PER_SEC, |_uid, line| {
+    srv.accept(10 * NS_PER_SEC, |_| true);
+    srv.service_clients(10 * NS_PER_SEC, |_uid, line| {
         if line.trim() == "ping" {
             String::from("pong\nok\n")
         } else {
@@ -302,16 +303,16 @@ fn real_local_control_socket_enforces_client_limit_and_serves_commands() {
         }
     });
     assert_eq!(srv.client_count(), 2);
-    assert_eq!(srv.rejected_over_limit(), 1);
+    // At capacity, accept() is skipped so listener does not busy-spin.
+    let mut fds = Vec::new();
+    srv.register_pollfds(&mut fds);
+    assert_eq!(fds.len(), 2);
 
     let mut buf = [0u8; 128];
-    c3.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
-    let n = c3.read(&mut buf).unwrap();
-    assert_eq!(&buf[..n], b"error too many clients\n");
-
-    // Client 1 sends `ping\n` and gets `pong\nok\n`.
+    // Client 1 sends `ping\n` and gets `pong\nok\n`, freeing a slot.
     c1.write_all(b"ping\n").unwrap();
-    srv.service(10 * NS_PER_SEC + 100_000, |_uid, line| {
+    srv.accept(10 * NS_PER_SEC + 100_000, |_| true);
+    srv.service_clients(10 * NS_PER_SEC + 100_000, |_uid, line| {
         if line.trim() == "ping" {
             String::from("pong\nok\n")
         } else {
@@ -320,6 +321,21 @@ fn real_local_control_socket_enforces_client_limit_and_serves_commands() {
     });
     c1.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
     let n = c1.read(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"pong\nok\n");
+    assert_eq!(srv.client_count(), 1);
+
+    // Once a slot frees, c3 is accepted and served cleanly.
+    c3.write_all(b"ping\n").unwrap();
+    srv.accept(10 * NS_PER_SEC + 200_000, |_| true);
+    srv.service_clients(10 * NS_PER_SEC + 200_000, |_uid, line| {
+        if line.trim() == "ping" {
+            String::from("pong\nok\n")
+        } else {
+            String::from("error bad\n")
+        }
+    });
+    c3.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let n = c3.read(&mut buf).unwrap();
     assert_eq!(&buf[..n], b"pong\nok\n");
 
     // Client 2 sits idle past timeout and is evicted cleanly.
@@ -780,4 +796,241 @@ fn mdns_known_answer_suppression_aaaa_nsec_and_probe_tiebreak() {
     let parsed = DnsMessage::parse(&replies[0].payload).unwrap();
     assert_eq!(parsed.answers[0].rtype, TYPE_A);
     assert_eq!(parsed.answers[0].rdata, our_ip.octets());
+}
+
+#[test]
+fn clear_lease_clears_dhcp_ntp_servers_and_deconfigures_kernel_ip() {
+    let mut cfg = NetdConfig::default();
+    cfg.network.mode = AddressMode::DhcpUserspace;
+    cfg.ntp.servers.clear(); // rely solely on DHCP option 42 NTP servers
+
+    let mut sys = MockSystem::default();
+    let mac = [0x02, 0xFE, 0x00, 0x01, 0x02, 0x10];
+    sys.ifaces.push(MockSystem::make_iface(
+        "eth0",
+        mac,
+        Ipv4Addr::UNSPECIFIED,
+        0,
+        Ipv4Addr::UNSPECIFIED,
+        [[0; 4]; 2],
+        NETIF_UP | NETIF_LINK,
+    ));
+
+    let mut daemon = NetdCore::new(sys, cfg, String::from("/etc/ferrite.conf"), false);
+    let out = daemon.startup();
+    assert_eq!(out.dhcp.len(), 1);
+    let xid = u32::from_be_bytes(out.dhcp[0].1[4..8].try_into().unwrap());
+    let lease_ip = Ipv4Addr::new(192, 0, 2, 60);
+    let dhcp_srv = Ipv4Addr::new(192, 0, 2, 1);
+    let dhcp_ntp = Ipv4Addr::new(192, 0, 2, 123);
+
+    let offer = build_dhcp_server_packet(
+        xid,
+        mac,
+        MessageType::Offer,
+        lease_ip,
+        dhcp_srv,
+        120,
+        dhcp_srv,
+        dhcp_ntp,
+    );
+    let _ = daemon.handle_dhcp_packet(&offer);
+    let ack = build_dhcp_server_packet(
+        xid,
+        mac,
+        MessageType::Ack,
+        lease_ip,
+        dhcp_srv,
+        120,
+        dhcp_srv,
+        dhcp_ntp,
+    );
+    let _ = daemon.handle_dhcp_packet(&ack);
+
+    // Update mock kernel interface to reflect applied lease IP.
+    daemon.sys_mut().ifaces[0].ip = lease_ip.octets();
+    daemon.sys_mut().ifaces[0].prefix = 24;
+    daemon.sys_mut().advance_secs(2);
+    let _ = daemon.tick();
+    let (_, sync_active) = daemon.handle_control_command(0, "sync-now\n");
+    assert!(
+        sync_active.sntp.iter().any(|s| *s.dest.ip() == dhcp_ntp),
+        "DHCP option 42 NTP server should be queried while lease is active"
+    );
+
+    let cfg_count_before = daemon.sys().configured.len();
+    // Simulate link down -> ClearLease.
+    daemon.sys_mut().ifaces[0].flags = NETIF_UP;
+    daemon.sys_mut().advance_secs(3);
+    let _ = daemon.tick();
+
+    // Kernel must have received an auto/clear NetConfig (mode == 0) to drop the stale fixed IP.
+    assert!(
+        daemon.sys().configured.len() > cfg_count_before
+            && daemon.sys().configured.last().unwrap().mode == 0,
+        "ClearLease must deconfigure stale kernel IPv4 address via mode=0 NetConfig"
+    );
+
+    // Bring link back up with a non-DHCP address and verify stale DHCP NTP server is NOT queried.
+    daemon.sys_mut().ifaces[0].flags = NETIF_UP | NETIF_LINK;
+    daemon.sys_mut().ifaces[0].ip = [192, 0, 2, 70];
+    daemon.sys_mut().advance_secs(3);
+    let _ = daemon.tick();
+    let (_, sync_out) = daemon.handle_control_command(0, "sync-now\n");
+    assert!(
+        sync_out.sntp.is_empty(),
+        "ClearLease must clear DHCP-learned NTP servers from SNTP client"
+    );
+}
+
+#[test]
+fn reload_handles_dhcp_mode_transitions_and_set_static_mirrors_config_and_gates_mdns() {
+    let mut cfg = NetdConfig::default();
+    cfg.network.mode = AddressMode::Auto;
+    cfg.ntp.enabled = false;
+
+    let mut sys = MockSystem::default();
+    let mac = [0x02, 0xFE, 0x00, 0x01, 0x02, 0x20];
+    sys.ifaces.push(MockSystem::make_iface(
+        "eth0",
+        mac,
+        Ipv4Addr::new(192, 0, 2, 30),
+        24,
+        Ipv4Addr::new(192, 0, 2, 1),
+        [[192, 0, 2, 1], [0; 4]],
+        NETIF_UP | NETIF_LINK,
+    ));
+    sys.ifaces.push(MockSystem::make_iface(
+        "eth1",
+        [0x02, 0xFE, 0x00, 0x01, 0x02, 0x21],
+        Ipv4Addr::new(198, 51, 100, 2),
+        24,
+        Ipv4Addr::UNSPECIFIED,
+        [[0; 4]; 2],
+        NETIF_UP | NETIF_LINK,
+    ));
+
+    let mut daemon = NetdCore::new(sys, cfg, String::from("/etc/ferrite.conf"), false);
+    let _ = daemon.startup();
+
+    // 1. SetStatic on non-primary interface `eth1` must NOT overwrite mDNS primary IP!
+    let (reply, _) = daemon.handle_control_command(0, "set-static eth1 198.51.100.5/24\n");
+    assert!(reply.ends_with("ok\n"), "unexpected reply: {reply}");
+    let (mdns_before, _) = daemon.handle_control_command(0, "mdns\n");
+    assert!(
+        mdns_before.contains("ip 192.0.2.30"),
+        "set-static on non-primary iface must not clobber mDNS IP: {mdns_before}"
+    );
+
+    // 2. SetStatic on primary `eth0` mirrors settings into config.network and updates mDNS IP.
+    let (reply, _) = daemon.handle_control_command(
+        0,
+        "set-static eth0 192.0.2.88/24 via 192.0.2.1 dns 1.1.1.1\n",
+    );
+    assert!(reply.ends_with("ok\n"));
+    assert_eq!(daemon.config().network.mode, AddressMode::Static);
+    assert_eq!(
+        daemon
+            .config()
+            .network
+            .static_cfg
+            .as_ref()
+            .map(|s| (s.ip, s.prefix)),
+        Some((Ipv4Addr::new(192, 0, 2, 88), 24))
+    );
+    assert_eq!(daemon.config().network.dns, vec![Ipv4Addr::new(1, 1, 1, 1)]);
+    let (mdns_after, _) = daemon.handle_control_command(0, "mdns\n");
+    assert!(mdns_after.contains("ip 192.0.2.88"));
+
+    // 3. SetAuto mirrors settings into config.network (clearing static_cfg).
+    let (reply, _) = daemon.handle_control_command(0, "set-auto eth0\n");
+    assert!(reply.ends_with("ok\n"));
+    assert_eq!(daemon.config().network.mode, AddressMode::Auto);
+    assert!(daemon.config().network.static_cfg.is_none());
+
+    // 4. Reload entering DhcpUserspace while link is up must immediately emit DHCPDISCOVER.
+    daemon.sys_mut().files.insert(
+        String::from("/etc/ferrite.conf"),
+        b"[network]\ninterface = eth0\nmode = dhcp-userspace\n[ntp]\nenabled = false\n".to_vec(),
+    );
+    let out = daemon.reload_config().expect("reload to dhcp-userspace");
+    assert!(
+        !out.dhcp.is_empty(),
+        "entering DhcpUserspace with link up must trigger dhcp.on_link_up and emit DHCPDISCOVER"
+    );
+
+    // Acquire a lease, then reload leaving DhcpUserspace -> must emit DHCPRELEASE + ClearLease!
+    let xid = u32::from_be_bytes(out.dhcp[0].1[4..8].try_into().unwrap());
+    let lease_ip = Ipv4Addr::new(192, 0, 2, 95);
+    let dhcp_srv = Ipv4Addr::new(192, 0, 2, 1);
+    let offer = build_dhcp_server_packet(
+        xid,
+        mac,
+        MessageType::Offer,
+        lease_ip,
+        dhcp_srv,
+        120,
+        dhcp_srv,
+        dhcp_srv,
+    );
+    let _ = daemon.handle_dhcp_packet(&offer);
+    let ack = build_dhcp_server_packet(
+        xid,
+        mac,
+        MessageType::Ack,
+        lease_ip,
+        dhcp_srv,
+        120,
+        dhcp_srv,
+        dhcp_srv,
+    );
+    let _ = daemon.handle_dhcp_packet(&ack);
+
+    daemon.sys_mut().files.insert(
+        String::from("/etc/ferrite.conf"),
+        b"[network]\ninterface = eth0\nmode = auto\n[ntp]\nenabled = false\n".to_vec(),
+    );
+    let leave_out = daemon
+        .reload_config()
+        .expect("reload leaving dhcp-userspace");
+    assert!(
+        leave_out
+            .dhcp
+            .iter()
+            .any(|(dest, _)| *dest.ip() == dhcp_srv),
+        "leaving DhcpUserspace with active lease must emit DHCPRELEASE to lease server"
+    );
+}
+
+#[test]
+fn reconcile_runtime_opens_and_closes_sntp_socket_and_updates_control_limits() {
+    use crate::daemon::{DaemonSockets, reconcile_runtime};
+
+    let sock_name = format!("netd-reconcile-{}", fe_ulib::process::id());
+    let mut cfg = NetdConfig::default();
+    cfg.ntp.enabled = false;
+    cfg.mdns.enabled = false;
+    cfg.network.mode = AddressMode::Auto;
+    cfg.control.socket_name = sock_name;
+    cfg.control.max_clients = 4;
+
+    let mut ctrl = ControlServer::bind(&cfg.control).unwrap();
+    let mut sockets = DaemonSockets::default();
+    reconcile_runtime(&mut sockets, Some(&mut ctrl), &cfg, Default::default());
+    assert!(sockets.sntp.is_none());
+    assert!(sockets.mdns.is_none());
+    assert!(sockets.dhcp.is_none());
+    assert_eq!(ctrl.admin_reserved_slots(), 1);
+
+    // Reload enables SNTP and increases control max_clients to 16.
+    cfg.ntp.enabled = true;
+    cfg.control.max_clients = 16;
+    reconcile_runtime(&mut sockets, Some(&mut ctrl), &cfg, Default::default());
+    assert!(sockets.sntp.is_some());
+    assert_eq!(ctrl.admin_reserved_slots(), 4);
+
+    // Reload disables SNTP -> socket is closed.
+    cfg.ntp.enabled = false;
+    reconcile_runtime(&mut sockets, Some(&mut ctrl), &cfg, Default::default());
+    assert!(sockets.sntp.is_none());
 }

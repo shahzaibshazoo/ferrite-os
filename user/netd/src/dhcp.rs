@@ -263,6 +263,9 @@ impl DhcpReply {
                         return Err(DhcpParseError::MalformedOptions);
                     }
                     let raw = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                    if raw == 0 {
+                        return Err(DhcpParseError::MalformedOptions);
+                    }
                     lease_secs = Some(u64::from(raw));
                 }
                 OPT_RENEWAL_TIME => {
@@ -303,9 +306,13 @@ impl DhcpReply {
                 .find(|&gw| is_valid_gateway(gw, yiaddr, prefix));
         }
 
-        let lease_secs = lease_secs
-            .unwrap_or(3600)
-            .clamp(MIN_LEASE_SECS, MAX_LEASE_SECS);
+        let lease_secs = if matches!(msg_type, MessageType::Offer | MessageType::Ack) {
+            lease_secs
+                .ok_or(DhcpParseError::MalformedOptions)?
+                .clamp(MIN_LEASE_SECS, MAX_LEASE_SECS)
+        } else {
+            lease_secs.map_or(0, |s| s.clamp(MIN_LEASE_SECS, MAX_LEASE_SECS))
+        };
 
         Ok(Self {
             xid,
@@ -588,6 +595,7 @@ impl DhcpClient {
 
     /// Notify the client that the link came up.
     pub fn on_link_up(&mut self, now_ns: u64) {
+        self.lease = None;
         self.state = DhcpState::Init;
         self.offered_ip = None;
         self.offered_server = None;
@@ -888,7 +896,9 @@ impl DhcpClient {
                 });
             }
             (DhcpState::Requesting, MessageType::Ack) => {
-                if self.offered_server.is_some_and(|s| s != reply.server_id) {
+                if self.offered_server != Some(reply.server_id)
+                    || self.offered_ip != Some(reply.yiaddr)
+                {
                     return actions;
                 }
                 let lease = DhcpLease::from_reply(&reply, now_ns);
@@ -898,20 +908,53 @@ impl DhcpClient {
                 actions.push(DhcpAction::ApplyLease(lease));
             }
             (DhcpState::Requesting, MessageType::Nak) => {
+                if self.offered_server != Some(reply.server_id) {
+                    return actions;
+                }
                 self.offered_ip = None;
                 self.offered_server = None;
                 self.state = DhcpState::Init;
                 self.backoff_secs = INITIAL_BACKOFF_SECS;
                 self.next_action_ns = Some(now_ns.saturating_add(2 * NS_PER_SEC));
             }
-            (DhcpState::Renewing | DhcpState::Rebinding, MessageType::Ack) => {
+            (DhcpState::Renewing, MessageType::Ack) => {
+                if !self
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| l.server_id == reply.server_id && l.ip == reply.yiaddr)
+                {
+                    return actions;
+                }
                 let lease = DhcpLease::from_reply(&reply, now_ns);
                 self.state = DhcpState::Bound;
                 self.next_action_ns = Some(lease.t1_ns);
                 self.lease = Some(lease.clone());
                 actions.push(DhcpAction::ApplyLease(lease));
             }
-            (DhcpState::Renewing | DhcpState::Rebinding, MessageType::Nak) => {
+            (DhcpState::Rebinding, MessageType::Ack) => {
+                let lease = DhcpLease::from_reply(&reply, now_ns);
+                self.state = DhcpState::Bound;
+                self.next_action_ns = Some(lease.t1_ns);
+                self.lease = Some(lease.clone());
+                actions.push(DhcpAction::ApplyLease(lease));
+            }
+            (DhcpState::Renewing, MessageType::Nak) => {
+                if !self
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| l.server_id == reply.server_id)
+                {
+                    return actions;
+                }
+                self.lease = None;
+                self.offered_ip = None;
+                self.offered_server = None;
+                self.state = DhcpState::Init;
+                self.backoff_secs = INITIAL_BACKOFF_SECS;
+                self.next_action_ns = Some(now_ns.saturating_add(NS_PER_SEC));
+                actions.push(DhcpAction::ClearLease);
+            }
+            (DhcpState::Rebinding, MessageType::Nak) => {
                 self.lease = None;
                 self.offered_ip = None;
                 self.offered_server = None;
@@ -1251,5 +1294,195 @@ mod tests {
             }
             let _ = client.handle_packet(2 * NS_PER_SEC, &pkt, state);
         }
+    }
+
+    #[test]
+    fn validates_lease_option_and_requesting_renewing_server_and_yiaddr() {
+        // 1. Missing Option 51 on Offer and Ack -> MalformedOptions.
+        let build_without_lease = |msg_type: MessageType| {
+            let mut p = vec![0u8; 240];
+            p[0] = BOOTREPLY;
+            p[1] = HTYPE_ETHERNET;
+            p[2] = HLEN_ETHERNET;
+            p[4..8].copy_from_slice(&0x1234u32.to_be_bytes());
+            p[16..20].copy_from_slice(&CLIENT_IP.octets());
+            p[28..34].copy_from_slice(&MAC);
+            p[236..240].copy_from_slice(&MAGIC_COOKIE);
+            p.extend_from_slice(&[OPT_MSG_TYPE, 1, msg_type as u8]);
+            p.push(OPT_SERVER_ID);
+            p.push(4);
+            p.extend_from_slice(&SERVER.octets());
+            p.extend_from_slice(&[OPT_SUBNET_MASK, 4, 255, 255, 255, 0]);
+            p.push(OPT_END);
+            p
+        };
+        assert_eq!(
+            DhcpReply::parse(&build_without_lease(MessageType::Offer)),
+            Err(DhcpParseError::MalformedOptions)
+        );
+        assert_eq!(
+            DhcpReply::parse(&build_without_lease(MessageType::Ack)),
+            Err(DhcpParseError::MalformedOptions)
+        );
+
+        // 2. Option 51 with raw == 0 on Offer and Ack -> MalformedOptions.
+        let zero_offer = make_server_reply(
+            0x1234,
+            MAC,
+            MessageType::Offer,
+            CLIENT_IP,
+            SERVER,
+            0,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            DhcpReply::parse(&zero_offer),
+            Err(DhcpParseError::MalformedOptions)
+        );
+        let zero_ack = make_server_reply(
+            0x1234,
+            MAC,
+            MessageType::Ack,
+            CLIENT_IP,
+            SERVER,
+            0,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            DhcpReply::parse(&zero_ack),
+            Err(DhcpParseError::MalformedOptions)
+        );
+
+        // 3. Requesting state rejects wrong yiaddr on Ack and wrong server_id on Nak.
+        let mut client = DhcpClient::new(MAC, String::from("pi4"));
+        let t0 = 10 * NS_PER_SEC;
+        client.on_link_up(t0);
+        let actions = client.tick(t0, 0xABCD);
+        let DhcpAction::SendPacket { payload, .. } = &actions[0] else {
+            panic!("expected DISCOVER");
+        };
+        let xid = extract_xid(payload);
+        let offer = make_server_reply(
+            xid,
+            MAC,
+            MessageType::Offer,
+            CLIENT_IP,
+            SERVER,
+            120,
+            &[],
+            &[],
+        );
+        let _ = client.handle_packet(t0 + NS_PER_SEC, &offer, 1);
+        assert_eq!(client.state(), DhcpState::Requesting);
+
+        let wrong_ip_ack = make_server_reply(
+            xid,
+            MAC,
+            MessageType::Ack,
+            Ipv4Addr::new(192, 0, 2, 99),
+            SERVER,
+            120,
+            &[],
+            &[],
+        );
+        assert!(
+            client
+                .handle_packet(t0 + 2 * NS_PER_SEC, &wrong_ip_ack, 2)
+                .is_empty()
+        );
+        assert_eq!(client.state(), DhcpState::Requesting);
+
+        let rogue_server = Ipv4Addr::new(192, 0, 2, 250);
+        let wrong_srv_nak = make_server_reply(
+            xid,
+            MAC,
+            MessageType::Nak,
+            Ipv4Addr::UNSPECIFIED,
+            rogue_server,
+            0,
+            &[],
+            &[],
+        );
+        assert!(
+            client
+                .handle_packet(t0 + 2 * NS_PER_SEC, &wrong_srv_nak, 3)
+                .is_empty()
+        );
+        assert_eq!(client.state(), DhcpState::Requesting);
+
+        // Matching Ack moves to Bound.
+        let good_ack =
+            make_server_reply(xid, MAC, MessageType::Ack, CLIENT_IP, SERVER, 120, &[], &[]);
+        let _ = client.handle_packet(t0 + 3 * NS_PER_SEC, &good_ack, 4);
+        assert_eq!(client.state(), DhcpState::Bound);
+
+        // 4. Renewing state rejects wrong server_id on Ack/Nak and wrong yiaddr on Ack.
+        let t1 = client.lease().unwrap().t1_ns;
+        let actions = client.tick(t1, 5);
+        let DhcpAction::SendPacket { payload, .. } = &actions[0] else {
+            panic!("expected renew REQUEST");
+        };
+        let rxid = extract_xid(payload);
+        assert_eq!(client.state(), DhcpState::Renewing);
+
+        let bad_renew_srv_ack = make_server_reply(
+            rxid,
+            MAC,
+            MessageType::Ack,
+            CLIENT_IP,
+            rogue_server,
+            120,
+            &[],
+            &[],
+        );
+        assert!(
+            client
+                .handle_packet(t1 + NS_PER_SEC, &bad_renew_srv_ack, 6)
+                .is_empty()
+        );
+        assert_eq!(client.state(), DhcpState::Renewing);
+
+        let bad_renew_ip_ack = make_server_reply(
+            rxid,
+            MAC,
+            MessageType::Ack,
+            Ipv4Addr::new(192, 0, 2, 99),
+            SERVER,
+            120,
+            &[],
+            &[],
+        );
+        assert!(
+            client
+                .handle_packet(t1 + NS_PER_SEC, &bad_renew_ip_ack, 7)
+                .is_empty()
+        );
+        assert_eq!(client.state(), DhcpState::Renewing);
+
+        let bad_renew_nak = make_server_reply(
+            rxid,
+            MAC,
+            MessageType::Nak,
+            Ipv4Addr::UNSPECIFIED,
+            rogue_server,
+            0,
+            &[],
+            &[],
+        );
+        assert!(
+            client
+                .handle_packet(t1 + NS_PER_SEC, &bad_renew_nak, 8)
+                .is_empty()
+        );
+        assert_eq!(client.state(), DhcpState::Renewing);
+
+        // 5. on_link_up clears any previous lease.
+        client.on_link_up(t1 + 2 * NS_PER_SEC);
+        assert!(
+            client.lease().is_none(),
+            "on_link_up must clear stale self.lease"
+        );
     }
 }

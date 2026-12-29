@@ -15,7 +15,7 @@ use fe_ulib::signal;
 use crate::config::{AddressMode, NetdConfig, is_valid_hostname};
 use crate::control::{ControlCommand, ControlServer, format_error, format_ok};
 use crate::dhcp::{DHCP_CLIENT_PORT, DhcpAction, DhcpClient};
-use crate::iface::{IfaceEvent, IfaceManager, build_static_net_config};
+use crate::iface::{IfaceEvent, IfaceManager, build_auto_net_config, build_static_net_config};
 use crate::mdns::{MDNS_MULTICAST_IP, MDNS_TTL, MdnsResponder, MdnsSend, detect_running_services};
 use crate::sntp::{SntpClient, SntpSend};
 use crate::sys_if::{NetSystem, RealSystem};
@@ -218,7 +218,9 @@ impl<S: NetSystem> NetdCore<S> {
                         }
                     }
                     IfaceEvent::AddressChanged { new, .. } => {
-                        out.mdns.extend(self.mdns.set_address(new, now_ns));
+                        let prefix = self.ifaces.primary().map_or(24, |p| p.prefix);
+                        out.mdns
+                            .extend(self.mdns.set_address_with_prefix(new, prefix, now_ns));
                         if new.is_some() {
                             self.sntp.on_link_up(now_ns);
                         }
@@ -258,15 +260,26 @@ impl<S: NetSystem> NetdCore<S> {
                         self.sntp.set_dhcp_servers(lease.ntp_servers);
                     }
                     let now_ns = self.sys.monotonic_ns();
-                    out.mdns
-                        .extend(self.mdns.set_address(Some(lease.ip), now_ns));
+                    out.mdns.extend(self.mdns.set_address_with_prefix(
+                        Some(lease.ip),
+                        lease.prefix,
+                        now_ns,
+                    ));
                 }
                 DhcpAction::ClearLease => {
+                    self.sntp.set_dhcp_servers(Vec::new());
                     let _ = self
                         .ifaces
                         .set_dhcp_resolver(Vec::new(), None, &mut self.sys);
+                    // Per `fe-net`'s NetConfig contract, mode 0 (`build_auto_net_config`)
+                    // clears any fixed IPv4 configuration installed by `ApplyLease`
+                    // (whereas mode 1 rejects 0.0.0.0 with EINVAL).
+                    if let Ok(cfg) = build_auto_net_config(&self.config.network.interface) {
+                        let _ = self.sys.configure(&cfg);
+                    }
                     let now_ns = self.sys.monotonic_ns();
-                    out.mdns.extend(self.mdns.set_address(None, now_ns));
+                    out.mdns
+                        .extend(self.mdns.set_address_with_prefix(None, 24, now_ns));
                 }
             }
         }
@@ -311,6 +324,37 @@ impl<S: NetSystem> NetdCore<S> {
 
         let now_ns = self.sys.monotonic_ns();
         let mut out = DaemonOutbound::default();
+        let old_mode = self.config.network.mode;
+        let new_mode = new_cfg.network.mode;
+
+        // Pre-validate static network parameters before tearing down any active DHCP lease.
+        if new_mode == AddressMode::Static {
+            let Some(ref st) = new_cfg.network.static_cfg else {
+                return Err(String::from("static mode requires address configuration"));
+            };
+            if let Err(err) = build_static_net_config(
+                &new_cfg.network.interface,
+                st.ip,
+                st.prefix,
+                st.gateway,
+                &new_cfg.network.dns,
+            ) {
+                return Err(format!("invalid static network config: {err}"));
+            }
+        }
+
+        // Leaving userspace DHCP: emit DHCPRELEASE and clear stale lease/NTP/resolver state.
+        if old_mode == AddressMode::DhcpUserspace && new_mode != AddressMode::DhcpUserspace {
+            let rand = self.sys.random_u64();
+            if let Some((dest, payload)) = self.dhcp.build_release(rand) {
+                out.dhcp.push((dest, payload));
+                self.apply_dhcp_actions(vec![DhcpAction::ClearLease], &mut out);
+            } else {
+                let actions = self.dhcp.on_link_down();
+                self.apply_dhcp_actions(actions, &mut out);
+                self.sntp.set_dhcp_servers(Vec::new());
+            }
+        }
 
         self.ifaces.update_settings(new_cfg.network.clone());
         if let Err(err) = self.ifaces.apply_configured_mode(&mut self.sys)
@@ -338,6 +382,18 @@ impl<S: NetSystem> NetdCore<S> {
         }
 
         self.config = new_cfg;
+
+        // Entering userspace DHCP while link is already up: immediately start discovery.
+        if old_mode != AddressMode::DhcpUserspace
+            && new_mode == AddressMode::DhcpUserspace
+            && self.ifaces.has_link()
+        {
+            if let Some(primary) = self.ifaces.primary() {
+                self.dhcp.set_mac(primary.mac);
+            }
+            self.dhcp.on_link_up(now_ns);
+        }
+
         self.next_iface_poll_ns = now_ns;
         out.extend(self.tick());
         Ok(out)
@@ -527,9 +583,24 @@ impl<S: NetSystem> NetdCore<S> {
                 (format_ok(&[]), out)
             }
             ControlCommand::SetAuto { iface } => {
+                let target_iface = iface.as_deref().unwrap_or(&self.config.network.interface);
+                let is_primary = self
+                    .ifaces
+                    .primary()
+                    .map_or(target_iface == self.config.network.interface, |p| {
+                        p.name == target_iface
+                    });
+                if is_primary && self.config.network.mode == AddressMode::DhcpUserspace {
+                    let rand = self.sys.random_u64();
+                    if let Some((dest, payload)) = self.dhcp.build_release(rand) {
+                        out.dhcp.push((dest, payload));
+                    }
+                    let _ = self.dhcp.on_link_down();
+                    self.sntp.set_dhcp_servers(Vec::new());
+                }
                 match self.ifaces.set_auto(iface.as_deref(), &mut self.sys) {
                     Ok(()) => {
-                        self.config.network.mode = AddressMode::Auto;
+                        self.config.network = self.ifaces.settings().clone();
                         (format_ok(&[]), out)
                     }
                     Err(e) => (
@@ -544,20 +615,40 @@ impl<S: NetSystem> NetdCore<S> {
                 prefix,
                 gateway,
                 dns,
-            } => match self
-                .ifaces
-                .set_static(&iface, ip, prefix, gateway, dns, &mut self.sys)
-            {
-                Ok(()) => {
-                    self.config.network.mode = AddressMode::Static;
-                    out.mdns.extend(self.mdns.set_address(Some(ip), now_ns));
-                    (format_ok(&[]), out)
+            } => {
+                let is_primary = self
+                    .ifaces
+                    .primary()
+                    .map_or(iface == self.config.network.interface, |p| p.name == iface);
+                if is_primary && self.config.network.mode == AddressMode::DhcpUserspace {
+                    let rand = self.sys.random_u64();
+                    if let Some((dest, payload)) = self.dhcp.build_release(rand) {
+                        out.dhcp.push((dest, payload));
+                    }
+                    let _ = self.dhcp.on_link_down();
+                    self.sntp.set_dhcp_servers(Vec::new());
                 }
-                Err(e) => (
-                    format_error(&format!("cannot set static address: {e}")),
-                    out,
-                ),
-            },
+                match self
+                    .ifaces
+                    .set_static(&iface, ip, prefix, gateway, dns, &mut self.sys)
+                {
+                    Ok(()) => {
+                        self.config.network = self.ifaces.settings().clone();
+                        if is_primary {
+                            out.mdns.extend(self.mdns.set_address_with_prefix(
+                                Some(ip),
+                                prefix,
+                                now_ns,
+                            ));
+                        }
+                        (format_ok(&[]), out)
+                    }
+                    Err(e) => (
+                        format_error(&format!("cannot set static address: {e}")),
+                        out,
+                    ),
+                }
+            }
             ControlCommand::SetHostname { name } => {
                 if !is_valid_hostname(&name) {
                     return (format_error("invalid hostname"), out);
@@ -591,9 +682,9 @@ impl<S: NetSystem> NetdCore<S> {
         if self.sntp.status().synced {
             let secs = self.sys.realtime_ns().div_euclid(1_000_000_000);
             let payload = format!("{secs}\n");
-            let _ = self
-                .sys
-                .write_atomic(&self.config.ntp.clock_file, payload.as_bytes());
+            let _ =
+                self.sys
+                    .write_atomic_mode(&self.config.ntp.clock_file, payload.as_bytes(), 0o644);
         }
         out
     }
@@ -675,42 +766,8 @@ pub fn run(config: NetdConfig, config_path: String, once: bool, verbose: bool) -
         return 1;
     }
 
-    let sntp_sock = if config.ntp.enabled {
-        let s = open_sntp_socket();
-        if s.is_none() {
-            eprintln!("netd: warning: cannot open SNTP UDP socket");
-        }
-        s
-    } else {
-        None
-    };
-
-    let mdns_sock = if config.mdns.enabled {
-        match open_mdns_socket(config.mdns.port) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!(
-                    "netd: warning: cannot open mDNS socket on port {}: {e}",
-                    config.mdns.port
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let dhcp_sock = if config.network.mode == AddressMode::DhcpUserspace {
-        match open_dhcp_socket() {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("netd: warning: cannot open DHCP socket on port 68: {e}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let mut sockets = DaemonSockets::default();
+    sockets.open_needed(&config);
 
     let mut control = if config.control.enabled && !once {
         match ControlServer::bind(&config.control) {
@@ -729,21 +786,11 @@ pub fn run(config: NetdConfig, config_path: String, once: bool, verbose: bool) -
 
     let mut core = NetdCore::new(RealSystem::new(), config, config_path, verbose);
     let out = core.startup();
-    send_outbound(
-        out,
-        dhcp_sock.as_ref(),
-        sntp_sock.as_ref(),
-        mdns_sock.as_ref(),
-    );
+    sockets.send(out);
 
     if once {
         let bye = core.shutdown();
-        send_outbound(
-            bye,
-            dhcp_sock.as_ref(),
-            sntp_sock.as_ref(),
-            mdns_sock.as_ref(),
-        );
+        sockets.send(bye);
         return 0;
     }
 
@@ -756,25 +803,12 @@ pub fn run(config: NetdConfig, config_path: String, once: bool, verbose: bool) -
             match sig {
                 signal::SIGTERM | signal::SIGINT => {
                     let bye = core.shutdown();
-                    send_outbound(
-                        bye,
-                        dhcp_sock.as_ref(),
-                        sntp_sock.as_ref(),
-                        mdns_sock.as_ref(),
-                    );
+                    sockets.send(bye);
                     return 0;
                 }
                 signal::SIGHUP => match core.reload_config() {
                     Ok(out) => {
-                        if let Some(ctrl) = control.as_mut() {
-                            ctrl.update_limits(&core.config().control);
-                        }
-                        send_outbound(
-                            out,
-                            dhcp_sock.as_ref(),
-                            sntp_sock.as_ref(),
-                            mdns_sock.as_ref(),
-                        );
+                        reconcile_runtime(&mut sockets, control.as_mut(), core.config(), out);
                     }
                     Err(reason) => {
                         eprintln!("netd: reload failed: {reason}");
@@ -798,17 +832,17 @@ pub fn run(config: NetdConfig, config_path: String, once: bool, verbose: bool) -
             .clamp(MIN_POLL_SLEEP_MS, MAX_POLL_SLEEP_MS);
 
         pollfds.clear();
-        let dhcp_idx = dhcp_sock.as_ref().map(|s| {
+        let dhcp_idx = sockets.dhcp.as_ref().map(|s| {
             let i = pollfds.len();
             pollfds.push(pollfd(s, POLLIN));
             i
         });
-        let sntp_idx = sntp_sock.as_ref().map(|s| {
+        let sntp_idx = sockets.sntp.as_ref().map(|s| {
             let i = pollfds.len();
             pollfds.push(pollfd(s, POLLIN));
             i
         });
-        let mdns_idx = mdns_sock.as_ref().map(|s| {
+        let mdns_idx = sockets.mdns.as_ref().map(|s| {
             let i = pollfds.len();
             pollfds.push(pollfd(s, POLLIN));
             i
@@ -827,92 +861,153 @@ pub fn run(config: NetdConfig, config_path: String, once: bool, verbose: bool) -
         }
 
         // Drain UDP sockets in bounded batches.
-        if let (Some(sock), Some(idx)) = (dhcp_sock.as_ref(), dhcp_idx)
+        if let (Some(sock), Some(idx)) = (sockets.dhcp.as_ref(), dhcp_idx)
             && pollfds[idx].revents & POLLIN != 0
         {
+            let mut pending = DaemonOutbound::default();
             for _ in 0..MAX_PACKETS_PER_POLL {
                 match sock.recv_from(&mut buf) {
-                    Ok((n, _)) => {
-                        let out = core.handle_dhcp_packet(&buf[..n.min(buf.len())]);
-                        send_outbound(
-                            out,
-                            dhcp_sock.as_ref(),
-                            sntp_sock.as_ref(),
-                            mdns_sock.as_ref(),
-                        );
-                    }
+                    Ok((n, _)) => pending.extend(core.handle_dhcp_packet(&buf[..n.min(buf.len())])),
                     Err(Errno::EAGAIN) => break,
                     Err(_) => break,
                 }
             }
+            sockets.send(pending);
         }
 
-        if let (Some(sock), Some(idx)) = (sntp_sock.as_ref(), sntp_idx)
+        if let (Some(sock), Some(idx)) = (sockets.sntp.as_ref(), sntp_idx)
             && pollfds[idx].revents & POLLIN != 0
         {
+            let mut pending = DaemonOutbound::default();
             for _ in 0..MAX_PACKETS_PER_POLL {
                 match sock.recv_from(&mut buf) {
                     Ok((n, SocketAddr::V4(from))) => {
-                        let out = core.handle_sntp_packet(from, &buf[..n.min(buf.len())]);
-                        send_outbound(
-                            out,
-                            dhcp_sock.as_ref(),
-                            sntp_sock.as_ref(),
-                            mdns_sock.as_ref(),
-                        );
+                        pending.extend(core.handle_sntp_packet(from, &buf[..n.min(buf.len())]));
                     }
                     Ok(_) => {}
                     Err(Errno::EAGAIN) => break,
                     Err(_) => break,
                 }
             }
+            sockets.send(pending);
         }
 
-        if let (Some(sock), Some(idx)) = (mdns_sock.as_ref(), mdns_idx)
+        if let (Some(sock), Some(idx)) = (sockets.mdns.as_ref(), mdns_idx)
             && pollfds[idx].revents & POLLIN != 0
         {
+            let mut pending = DaemonOutbound::default();
             for _ in 0..MAX_PACKETS_PER_POLL {
                 match sock.recv_from(&mut buf) {
                     Ok((n, SocketAddr::V4(from))) => {
-                        let out = core.handle_mdns_packet(from, &buf[..n.min(buf.len())]);
-                        send_outbound(
-                            out,
-                            dhcp_sock.as_ref(),
-                            sntp_sock.as_ref(),
-                            mdns_sock.as_ref(),
-                        );
+                        pending.extend(core.handle_mdns_packet(from, &buf[..n.min(buf.len())]));
                     }
                     Ok(_) => {}
                     Err(Errno::EAGAIN) => break,
                     Err(_) => break,
                 }
             }
+            sockets.send(pending);
         }
 
-        // Service local IPC control clients.
+        // Service local IPC control clients and reconcile sockets/limits if config changed.
         if let Some(ctrl) = control.as_mut() {
             let now = core.sys().monotonic_ns();
+            ctrl.accept(now, |uid| core.sys().is_admin_uid(uid));
             let mut pending_out = DaemonOutbound::default();
-            ctrl.service(now, |uid, line| {
+            ctrl.service_clients(now, |uid, line| {
                 let (reply, out) = core.handle_control_command(uid, line);
                 pending_out.extend(out);
                 reply
             });
-            send_outbound(
-                pending_out,
-                dhcp_sock.as_ref(),
-                sntp_sock.as_ref(),
-                mdns_sock.as_ref(),
-            );
+            reconcile_runtime(&mut sockets, Some(ctrl), core.config(), pending_out);
         }
 
         // Run periodic state machine ticks.
         let out = core.tick();
+        sockets.send(out);
+    }
+}
+
+/// Active UDP sockets owned by [`run_daemon`], reconciled live on reload and mode changes.
+#[derive(Default)]
+pub(crate) struct DaemonSockets {
+    pub(crate) sntp: Option<UdpSocket>,
+    pub(crate) mdns: Option<UdpSocket>,
+    pub(crate) mdns_port: Option<u16>,
+    pub(crate) dhcp: Option<UdpSocket>,
+}
+
+impl DaemonSockets {
+    pub(crate) fn open_needed(&mut self, cfg: &NetdConfig) {
+        if cfg.ntp.enabled && self.sntp.is_none() {
+            let s = open_sntp_socket();
+            if s.is_none() {
+                eprintln!("netd: warning: cannot open SNTP UDP socket");
+            }
+            self.sntp = s;
+        }
+        if cfg.mdns.enabled && (self.mdns.is_none() || self.mdns_port != Some(cfg.mdns.port)) {
+            match open_mdns_socket(cfg.mdns.port) {
+                Ok(s) => {
+                    self.mdns = Some(s);
+                    self.mdns_port = Some(cfg.mdns.port);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "netd: warning: cannot open mDNS socket on port {}: {e}",
+                        cfg.mdns.port
+                    );
+                    self.mdns = None;
+                    self.mdns_port = None;
+                }
+            }
+        }
+        if cfg.network.mode == AddressMode::DhcpUserspace && self.dhcp.is_none() {
+            match open_dhcp_socket() {
+                Ok(s) => self.dhcp = Some(s),
+                Err(e) => {
+                    eprintln!("netd: warning: cannot open DHCP socket on port 68: {e}");
+                }
+            }
+        }
+    }
+
+    pub(crate) fn close_unused(&mut self, cfg: &NetdConfig) {
+        if !cfg.ntp.enabled {
+            self.sntp = None;
+        }
+        if !cfg.mdns.enabled {
+            self.mdns = None;
+            self.mdns_port = None;
+        }
+        if cfg.network.mode != AddressMode::DhcpUserspace {
+            self.dhcp = None;
+        }
+    }
+
+    fn send(&self, out: DaemonOutbound) {
         send_outbound(
             out,
-            dhcp_sock.as_ref(),
-            sntp_sock.as_ref(),
-            mdns_sock.as_ref(),
+            self.dhcp.as_ref(),
+            self.sntp.as_ref(),
+            self.mdns.as_ref(),
         );
+    }
+}
+
+/// Reconcile sockets and control limits across `SIGHUP` or IPC `reload` / mode changes:
+/// newly enabled sockets open before sending probes/discovers, and newly disabled sockets
+/// stay open long enough to flush outgoing `DHCPRELEASE` / mDNS Goodbye packets.
+pub(crate) fn reconcile_runtime(
+    sockets: &mut DaemonSockets,
+    control: Option<&mut ControlServer>,
+    cfg: &NetdConfig,
+    out: DaemonOutbound,
+) {
+    sockets.open_needed(cfg);
+    sockets.send(out);
+    sockets.close_unused(cfg);
+    if let Some(ctrl) = control {
+        ctrl.update_limits(&cfg.control);
     }
 }

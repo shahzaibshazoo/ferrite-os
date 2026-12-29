@@ -291,39 +291,26 @@ impl NetdConfig {
         // Parse static IPv4 settings if provided (required in Static mode).
         let addr_opt = net.get("address").map(str::trim).filter(|s| !s.is_empty());
         let ip_opt = net.get("ip").map(str::trim).filter(|s| !s.is_empty());
-        let parsed_ip_prefix = if let Some(cidr) = addr_opt {
-            Some(parse_cidr(cidr)?)
+        let parsed_ip_prefix = if let Some(addr) = addr_opt {
+            if addr.contains('/') {
+                Some(parse_cidr(addr)?)
+            } else {
+                let ip: Ipv4Addr = addr.parse().map_err(|_| {
+                    ConfigValidationError::new("network.address", "invalid IPv4 address")
+                })?;
+                let prefix = parse_opt_prefix_or_netmask(&net)?.ok_or_else(|| {
+                    ConfigValidationError::new(
+                        "network.address",
+                        "expected IPv4/prefix notation or bare IPv4 paired with prefix/netmask",
+                    )
+                })?;
+                Some((ip, prefix))
+            }
         } else if let Some(ip_str) = ip_opt {
             let ip: Ipv4Addr = ip_str
                 .parse()
                 .map_err(|_| ConfigValidationError::new("network.ip", "invalid IPv4 address"))?;
-            let prefix =
-                if let Some(p_str) = net.get("prefix").map(str::trim).filter(|s| !s.is_empty()) {
-                    let p: u8 = p_str.parse().map_err(|_| {
-                        ConfigValidationError::new("network.prefix", "expected number 1 to 32")
-                    })?;
-                    if !(1..=32).contains(&p) {
-                        return Err(ConfigValidationError::new(
-                            "network.prefix",
-                            "prefix length must be between 1 and 32",
-                        ));
-                    }
-                    p
-                } else if let Some(mask_str) =
-                    net.get("netmask").map(str::trim).filter(|s| !s.is_empty())
-                {
-                    let mask: Ipv4Addr = mask_str.parse().map_err(|_| {
-                        ConfigValidationError::new("network.netmask", "invalid IPv4 netmask")
-                    })?;
-                    netmask_to_prefix(mask).ok_or_else(|| {
-                        ConfigValidationError::new(
-                            "network.netmask",
-                            "netmask must have contiguous high bits",
-                        )
-                    })?
-                } else {
-                    24
-                };
+            let prefix = parse_opt_prefix_or_netmask(&net)?.unwrap_or(24);
             Some((ip, prefix))
         } else {
             None
@@ -417,7 +404,12 @@ impl NetdConfig {
             }
             cfg.network.resolv_conf_path = path.to_string();
         }
-        if let Some(secs) = parse_opt_u64(&net, "poll_interval", "network.poll_interval")? {
+        if let Some(secs) = parse_opt_u64_alias(
+            &net,
+            "poll_interval_secs",
+            "poll_interval",
+            "network.poll_interval",
+        )? {
             cfg.network.poll_interval_secs = secs.clamp(1, 60);
         }
 
@@ -461,10 +453,20 @@ impl NetdConfig {
             }
             cfg.ntp.port = p;
         }
-        if let Some(s) = parse_opt_u64(&ntp, "initial_retry", "ntp.initial_retry")? {
+        if let Some(s) = parse_opt_u64_alias(
+            &ntp,
+            "initial_retry_secs",
+            "initial_retry",
+            "ntp.initial_retry",
+        )? {
             cfg.ntp.initial_retry_secs = s.clamp(1, 300);
         }
-        if let Some(s) = parse_opt_u64(&ntp, "poll_interval", "ntp.poll_interval")? {
+        if let Some(s) = parse_opt_u64_alias(
+            &ntp,
+            "poll_interval_secs",
+            "poll_interval",
+            "ntp.poll_interval",
+        )? {
             cfg.ntp.poll_interval_secs = s.clamp(60, 86_400);
         }
         if let Some(ms) = parse_opt_u64(&ntp, "step_threshold_ms", "ntp.step_threshold_ms")? {
@@ -553,7 +555,12 @@ impl NetdConfig {
         if let Some(max_c) = parse_opt_u64(&ctrl, "max_clients", "control.max_clients")? {
             cfg.control.max_clients = (max_c as usize).clamp(1, HARD_MAX_CONTROL_CLIENTS);
         }
-        if let Some(idle) = parse_opt_u64(&ctrl, "idle_timeout", "control.idle_timeout")? {
+        if let Some(idle) = parse_opt_u64_alias(
+            &ctrl,
+            "idle_timeout_secs",
+            "idle_timeout",
+            "control.idle_timeout",
+        )? {
             cfg.control.idle_timeout_secs = idle.clamp(1, 300);
         }
 
@@ -586,6 +593,51 @@ fn parse_opt_u64(
     raw.parse::<u64>()
         .map(Some)
         .map_err(|_| ConfigValidationError::new(field, format!("invalid integer '{raw}'")))
+}
+
+fn parse_opt_u64_alias(
+    section: &fe_util::config::Section<'_>,
+    primary: &str,
+    alias: &str,
+    field: &'static str,
+) -> Result<Option<u64>, ConfigValidationError> {
+    if let Some(v) = parse_opt_u64(section, primary, field)? {
+        return Ok(Some(v));
+    }
+    parse_opt_u64(section, alias, field)
+}
+
+fn parse_opt_prefix_or_netmask(
+    net: &fe_util::config::Section<'_>,
+) -> Result<Option<u8>, ConfigValidationError> {
+    if let Some(p_str) = net.get("prefix").map(str::trim).filter(|s| !s.is_empty()) {
+        let p: u8 = p_str
+            .parse()
+            .map_err(|_| ConfigValidationError::new("network.prefix", "expected number 1 to 32"))?;
+        if !(1..=32).contains(&p) {
+            return Err(ConfigValidationError::new(
+                "network.prefix",
+                "prefix length must be between 1 and 32",
+            ));
+        }
+        return Ok(Some(p));
+    }
+    if let Some(mask_str) = net.get("netmask").map(str::trim).filter(|s| !s.is_empty()) {
+        let mask: Ipv4Addr = mask_str
+            .parse()
+            .map_err(|_| ConfigValidationError::new("network.netmask", "invalid IPv4 netmask"))?;
+        let p = netmask_to_prefix(mask).ok_or_else(|| {
+            ConfigValidationError::new("network.netmask", "netmask must have contiguous high bits")
+        })?;
+        if !(1..=32).contains(&p) {
+            return Err(ConfigValidationError::new(
+                "network.netmask",
+                "netmask prefix length must be between 1 and 32",
+            ));
+        }
+        return Ok(Some(p));
+    }
+    Ok(None)
 }
 
 fn parse_opt_u16(
@@ -723,8 +775,9 @@ pub fn is_valid_dns_label(label: &str) -> bool {
 
 /// True if `name` is a valid machine hostname (matches `fe_ulib::sys::set_hostname`).
 pub fn is_valid_hostname(name: &str) -> bool {
-    let trimmed = name.strip_suffix('.').unwrap_or(name);
-    (1..=63).contains(&trimmed.len()) && trimmed.split('.').all(is_valid_dns_label)
+    (1..=63).contains(&name.len())
+        && !name.ends_with('.')
+        && name.split('.').all(is_valid_dns_label)
 }
 
 /// True if `name` is a valid multi-label DNS domain name (up to 253 chars).
@@ -741,12 +794,14 @@ pub fn is_valid_server_spec(spec: &str) -> bool {
     is_valid_domain_name(spec)
 }
 
-/// True if `path` is a clean absolute filesystem path without control characters.
+/// True if `path` is a clean absolute filesystem path without control characters
+/// or parent-directory (`..`) components.
 pub fn is_safe_path(path: &str) -> bool {
     path.starts_with('/')
         && path.len() <= 256
         && !path.contains('\0')
         && path.bytes().all(|b| b >= 0x20 && b != 0x7f)
+        && !path.split('/').any(|seg| seg == "..")
 }
 
 /// Sanitize a hostname into a valid single mDNS `.local` label (1..=63 ASCII bytes).
@@ -932,5 +987,70 @@ max_clients = 5000
         assert_eq!(sanitize_mdns_label("My-Pi4.local"), "my-pi4");
         assert_eq!(sanitize_mdns_label("---"), "ferrite");
         assert_eq!(sanitize_mdns_label("pi_test!@#"), "pitest");
+    }
+
+    #[test]
+    fn accepts_secs_aliases_and_bare_ipv4_address_with_mask() {
+        let text = r#"
+[network]
+mode = static
+address = 192.0.2.44
+netmask = 255.255.255.0
+gateway = 192.0.2.1
+poll_interval_secs = 7
+
+[ntp]
+initial_retry_secs = 12
+poll_interval_secs = 900
+
+[control]
+idle_timeout_secs = 25
+"#;
+        let (cfg, warnings) = NetdConfig::parse(text).unwrap();
+        assert!(warnings.is_empty());
+        let st = cfg.network.static_cfg.as_ref().unwrap();
+        assert_eq!(st.ip, Ipv4Addr::new(192, 0, 2, 44));
+        assert_eq!(st.prefix, 24);
+        assert_eq!(cfg.network.poll_interval_secs, 7);
+        assert_eq!(cfg.ntp.initial_retry_secs, 12);
+        assert_eq!(cfg.ntp.poll_interval_secs, 900);
+        assert_eq!(cfg.control.idle_timeout_secs, 25);
+
+        // Bare IPv4 address paired with `prefix` is also accepted.
+        let text_prefix = "[network]
+mode = static
+address = 192.0.2.45
+prefix = 25
+";
+        let (cfg2, _) = NetdConfig::parse(text_prefix).unwrap();
+        let st2 = cfg2.network.static_cfg.as_ref().unwrap();
+        assert_eq!(st2.ip, Ipv4Addr::new(192, 0, 2, 45));
+        assert_eq!(st2.prefix, 25);
+
+        // Bare IPv4 address without prefix or netmask is rejected.
+        assert!(
+            NetdConfig::parse(
+                "[network]
+mode = static
+address = 192.0.2.46
+"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_dot_and_oversized_hostnames_and_dotdot_paths() {
+        assert!(!is_valid_hostname("ferrite."));
+        assert!(!is_valid_hostname(&format!("{}.", "a".repeat(63))));
+        assert!(!is_valid_hostname(&"a".repeat(64)));
+        assert!(is_valid_hostname(&"a".repeat(63)));
+        assert!(is_valid_hostname("pi4.lab"));
+
+        assert!(!is_safe_path("/etc/../shadow"));
+        assert!(!is_safe_path("/.."));
+        assert!(!is_safe_path("/var/lib/.."));
+        assert!(is_safe_path("/etc/resolv.conf"));
+        assert!(is_safe_path("/var/lib/clock..bak"));
     }
 }

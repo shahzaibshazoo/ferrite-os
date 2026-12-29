@@ -9,6 +9,7 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 
 use fe_ulib::abi::net::{SOCK_STREAM, TcpState};
 use fe_ulib::abi::sys::text;
+use fe_ulib::collections::BTreeMap;
 use fe_ulib::prelude::*;
 
 use crate::config::{MdnsSettings, sanitize_mdns_label};
@@ -44,8 +45,21 @@ const MAX_QUESTIONS: usize = 64;
 const MAX_RECORDS: usize = 128;
 const LEGACY_UNICAST_TTL: u32 = 10;
 const PROBE_INTERVAL_NS: u64 = 250_000_000; // 250 ms (RFC 6762 section 8.1)
+const NS_PER_SEC: u64 = 1_000_000_000;
 const ANNOUNCE_INTERVAL_NS: u64 = 1_000_000_000; // 1 s (RFC 6762 section 8.3)
 const MAX_CONFLICT_SUFFIX: u32 = 99;
+/// RFC 6762 section 6: minimum interval between multicast repeats of the same record (1 s).
+const MULTICAST_REPEAT_INTERVAL_NS: u64 = NS_PER_SEC;
+/// Token-bucket burst capacity for unicast / legacy-unicast mDNS replies.
+const UNICAST_BUCKET_CAPACITY: u32 = 20;
+/// Token-bucket refill interval for unicast replies (10 replies/s sustained).
+const UNICAST_REFILL_INTERVAL_NS: u64 = 100_000_000;
+/// RFC 6762 section 8.1: conflict burst window (10 s).
+const CONFLICT_WINDOW_NS: u64 = 10 * NS_PER_SEC;
+/// RFC 6762 section 8.1: conflict burst count triggering cooldown.
+const CONFLICT_BURST_LIMIT: usize = 15;
+/// RFC 6762 section 8.1: minimum probe cooldown after 15 conflicts in 10 s (5 s).
+const CONFLICT_COOLDOWN_NS: u64 = 5 * NS_PER_SEC;
 
 const SERVICES_META_NAME: &str = "_services._dns-sd._udp.local";
 const SSH_SERVICE_TYPE: &str = "_ssh._tcp.local";
@@ -111,7 +125,7 @@ pub fn decode_name(msg: &[u8], start: usize) -> Option<(WireName, usize)> {
             }
             0xC0 => {
                 let target = usize::from(read_u16(msg, at)? & 0x3FFF);
-                if target >= lowest || target >= msg.len() {
+                if target < DNS_HEADER_LEN || target >= lowest || target >= msg.len() {
                     return None;
                 }
                 end.get_or_insert(at + 2);
@@ -495,6 +509,7 @@ pub struct MdnsResponder {
     base_label: String,
     conflict_suffix: u32,
     ip: Option<Ipv4Addr>,
+    prefix: u8,
     services: ActiveServices,
     state: MdnsState,
     step: u8,
@@ -502,6 +517,11 @@ pub struct MdnsResponder {
     conflicts: u64,
     queries_answered: u64,
     malformed_packets: u64,
+    last_multicast_ns: BTreeMap<(WireName, u16, Vec<u8>), u64>,
+    unicast_tokens: u32,
+    unicast_last_refill_ns: u64,
+    recent_conflicts_ns: Vec<u64>,
+    conflict_cooldown_until_ns: u64,
 }
 
 impl MdnsResponder {
@@ -512,6 +532,7 @@ impl MdnsResponder {
             base_label: sanitize_mdns_label(hostname),
             conflict_suffix: 0,
             ip: None,
+            prefix: 24,
             services: ActiveServices::default(),
             state: MdnsState::Idle,
             step: 0,
@@ -519,6 +540,11 @@ impl MdnsResponder {
             conflicts: 0,
             queries_answered: 0,
             malformed_packets: 0,
+            last_multicast_ns: BTreeMap::new(),
+            unicast_tokens: UNICAST_BUCKET_CAPACITY,
+            unicast_last_refill_ns: 0,
+            recent_conflicts_ns: Vec::new(),
+            conflict_cooldown_until_ns: 0,
         }
     }
 
@@ -600,9 +626,26 @@ impl MdnsResponder {
         Vec::new()
     }
 
-    /// Follow IPv4 address changes on the primary interface.
+    /// Follow IPv4 address changes on the primary interface (default `/24` on-link prefix).
+    #[cfg(test)]
     pub fn set_address(&mut self, new_ip: Option<Ipv4Addr>, now_ns: u64) -> Vec<MdnsSend> {
+        self.set_address_with_prefix(new_ip, 24, now_ns)
+    }
+
+    /// Follow IPv4 address and subnet prefix changes on the primary interface.
+    pub fn set_address_with_prefix(
+        &mut self,
+        new_ip: Option<Ipv4Addr>,
+        prefix: u8,
+        now_ns: u64,
+    ) -> Vec<MdnsSend> {
+        let valid_prefix = if (1..=32).contains(&prefix) {
+            prefix
+        } else {
+            24
+        };
         if new_ip == self.ip {
+            self.prefix = valid_prefix;
             return Vec::new();
         }
         let mut sends = Vec::new();
@@ -614,6 +657,8 @@ impl MdnsResponder {
             sends.push(bye);
         }
         self.ip = new_ip;
+        self.prefix = valid_prefix;
+        self.last_multicast_ns.clear();
         if !self.settings.enabled || self.ip.is_none() {
             self.state = MdnsState::Idle;
             self.next_timer_ns = None;
@@ -787,6 +832,10 @@ impl MdnsResponder {
         let Some(our_ip) = self.ip else {
             return Vec::new();
         };
+        // RFC 6762 section 11: ignore off-link sources for both queries and conflict notices.
+        if !is_on_link(*from.ip(), our_ip, self.prefix) {
+            return Vec::new();
+        }
         let Some(msg) = DnsMessage::parse(buf) else {
             self.malformed_packets = self.malformed_packets.saturating_add(1);
             return Vec::new();
@@ -869,7 +918,7 @@ impl MdnsResponder {
         }
 
         let mut sends = Vec::new();
-        if !unicast_answers.is_empty() {
+        if !unicast_answers.is_empty() && self.consume_unicast_token(now_ns) {
             self.queries_answered = self.queries_answered.saturating_add(1);
             let id = if legacy_unicast { msg.id } else { 0 };
             let repeat_q = if legacy_unicast && msg.questions.len() == 1 {
@@ -889,19 +938,58 @@ impl MdnsResponder {
             });
         }
         if !multicast_answers.is_empty() {
-            self.queries_answered = self.queries_answered.saturating_add(1);
-            sends.push(MdnsSend {
-                dest: self.multicast_dest(),
-                payload: encode_response(
-                    0,
-                    None,
-                    &multicast_answers,
-                    &multicast_additionals,
-                    false,
-                ),
-            });
+            // RFC 6762 section 6: suppress multicast repeats of any record sent within the last 1 s.
+            let due_answers: Vec<DnsRecord> = multicast_answers
+                .into_iter()
+                .filter(|rec| {
+                    let key = (rec.name.clone(), rec.rtype, rec.rdata.clone());
+                    self.last_multicast_ns.get(&key).is_none_or(|&last| {
+                        now_ns.saturating_sub(last) >= MULTICAST_REPEAT_INTERVAL_NS
+                    })
+                })
+                .collect();
+            if !due_answers.is_empty() {
+                if self.last_multicast_ns.len() >= 64 {
+                    self.last_multicast_ns.retain(|_, &mut last| {
+                        now_ns.saturating_sub(last) < MULTICAST_REPEAT_INTERVAL_NS
+                    });
+                }
+                for rec in &due_answers {
+                    self.last_multicast_ns
+                        .insert((rec.name.clone(), rec.rtype, rec.rdata.clone()), now_ns);
+                }
+                self.queries_answered = self.queries_answered.saturating_add(1);
+                sends.push(MdnsSend {
+                    dest: self.multicast_dest(),
+                    payload: encode_response(0, None, &due_answers, &multicast_additionals, false),
+                });
+            }
         }
         sends
+    }
+
+    fn consume_unicast_token(&mut self, now_ns: u64) -> bool {
+        if self.unicast_last_refill_ns == 0 {
+            self.unicast_last_refill_ns = now_ns;
+        } else {
+            let elapsed = now_ns.saturating_sub(self.unicast_last_refill_ns);
+            let refill = (elapsed / UNICAST_REFILL_INTERVAL_NS)
+                .min(u64::from(UNICAST_BUCKET_CAPACITY)) as u32;
+            if refill > 0 {
+                self.unicast_tokens = self
+                    .unicast_tokens
+                    .saturating_add(refill)
+                    .min(UNICAST_BUCKET_CAPACITY);
+                self.unicast_last_refill_ns = self
+                    .unicast_last_refill_ns
+                    .saturating_add(u64::from(refill).saturating_mul(UNICAST_REFILL_INTERVAL_NS));
+            }
+        }
+        if self.unicast_tokens == 0 {
+            return false;
+        }
+        self.unicast_tokens -= 1;
+        true
     }
 
     fn start_probing(&mut self, now_ns: u64) {
@@ -917,11 +1005,27 @@ impl MdnsResponder {
     }
 
     fn handle_conflict(&mut self, now_ns: u64) -> Vec<MdnsSend> {
+        if now_ns < self.conflict_cooldown_until_ns {
+            return Vec::new();
+        }
+        self.recent_conflicts_ns
+            .retain(|&t| now_ns.saturating_sub(t) <= CONFLICT_WINDOW_NS);
+        self.recent_conflicts_ns.push(now_ns);
+
         self.conflicts = self.conflicts.saturating_add(1);
         if self.conflict_suffix < MAX_CONFLICT_SUFFIX {
             self.conflict_suffix += 1;
         } else {
             self.conflict_suffix = 1;
+        }
+        // RFC 6762 section 8.1: >= 15 conflicts within 10 s -> wait >= 5 s before probing again.
+        if self.recent_conflicts_ns.len() >= CONFLICT_BURST_LIMIT {
+            let resume_at = now_ns.saturating_add(CONFLICT_COOLDOWN_NS);
+            self.conflict_cooldown_until_ns = resume_at;
+            self.state = MdnsState::Probing;
+            self.step = 0;
+            self.next_timer_ns = Some(resume_at);
+            return Vec::new();
         }
         self.start_probing(now_ns);
         self.tick(now_ns)
@@ -1208,6 +1312,25 @@ pub fn build_test_query_a(id: u16, wire: &[u8]) -> Vec<u8> {
     out
 }
 
+fn is_on_link(src: Ipv4Addr, our_ip: Ipv4Addr, prefix: u8) -> bool {
+    if src.is_link_local() {
+        return true;
+    }
+    #[cfg(test)]
+    if src.is_loopback() {
+        return true;
+    }
+    if !(1..=32).contains(&prefix) {
+        return false;
+    }
+    let mask = if prefix == 32 {
+        u32::MAX
+    } else {
+        !((1u32 << (32 - prefix)) - 1)
+    };
+    (u32::from(src) & mask) == (u32::from(our_ip) & mask)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1348,11 +1471,19 @@ mod tests {
 
     #[test]
     fn rejects_pointer_loops_truncations_and_hostile_dns_packets() {
-        // Pointer loop and forward pointer.
-        assert_eq!(decode_name(&[0xC0, 0], 0), None);
-        assert_eq!(decode_name(&[0xC0, 2, 0xC0, 0], 2), None);
-        assert_eq!(decode_name(&[1, b'a', 0xC0, 0], 0), None);
-        assert_eq!(decode_name(&[0x40, 0], 0), None);
+        // Pointer loop, forward pointer, header pointer and invalid label-type bits.
+        let mut hdr_loop = vec![0u8; DNS_HEADER_LEN];
+        hdr_loop.extend_from_slice(&[0xC0, 12]);
+        assert_eq!(decode_name(&hdr_loop, 12), None);
+        let mut fwd_ptr = vec![0u8; DNS_HEADER_LEN];
+        fwd_ptr.extend_from_slice(&[0xC0, 14, 0xC0, 12]);
+        assert_eq!(decode_name(&fwd_ptr, 14), None);
+        let mut self_loop = vec![0u8; DNS_HEADER_LEN];
+        self_loop.extend_from_slice(&[1, b'a', 0xC0, 12]);
+        assert_eq!(decode_name(&self_loop, 12), None);
+        let mut bad_bits = vec![0u8; DNS_HEADER_LEN];
+        bad_bits.extend_from_slice(&[0x40, 0]);
+        assert_eq!(decode_name(&bad_bits, 12), None);
 
         // Claimed 65535 questions rejected cleanly.
         let mut giant = [0u8; 12];
@@ -1384,5 +1515,128 @@ mod tests {
             }
             let _ = r.handle_packet(peer, &pkt, now);
         }
+    }
+
+    #[test]
+    fn rejects_compression_pointers_into_dns_header() {
+        // 12-byte DNS header whose leading bytes look like a valid label "a\0",
+        // followed at offset 12 by a compression pointer to offset 0 or offset 11.
+        let mut msg = vec![1u8, b'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0x00];
+        assert_eq!(
+            decode_name(&msg, 12),
+            None,
+            "compression pointer into header offset 0 must be rejected"
+        );
+        msg[13] = 11;
+        assert_eq!(
+            decode_name(&msg, 12),
+            None,
+            "compression pointer into header offset 11 must be rejected"
+        );
+        // Valid backward pointer to offset 12 (start of question section) must still decode.
+        let mut valid = vec![0u8; 12];
+        valid.extend_from_slice(&[1, b'a', 0, 0xC0, 12]);
+        assert_eq!(decode_name(&valid, 15), Some((vec![1, b'a', 0], 17)));
+    }
+
+    #[test]
+    fn enforces_multicast_repeat_interval_unicast_rate_limit_on_link_and_conflict_backoff() {
+        let cfg = NetdConfig::default().mdns;
+        let mut r = MdnsResponder::new(cfg, "pi4");
+        let ip = Ipv4Addr::new(192, 0, 2, 10);
+        r.set_address(Some(ip), 1_000_000_000);
+        let mut now = drive_to_running(&mut r, 1_000_000_000);
+        // Advance 2 s past announcements so multicast repeat window starts clean.
+        now += 2 * NS_PER_SEC;
+
+        let on_link_peer = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 20), 5353);
+        let off_link_peer = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 5), 5353);
+        let link_local_peer = SocketAddrV4::new(Ipv4Addr::new(169, 254, 1, 5), 49152);
+        let q = build_query(0, "pi4.local", TYPE_A, false);
+
+        // 1. Off-link queries must be dropped completely.
+        assert!(
+            r.handle_packet(off_link_peer, &q, now).is_empty(),
+            "off-link mDNS query must be ignored"
+        );
+
+        // 2. RFC 6762 section 6: multicast repeat interval >= 1 s per record.
+        assert_eq!(r.handle_packet(on_link_peer, &q, now).len(), 1);
+        assert!(
+            r.handle_packet(on_link_peer, &q, now + 500_000_000)
+                .is_empty(),
+            "multicast repeat within 1 s must be suppressed"
+        );
+        assert_eq!(
+            r.handle_packet(on_link_peer, &q, now + NS_PER_SEC).len(),
+            1,
+            "multicast reply should resume after 1 s"
+        );
+
+        // 3. Link-local peer is accepted for unicast, and unicast replies are token-bucket rate limited.
+        now += 2 * NS_PER_SEC;
+        let q_legacy = build_query(0x1111, "pi4.local", TYPE_A, true);
+        let mut answered = 0usize;
+        for i in 0..40 {
+            let sends = r.handle_packet(link_local_peer, &q_legacy, now + i * 1_000_000);
+            if !sends.is_empty() {
+                answered += 1;
+            }
+        }
+        assert!(
+            answered < 40,
+            "rapid unicast flood must be rate-limited by token bucket (answered={answered})"
+        );
+        assert!(answered >= 1);
+
+        // 4. Off-link conflict response must be ignored (no rename!).
+        let fqdn_before = r.fqdn();
+        let conflict_rec = DnsRecord {
+            name: encode_name(&fqdn_before).unwrap(),
+            rtype: TYPE_A,
+            rclass: CLASS_IN,
+            cache_flush: true,
+            ttl: 120,
+            rdata: vec![198, 51, 100, 5],
+        };
+        let off_conflict = encode_response(0, None, &[conflict_rec], &[], false);
+        assert!(
+            r.handle_packet(off_link_peer, &off_conflict, now)
+                .is_empty()
+        );
+        assert_eq!(
+            r.fqdn(),
+            fqdn_before,
+            "off-link conflict must not rename host"
+        );
+
+        // 5. RFC 6762 section 8.1: 15 on-link conflicts within 10 s trigger >= 5 s cooldown.
+        let mut t = now + 5 * NS_PER_SEC;
+        let mut last_sends = Vec::new();
+        for _ in 0..15 {
+            let cur_fqdn = r.fqdn();
+            let rec = DnsRecord {
+                name: encode_name(&cur_fqdn).unwrap(),
+                rtype: TYPE_A,
+                rclass: CLASS_IN,
+                cache_flush: true,
+                ttl: 120,
+                rdata: vec![192, 0, 2, 99],
+            };
+            let pkt = encode_response(0, None, &[rec], &[], false);
+            last_sends = r.handle_packet(on_link_peer, &pkt, t);
+            t += 100_000_000; // 100 ms apart -> 15 conflicts in 1.5 s
+        }
+        let trigger_t = t - 100_000_000;
+        assert!(
+            last_sends.is_empty(),
+            "15th conflict in 10 s must enter cooldown without immediate probe"
+        );
+        let next_due = r.next_deadline_ns().expect("cooldown deadline must be set");
+        assert!(
+            next_due >= trigger_t + 5 * NS_PER_SEC,
+            "RFC 6762 section 8.1 cooldown must be >= 5 s (got {} ns)",
+            next_due.saturating_sub(trigger_t)
+        );
     }
 }

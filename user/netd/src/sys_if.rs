@@ -28,7 +28,7 @@ pub trait NetSystem {
     /// Change the system hostname (root only).
     fn set_hostname(&mut self, name: &str) -> Result<(), Errno>;
     /// Resolve a hostname to IPv4 addresses via the system resolver.
-    fn lookup_host(&self, name: &str) -> Result<Vec<Ipv4Addr>, Errno>;
+    fn lookup_host(&mut self, name: &str) -> Result<Vec<Ipv4Addr>, Errno>;
     /// Monotonic clock reading in nanoseconds.
     fn monotonic_ns(&self) -> u64;
     /// Realtime wall clock reading in nanoseconds since the Unix epoch.
@@ -39,6 +39,11 @@ pub trait NetSystem {
     fn read_to_string(&self, path: &str) -> Result<String, Errno>;
     /// Atomically replace a file via temporary file, fsync and rename.
     fn write_atomic(&mut self, path: &str, data: &[u8]) -> Result<(), Errno>;
+    /// Atomically replace a file with an explicit Unix permission mode (e.g. `0o644`).
+    fn write_atomic_mode(&mut self, path: &str, data: &[u8], mode: u32) -> Result<(), Errno> {
+        let _ = mode;
+        self.write_atomic(path, data)
+    }
     /// Generate a 64-bit random number.
     fn random_u64(&mut self) -> u64;
     /// True if `uid` is root or a member of the `admin` group.
@@ -52,22 +57,31 @@ pub trait NetSystem {
     }
 }
 
-/// Check whether `uid` is root, has primary group `GID_ADMIN`, or is listed in
-/// the `admin` / `GID_ADMIN` entry of `/etc/group`.
+/// Check whether `uid` is root, has primary group `GID_ADMIN` (27), or is listed
+/// as a non-empty member of the `GID_ADMIN` (27) entry in `/etc/group`.
 pub fn uid_is_admin_in_files(uid: u32, passwd: &str, group: &str) -> bool {
     if uid == 0 {
         return true;
     }
     let mut username: Option<&str> = None;
-    for line in passwd.lines() {
+    for raw_line in passwd.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
         let mut fields = line.split(':');
         let (Some(name), Some(_pw), Some(u_str), Some(g_str)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        if u_str.parse::<u32>().ok() == Some(uid) {
-            if g_str.parse::<u32>().ok() == Some(GID_ADMIN) {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if u_str.trim().parse::<u32>().ok() == Some(uid) {
+            if g_str.trim().parse::<u32>().ok() == Some(GID_ADMIN) {
                 return true;
             }
             username = Some(name);
@@ -77,15 +91,24 @@ pub fn uid_is_admin_in_files(uid: u32, passwd: &str, group: &str) -> bool {
     let Some(user) = username else {
         return false;
     };
-    for line in group.lines() {
+    for raw_line in group.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
         let mut fields = line.split(':');
-        let (Some(gname), Some(_pw), Some(gid_str), Some(members)) =
+        let (Some(_gname), Some(_pw), Some(gid_str), Some(members)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        if (gname == "admin" || gid_str.parse::<u32>().ok() == Some(GID_ADMIN))
-            && members.split(',').any(|m| m.trim() == user)
+        if gid_str.trim().parse::<u32>().ok() == Some(GID_ADMIN)
+            && members
+                .split(',')
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .any(|m| m == user)
         {
             return true;
         }
@@ -133,7 +156,7 @@ impl NetSystem for RealSystem {
         sys::set_hostname(name)
     }
 
-    fn lookup_host(&self, name: &str) -> Result<Vec<Ipv4Addr>, Errno> {
+    fn lookup_host(&mut self, name: &str) -> Result<Vec<Ipv4Addr>, Errno> {
         net::lookup_host(name)
     }
 
@@ -155,7 +178,11 @@ impl NetSystem for RealSystem {
     }
 
     fn write_atomic(&mut self, path: &str, data: &[u8]) -> Result<(), Errno> {
-        fs::write_atomic(path, data)
+        fs::write_atomic_mode(path, data, 0o644)
+    }
+
+    fn write_atomic_mode(&mut self, path: &str, data: &[u8], mode: u32) -> Result<(), Errno> {
+        fs::write_atomic_mode(path, data, mode)
     }
 
     fn random_u64(&mut self) -> u64 {
@@ -194,6 +221,10 @@ pub mod mock {
         pub host: String,
         /// DNS lookup overrides.
         pub dns_map: BTreeMap<String, Vec<Ipv4Addr>>,
+        /// Simulated monotonic/realtime latency per non-literal DNS lookup.
+        pub dns_delay_ns: u64,
+        /// Count of non-literal DNS lookups executed.
+        pub dns_calls: usize,
         /// Monotonic clock in nanoseconds.
         pub mono_ns: u64,
         /// Realtime clock in nanoseconds since 1970.
@@ -206,6 +237,8 @@ pub mod mock {
         pub files: BTreeMap<String, Vec<u8>>,
         /// Count of atomic writes per path.
         pub write_counts: BTreeMap<String, usize>,
+        /// Last explicit permission mode passed to `write_atomic_mode` per path.
+        pub write_modes: BTreeMap<String, u32>,
         /// Optional error to return from `write_atomic()`.
         pub write_err: Option<Errno>,
         /// Deterministic xorshift64 state.
@@ -222,6 +255,8 @@ pub mod mock {
                 procs: Vec::new(),
                 host: String::from("ferrite"),
                 dns_map: BTreeMap::new(),
+                dns_delay_ns: 0,
+                dns_calls: 0,
                 mono_ns: 1_000_000_000,
                 // 2026-12-28 00:00:00 UTC in nanoseconds.
                 real_ns: 1_798_416_000_i64 * 1_000_000_000,
@@ -229,6 +264,7 @@ pub mod mock {
                 clock_set_err: None,
                 files: BTreeMap::new(),
                 write_counts: BTreeMap::new(),
+                write_modes: BTreeMap::new(),
                 write_err: None,
                 rng_state: 0x243f_6a88_85a3_08d3,
             }
@@ -316,9 +352,13 @@ pub mod mock {
             Ok(())
         }
 
-        fn lookup_host(&self, name: &str) -> Result<Vec<Ipv4Addr>, Errno> {
+        fn lookup_host(&mut self, name: &str) -> Result<Vec<Ipv4Addr>, Errno> {
             if let Ok(ip) = name.parse::<Ipv4Addr>() {
                 return Ok(vec![ip]);
+            }
+            self.dns_calls = self.dns_calls.saturating_add(1);
+            if self.dns_delay_ns > 0 {
+                self.advance_ns(self.dns_delay_ns);
             }
             self.dns_map.get(name).cloned().ok_or(Errno::ENOENT)
         }
@@ -354,6 +394,12 @@ pub mod mock {
             Ok(())
         }
 
+        fn write_atomic_mode(&mut self, path: &str, data: &[u8], mode: u32) -> Result<(), Errno> {
+            self.write_atomic(path, data)?;
+            self.write_modes.insert(path.to_string(), mode);
+            Ok(())
+        }
+
         fn random_u64(&mut self) -> u64 {
             let mut x = self.rng_state;
             x ^= x << 13;
@@ -381,5 +427,34 @@ mod tests {
         assert!(uid_is_admin_in_files(1001, passwd, group));
         assert!(!uid_is_admin_in_files(1002, passwd, group));
         assert!(!uid_is_admin_in_files(9999, passwd, group));
+    }
+
+    #[test]
+    fn rejects_empty_username_empty_members_and_non_admin_gid() {
+        // Malformed empty username must NOT match empty member list in admin group.
+        let passwd = concat!(
+            "# comment line\r\n",
+            "\r\n",
+            "root:x:0:0::/root:/bin/sh\r\n",
+            ":x:1005:1005::/home/ghost:/bin/sh\r\n",
+            "mallory:x:1006:1006::/home/mallory:/bin/sh\r\n",
+            "alice:x:1007:1007::/home/alice:/bin/sh\r\n",
+        );
+        let group = format!(
+            concat!(
+                "# group comment\r\n",
+                "\r\n",
+                "admin:x:999:mallory\r\n",
+                "realadmin:x:{}:,alice,\r\n",
+                "emptyadmin:x:{}:\r\n",
+            ),
+            GID_ADMIN, GID_ADMIN
+        );
+        // Empty username in passwd must not match empty/trailing commas in group.
+        assert!(!uid_is_admin_in_files(1005, passwd, &group));
+        // Arbitrary group named "admin" with non-27 GID must not grant admin.
+        assert!(!uid_is_admin_in_files(1006, passwd, &group));
+        // Legitimate member of GID_ADMIN with CRLF and empty comma entries is accepted.
+        assert!(uid_is_admin_in_files(1007, passwd, &group));
     }
 }

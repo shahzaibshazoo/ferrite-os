@@ -322,11 +322,13 @@ impl IfaceManager {
         let target = iface.unwrap_or(&self.settings.interface).to_string();
         let cfg = build_auto_net_config(&target)?;
         sys.configure(&cfg)?;
-        self.settings.interface = target;
-        self.settings.mode = AddressMode::Auto;
-        self.settings.static_cfg = None;
-        self.dhcp_dns.clear();
-        self.dhcp_domain = None;
+        if self.primary().is_none_or(|p| p.name == target) {
+            self.settings.interface = target;
+            self.settings.mode = AddressMode::Auto;
+            self.settings.static_cfg = None;
+            self.dhcp_dns.clear();
+            self.dhcp_domain = None;
+        }
         Ok(())
     }
 
@@ -342,19 +344,21 @@ impl IfaceManager {
     ) -> Result<(), Errno> {
         let cfg = build_static_net_config(iface, ip, prefix, gateway, &dns)?;
         sys.configure(&cfg)?;
-        self.settings.interface = iface.to_string();
-        self.settings.mode = AddressMode::Static;
-        self.settings.static_cfg = Some(StaticConfig {
-            ip,
-            prefix,
-            gateway,
-        });
-        if !dns.is_empty() {
-            self.settings.dns = dns;
+        if self.primary().is_none_or(|p| p.name == iface) {
+            self.settings.interface = iface.to_string();
+            self.settings.mode = AddressMode::Static;
+            self.settings.static_cfg = Some(StaticConfig {
+                ip,
+                prefix,
+                gateway,
+            });
+            if !dns.is_empty() {
+                self.settings.dns = dns;
+            }
+            self.dhcp_dns.clear();
+            self.dhcp_domain = None;
+            self.sync_resolv_conf(sys)?;
         }
-        self.dhcp_dns.clear();
-        self.dhcp_domain = None;
-        self.sync_resolv_conf(sys)?;
         Ok(())
     }
 
@@ -439,7 +443,7 @@ impl IfaceManager {
         if self.last_resolv_written.as_deref() == Some(rendered.as_str()) {
             return Ok(false);
         }
-        sys.write_atomic(&self.settings.resolv_conf_path, rendered.as_bytes())?;
+        sys.write_atomic_mode(&self.settings.resolv_conf_path, rendered.as_bytes(), 0o644)?;
         self.last_resolv_written = Some(rendered);
         self.resolv_writes = self.resolv_writes.saturating_add(1);
         Ok(true)
@@ -714,6 +718,7 @@ search = internal.example
         assert_eq!(sys.configured[0].gateway, [198, 51, 100, 1]);
 
         mgr.sync_resolv_conf(&mut sys).unwrap();
+        assert_eq!(sys.write_modes.get("/etc/resolv.conf"), Some(&0o644));
         let resolv = sys.read_to_string("/etc/resolv.conf").unwrap();
         assert_eq!(
             resolv,

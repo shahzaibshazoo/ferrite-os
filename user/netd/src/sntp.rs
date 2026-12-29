@@ -43,6 +43,14 @@ const SLEW_STEP_INTERVAL_NS: u64 = 2 * NS_PER_SEC_U64;
 const ROUND_TIMEOUT_NS: u64 = 3 * NS_PER_SEC_U64;
 /// Maximum concurrent queries issued in one SNTP round.
 const MAX_QUERIES_PER_ROUND: usize = 3;
+/// Time-to-live for cached DNS A-record resolutions (5 minutes).
+const DNS_CACHE_TTL_NS: u64 = 300 * NS_PER_SEC_U64;
+/// Maximum uncached DNS lookups performed in a single SNTP tick.
+const MAX_DNS_LOOKUPS_PER_TICK: usize = 1;
+/// Maximum post-sync clock step accepted without multi-server consensus (1 hour).
+const POST_SYNC_MAX_SINGLE_STEP_NS: i128 = 3600 * NS_PER_SEC;
+/// Agreement tolerance between independent servers for multi-server consensus (5 seconds).
+const CONSENSUS_TOLERANCE_NS: i128 = 5 * NS_PER_SEC;
 
 /// Convert a 64-bit NTP fixed-point timestamp into signed nanoseconds since
 /// the Unix epoch (1970-01-01 UTC), handling the 2036 era rollover cleanly.
@@ -91,8 +99,14 @@ pub enum NtpParseError {
     NotServerReply,
     /// Server reported alarm/unsynchronised leap indicator (`LI == 3`).
     Unsynchronized,
-    /// Server sent a Kiss-o'-Death (`stratum == 0`) with its 4-byte ASCII code.
-    KissOfDeath([u8; 4]),
+    /// Server sent a Kiss-o'-Death (`stratum == 0`) with its 4-byte ASCII code
+    /// and echoed 64-bit originate timestamp.
+    KissOfDeath {
+        /// 4-byte ASCII Kiss-o'-Death code (e.g. `DENY`, `RSTR`, `RATE`).
+        code: [u8; 4],
+        /// Echoed 64-bit originate timestamp for nonce authentication.
+        origin_ts: u64,
+    },
     /// Stratum is out of range (`>= 16`).
     InvalidStratum,
     /// Root delay or root dispersion exceeds sanity bounds.
@@ -153,8 +167,14 @@ impl NtpReply {
 
         let stratum = buf[1];
         let ref_id = [buf[12], buf[13], buf[14], buf[15]];
+        let origin_ts = u64::from_be_bytes([
+            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+        ]);
         if stratum == 0 {
-            return Err(NtpParseError::KissOfDeath(ref_id));
+            return Err(NtpParseError::KissOfDeath {
+                code: ref_id,
+                origin_ts,
+            });
         }
         if stratum >= 16 {
             return Err(NtpParseError::InvalidStratum);
@@ -173,9 +193,6 @@ impl NtpReply {
             return Err(NtpParseError::ExcessiveRootDistance);
         }
 
-        let origin_ts = u64::from_be_bytes([
-            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
-        ]);
         let recv_raw = u64::from_be_bytes([
             buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39],
         ]);
@@ -231,20 +248,37 @@ pub struct NtpSample {
     pub received_mono_ns: u64,
 }
 
+/// Identifies which server slot originated an in-flight NTP query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueryTarget {
+    Configured(usize),
+    Dhcp(Ipv4Addr),
+}
+
 /// In-flight NTP query awaiting a matching reply.
 #[derive(Clone, Debug)]
 struct PendingQuery {
-    server_idx: usize,
+    target: QueryTarget,
     dest: SocketAddrV4,
     nonce: u64,
     sent_mono_ns: u64,
     sent_real_ns: i128,
 }
 
-/// Per-server health state.
+/// Per-server health and DNS cache state for configured NTP servers.
 #[derive(Clone, Debug)]
 struct ServerState {
     host: String,
+    denied: bool,
+    rate_limited_until_ns: u64,
+    cached_ip: Option<Ipv4Addr>,
+    cache_expires_ns: u64,
+}
+
+/// Per-IP health state for DHCP-learned NTP servers (option 42).
+#[derive(Clone, Debug)]
+struct DhcpServerState {
+    ip: Ipv4Addr,
     denied: bool,
     rate_limited_until_ns: u64,
 }
@@ -307,7 +341,7 @@ pub enum ClockAction {
 pub struct SntpClient {
     settings: NtpSettings,
     servers: Vec<ServerState>,
-    dhcp_servers: Vec<Ipv4Addr>,
+    dhcp_servers: Vec<DhcpServerState>,
     cursor: usize,
     pending: Vec<PendingQuery>,
     round_samples: Vec<NtpSample>,
@@ -337,6 +371,8 @@ impl SntpClient {
                 host: host.clone(),
                 denied: false,
                 rate_limited_until_ns: 0,
+                cached_ip: None,
+                cache_expires_ns: 0,
             })
             .collect();
         Self {
@@ -372,6 +408,8 @@ impl SntpClient {
                 host: host.clone(),
                 denied: false,
                 rate_limited_until_ns: 0,
+                cached_ip: None,
+                cache_expires_ns: 0,
             })
             .collect();
         self.settings = settings;
@@ -384,9 +422,28 @@ impl SntpClient {
         }
     }
 
-    /// Supply extra NTP server IPv4 addresses learned from DHCP option 42.
+    /// Supply extra NTP server IPv4 addresses learned from DHCP option 42,
+    /// preserving any existing Kiss-o'-Death state for servers that remain listed.
     pub fn set_dhcp_servers(&mut self, servers: Vec<Ipv4Addr>) {
-        self.dhcp_servers = servers.into_iter().take(4).collect();
+        let mut next = Vec::new();
+        for ip in servers.into_iter().take(4) {
+            if next
+                .iter()
+                .any(|existing: &DhcpServerState| existing.ip == ip)
+            {
+                continue;
+            }
+            if let Some(prev) = self.dhcp_servers.iter().find(|s| s.ip == ip) {
+                next.push(prev.clone());
+            } else {
+                next.push(DhcpServerState {
+                    ip,
+                    denied: false,
+                    rate_limited_until_ns: 0,
+                });
+            }
+        }
+        self.dhcp_servers = next;
     }
 
     /// Notify that network connectivity came up: retry quickly if unsynced.
@@ -480,12 +537,13 @@ impl SntpClient {
                 self.next_poll_ns = self.compute_backoff_deadline(now_ns);
                 return (sends, clock_action);
             }
-            sends = self.start_round(sys, now_ns);
+            sends = self.start_round(sys);
+            let after_ns = sys.monotonic_ns();
             if sends.is_empty() {
                 self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                self.next_poll_ns = self.compute_backoff_deadline(now_ns);
+                self.next_poll_ns = self.compute_backoff_deadline(after_ns);
             } else {
-                self.round_deadline_ns = Some(now_ns.saturating_add(ROUND_TIMEOUT_NS));
+                self.round_deadline_ns = Some(after_ns.saturating_add(ROUND_TIMEOUT_NS));
             }
         }
 
@@ -502,21 +560,39 @@ impl SntpClient {
         let now_mono = sys.monotonic_ns();
         let reply = match NtpReply::parse(buf) {
             Ok(r) => r,
-            Err(NtpParseError::KissOfDeath(code)) => {
+            Err(NtpParseError::KissOfDeath { code, origin_ts }) => {
                 self.rejected_replies = self.rejected_replies.saturating_add(1);
-                if let Some(pos) = self.pending.iter().position(|q| q.dest == from) {
+                if let Some(pos) = self
+                    .pending
+                    .iter()
+                    .position(|q| q.dest == from && q.nonce == origin_ts)
+                {
                     let q = self.pending.remove(pos);
-                    if let Some(srv) = self.servers.get_mut(q.server_idx) {
-                        if &code == b"DENY" || &code == b"RSTR" {
-                            srv.denied = true;
-                        } else if &code == b"RATE" {
-                            srv.rate_limited_until_ns =
-                                now_mono.saturating_add(3600 * NS_PER_SEC_U64);
+                    match q.target {
+                        QueryTarget::Configured(idx) => {
+                            if let Some(srv) = self.servers.get_mut(idx) {
+                                apply_kod_state(
+                                    &mut srv.denied,
+                                    &mut srv.rate_limited_until_ns,
+                                    &code,
+                                    now_mono,
+                                );
+                            }
+                        }
+                        QueryTarget::Dhcp(ip) => {
+                            if let Some(srv) = self.dhcp_servers.iter_mut().find(|s| s.ip == ip) {
+                                apply_kod_state(
+                                    &mut srv.denied,
+                                    &mut srv.rate_limited_until_ns,
+                                    &code,
+                                    now_mono,
+                                );
+                            }
                         }
                     }
-                }
-                if self.pending.is_empty() && self.round_deadline_ns.is_some() {
-                    return self.finish_round(sys, now_mono);
+                    if self.pending.is_empty() && self.round_deadline_ns.is_some() {
+                        return self.finish_round(sys, now_mono);
+                    }
                 }
                 return None;
             }
@@ -569,26 +645,58 @@ impl SntpClient {
         None
     }
 
-    fn start_round(&mut self, sys: &mut impl NetSystem, now_ns: u64) -> Vec<SntpSend> {
+    fn start_round(&mut self, sys: &mut impl NetSystem) -> Vec<SntpSend> {
         self.pending.clear();
         self.round_samples.clear();
 
-        let mut targets: Vec<(usize, Ipv4Addr)> = Vec::new();
+        let mut targets: Vec<(QueryTarget, Ipv4Addr)> = Vec::new();
+        let mut dns_lookups = 0usize;
         let total = self.servers.len();
         for offset in 0..total {
             if targets.len() >= MAX_QUERIES_PER_ROUND {
                 break;
             }
             let idx = (self.cursor + offset) % total;
-            let srv = &self.servers[idx];
-            if srv.denied || now_ns < srv.rate_limited_until_ns {
+            let cur_mono = sys.monotonic_ns();
+            if self.servers[idx].denied || cur_mono < self.servers[idx].rate_limited_until_ns {
                 continue;
             }
-            if let Ok(ips) = sys.lookup_host(&srv.host)
-                && let Some(&ip) = ips.first()
+            let resolved = if let Ok(ip) = self.servers[idx].host.parse::<Ipv4Addr>() {
+                Some(ip)
+            } else if let Some(ip) = self.servers[idx].cached_ip
+                && cur_mono < self.servers[idx].cache_expires_ns
+            {
+                Some(ip)
+            } else if dns_lookups < MAX_DNS_LOOKUPS_PER_TICK {
+                dns_lookups += 1;
+                let host = self.servers[idx].host.clone();
+                match sys.lookup_host(&host) {
+                    Ok(ips) => {
+                        let post_mono = sys.monotonic_ns();
+                        if let Some(&ip) = ips.first() {
+                            self.servers[idx].cached_ip = Some(ip);
+                            self.servers[idx].cache_expires_ns =
+                                post_mono.saturating_add(DNS_CACHE_TTL_NS);
+                            Some(ip)
+                        } else {
+                            self.servers[idx].cached_ip = None;
+                            self.servers[idx].cache_expires_ns = 0;
+                            None
+                        }
+                    }
+                    Err(_) => {
+                        self.servers[idx].cached_ip = None;
+                        self.servers[idx].cache_expires_ns = 0;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(ip) = resolved
                 && !targets.iter().any(|(_, existing)| *existing == ip)
             {
-                targets.push((idx, ip));
+                targets.push((QueryTarget::Configured(idx), ip));
             }
         }
         if total > 0 {
@@ -596,30 +704,37 @@ impl SntpClient {
         }
 
         // Supplement with DHCP option 42 NTP servers if configured servers resolved fewer targets.
-        for &ip in &self.dhcp_servers {
+        let cur_mono = sys.monotonic_ns();
+        for srv in &self.dhcp_servers {
             if targets.len() >= MAX_QUERIES_PER_ROUND {
                 break;
             }
-            if !targets.iter().any(|(_, existing)| *existing == ip) {
-                targets.push((usize::MAX, ip));
+            if srv.denied || cur_mono < srv.rate_limited_until_ns {
+                continue;
+            }
+            if !targets.iter().any(|(_, existing)| *existing == srv.ip) {
+                targets.push((QueryTarget::Dhcp(srv.ip), srv.ip));
             }
         }
 
         let mut sends = Vec::new();
-        let real_now = i128::from(sys.realtime_ns());
-        for (server_idx, ip) in targets {
+        for (target, ip) in targets {
             let mut nonce = sys.random_u64();
             if nonce == 0 {
                 nonce = 0x517C_C1B7_2722_0A95;
             }
             let dest = SocketAddrV4::new(ip, self.settings.port);
             let payload = encode_request(nonce);
+            // Sample monotonic and wall clocks together immediately before emitting each query
+            // so prior DNS latency never inflates RTT or skews the computed offset.
+            let sent_mono_ns = sys.monotonic_ns();
+            let sent_real_ns = i128::from(sys.realtime_ns());
             self.pending.push(PendingQuery {
-                server_idx,
+                target,
                 dest,
                 nonce,
-                sent_mono_ns: now_ns,
-                sent_real_ns: real_now,
+                sent_mono_ns,
+                sent_real_ns,
             });
             sends.push(SntpSend { dest, payload });
         }
@@ -636,27 +751,43 @@ impl SntpClient {
             self.next_poll_ns = self.compute_backoff_deadline(now_ns);
             return None;
         };
+
+        let abs_offset = chosen.offset_ns.abs();
+        // Once synchronised, require multi-server consensus before accepting a huge (>1 h) jump.
+        if self.synced
+            && abs_offset > POST_SYNC_MAX_SINGLE_STEP_NS
+            && !has_multi_server_consensus(&self.round_samples, chosen.offset_ns)
+        {
+            self.round_samples.clear();
+            self.rejected_replies = self.rejected_replies.saturating_add(1);
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.next_poll_ns = self.compute_backoff_deadline(now_ns);
+            return None;
+        }
         self.round_samples.clear();
 
-        self.consecutive_failures = 0;
-        self.last_server = Some(*chosen.server.ip());
-        self.last_stratum = chosen.stratum;
-        self.last_offset_ns = chosen.offset_ns;
-        self.last_delay_ns = chosen.delay_ns;
-
         let threshold_ns = i128::from(self.settings.step_threshold_ms) * NS_PER_MS;
-        let abs_offset = chosen.offset_ns.abs();
 
         let action = if !self.synced || abs_offset > threshold_ns {
             let cur_real = i128::from(sys.realtime_ns());
             let target = cur_real + chosen.offset_ns;
-            if let Ok(target_i64) = i64::try_from(target)
-                && is_plausible_unix_ns(target_i64)
-            {
-                let _ = sys.set_realtime_ns(target_i64);
-                self.save_clock(sys, target_i64, now_ns);
-                self.adjustments = self.adjustments.saturating_add(1);
+            let Ok(target_i64) = i64::try_from(target) else {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                self.next_poll_ns = self.compute_backoff_deadline(now_ns);
+                return None;
+            };
+            if !is_plausible_unix_ns(target_i64) || sys.set_realtime_ns(target_i64).is_err() {
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                self.next_poll_ns = self.compute_backoff_deadline(now_ns);
+                return None;
             }
+            self.consecutive_failures = 0;
+            self.last_server = Some(*chosen.server.ip());
+            self.last_stratum = chosen.stratum;
+            self.last_offset_ns = chosen.offset_ns;
+            self.last_delay_ns = chosen.delay_ns;
+            self.save_clock(sys, target_i64, now_ns);
+            self.adjustments = self.adjustments.saturating_add(1);
             self.synced = true;
             self.pending_slew_ns = 0;
             self.next_slew_ns = None;
@@ -664,11 +795,21 @@ impl SntpClient {
                 offset_ms: (chosen.offset_ns / NS_PER_MS) as i64,
             }
         } else if abs_offset > DEADBAND_NS {
-            self.synced = true;
             self.pending_slew_ns = chosen.offset_ns;
-            self.apply_slew_step(sys, now_ns)
-                .unwrap_or(ClockAction::InSync)
+            let act = self.apply_slew_step(sys, now_ns)?;
+            self.consecutive_failures = 0;
+            self.last_server = Some(*chosen.server.ip());
+            self.last_stratum = chosen.stratum;
+            self.last_offset_ns = chosen.offset_ns;
+            self.last_delay_ns = chosen.delay_ns;
+            self.synced = true;
+            act
         } else {
+            self.consecutive_failures = 0;
+            self.last_server = Some(*chosen.server.ip());
+            self.last_stratum = chosen.stratum;
+            self.last_offset_ns = chosen.offset_ns;
+            self.last_delay_ns = chosen.delay_ns;
             self.synced = true;
             self.pending_slew_ns = 0;
             self.next_slew_ns = None;
@@ -699,12 +840,21 @@ impl SntpClient {
         let step = self.pending_slew_ns.clamp(-max_step, max_step);
         let cur_real = i128::from(sys.realtime_ns());
         let target = cur_real + step;
-        if let Ok(target_i64) = i64::try_from(target)
-            && is_plausible_unix_ns(target_i64)
-        {
-            let _ = sys.set_realtime_ns(target_i64);
-            self.adjustments = self.adjustments.saturating_add(1);
+        let Ok(target_i64) = i64::try_from(target) else {
+            self.pending_slew_ns = 0;
+            self.next_slew_ns = None;
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.next_poll_ns = self.compute_backoff_deadline(now_ns);
+            return None;
+        };
+        if !is_plausible_unix_ns(target_i64) || sys.set_realtime_ns(target_i64).is_err() {
+            self.pending_slew_ns = 0;
+            self.next_slew_ns = None;
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            self.next_poll_ns = self.compute_backoff_deadline(now_ns);
+            return None;
         }
+        self.adjustments = self.adjustments.saturating_add(1);
         self.pending_slew_ns -= step;
         if self.pending_slew_ns.abs() > DEADBAND_NS {
             self.next_slew_ns = Some(now_ns.saturating_add(SLEW_STEP_INTERVAL_NS));
@@ -726,7 +876,7 @@ impl SntpClient {
         let secs = unix_ns.div_euclid(1_000_000_000);
         let payload = format!("{secs}\n");
         if sys
-            .write_atomic(&self.settings.clock_file, payload.as_bytes())
+            .write_atomic_mode(&self.settings.clock_file, payload.as_bytes(), 0o644)
             .is_ok()
         {
             self.last_clock_save_ns = now_mono_ns;
@@ -762,6 +912,30 @@ pub fn select_best_sample(samples: &[NtpSample]) -> Option<NtpSample> {
         .iter()
         .min_by_key(|s| (s.root_distance_ns, s.delay_ns, s.stratum))
         .cloned()
+}
+
+fn apply_kod_state(
+    denied: &mut bool,
+    rate_limited_until_ns: &mut u64,
+    code: &[u8; 4],
+    now_ns: u64,
+) {
+    if code == b"DENY" || code == b"RSTR" {
+        *denied = true;
+    } else if code == b"RATE" {
+        *rate_limited_until_ns = now_ns.saturating_add(3600 * NS_PER_SEC_U64);
+    }
+}
+
+fn has_multi_server_consensus(samples: &[NtpSample], chosen_offset_ns: i128) -> bool {
+    if samples.len() < 2 {
+        return false;
+    }
+    let agreeing = samples
+        .iter()
+        .filter(|s| (s.offset_ns - chosen_offset_ns).abs() <= CONSENSUS_TOLERANCE_NS)
+        .count();
+    agreeing >= 2 && agreeing * 2 > samples.len()
 }
 
 fn is_plausible_unix_ns(unix_ns: i64) -> bool {
@@ -837,7 +1011,10 @@ mod tests {
         kod[12..16].copy_from_slice(b"RATE");
         assert_eq!(
             NtpReply::parse(&kod),
-            Err(NtpParseError::KissOfDeath(*b"RATE"))
+            Err(NtpParseError::KissOfDeath {
+                code: *b"RATE",
+                origin_ts: 0xCAFE
+            })
         );
 
         // Date in 1990 rejected.
@@ -967,5 +1144,230 @@ mod tests {
         assert_eq!(client.status().consecutive_failures, 1);
         let d1 = client.next_deadline_ns().unwrap();
         assert!(d1 >= sys.monotonic_ns() + 10 * NS_PER_SEC_U64);
+    }
+
+    #[test]
+    fn kod_requires_matching_origin_nonce_and_tracks_dhcp_servers() {
+        let mut cfg = NetdConfig::default().ntp;
+        cfg.servers = vec![String::from("192.0.2.10")];
+        let mut sys = MockSystem::default();
+        let true_t0 = 1_798_461_296 * NS_PER_SEC;
+        sys.real_ns = (true_t0 - 20 * NS_PER_SEC) as i64;
+
+        let mut client = SntpClient::new(cfg, sys.monotonic_ns());
+        client.set_dhcp_servers(vec![Ipv4Addr::new(192, 0, 2, 20)]);
+
+        let (sends, _) = client.tick(&mut sys, true);
+        assert_eq!(sends.len(), 2);
+        let cfg_send = sends
+            .iter()
+            .find(|s| *s.dest.ip() == Ipv4Addr::new(192, 0, 2, 10))
+            .unwrap();
+        let dhcp_send = sends
+            .iter()
+            .find(|s| *s.dest.ip() == Ipv4Addr::new(192, 0, 2, 20))
+            .unwrap();
+        let cfg_nonce = u64::from_be_bytes(cfg_send.payload[40..48].try_into().unwrap());
+        let dhcp_nonce = u64::from_be_bytes(dhcp_send.payload[40..48].try_into().unwrap());
+
+        // Spoofed DENY KoD with wrong origin_ts must be ignored and keep query in flight.
+        let mut spoofed_kod =
+            make_ntp_reply(cfg_nonce ^ 0xDEAD, true_t0, true_t0 + NS_PER_MS, 2, 0);
+        spoofed_kod[1] = 0;
+        spoofed_kod[12..16].copy_from_slice(b"DENY");
+        assert_eq!(
+            client.handle_reply(cfg_send.dest, &spoofed_kod, &mut sys),
+            None
+        );
+
+        // Authenticated DENY KoD from DHCP server must permanently suppress that DHCP server.
+        let mut dhcp_kod = make_ntp_reply(dhcp_nonce, true_t0, true_t0 + NS_PER_MS, 2, 0);
+        dhcp_kod[1] = 0;
+        dhcp_kod[12..16].copy_from_slice(b"DENY");
+        assert_eq!(
+            client.handle_reply(dhcp_send.dest, &dhcp_kod, &mut sys),
+            None
+        );
+
+        // Real reply for the configured server must still be accepted because spoofed KoD did not remove it.
+        sys.advance_ns(20_000_000);
+        let srv_t = true_t0;
+        let real_reply = make_ntp_reply(cfg_nonce, srv_t, srv_t + NS_PER_MS, 2, 0);
+        let act = client.handle_reply(cfg_send.dest, &real_reply, &mut sys);
+        assert!(
+            matches!(act, Some(ClockAction::Stepped { .. })),
+            "configured server query should still succeed after spoofed KoD"
+        );
+
+        // Next round: configured server is still queried (not denied), DHCP server is skipped (denied).
+        client.force_sync_now(sys.monotonic_ns());
+        let (next_sends, _) = client.tick(&mut sys, true);
+        assert_eq!(next_sends.len(), 1);
+        assert_eq!(*next_sends[0].dest.ip(), Ipv4Addr::new(192, 0, 2, 10));
+    }
+
+    #[test]
+    fn post_dns_timestamps_preserve_rtt_and_dns_cache_bounds_lookups_per_tick() {
+        let mut cfg = NetdConfig::default().ntp;
+        cfg.servers = vec![
+            String::from("ntp1.example"),
+            String::from("ntp2.example"),
+            String::from("ntp3.example"),
+        ];
+        let mut sys = MockSystem::default();
+        sys.dns_map.insert(
+            String::from("ntp1.example"),
+            vec![Ipv4Addr::new(192, 0, 2, 1)],
+        );
+        sys.dns_map.insert(
+            String::from("ntp2.example"),
+            vec![Ipv4Addr::new(192, 0, 2, 2)],
+        );
+        sys.dns_map.insert(
+            String::from("ntp3.example"),
+            vec![Ipv4Addr::new(192, 0, 2, 3)],
+        );
+        // 2.5 s DNS stall exceeds MAX_RTT_NS (2 s) and would corrupt pre-DNS timestamps.
+        sys.dns_delay_ns = 2_500_000_000;
+
+        let true_t0 = 1_798_461_296 * NS_PER_SEC;
+        sys.real_ns = (true_t0 - 15 * NS_PER_SEC) as i64;
+
+        let mut client = SntpClient::new(cfg, sys.monotonic_ns());
+        let (sends, _) = client.tick(&mut sys, true);
+        assert_eq!(
+            sys.dns_calls, 1,
+            "at most 1 uncached DNS lookup should execute per tick"
+        );
+        assert_eq!(sends.len(), 1);
+
+        let post_dns_mono = sys.monotonic_ns();
+        assert!(
+            client.round_deadline_ns.unwrap() >= post_dns_mono + ROUND_TIMEOUT_NS,
+            "round_deadline_ns must be computed from post-DNS monotonic_ns"
+        );
+
+        // 20 ms actual network RTT after DNS completes.
+        sys.advance_ns(20_000_000);
+        let nonce = u64::from_be_bytes(sends[0].payload[40..48].try_into().unwrap());
+        let srv_t = (sys.real_ns as i128) - 10 * NS_PER_MS + 15 * NS_PER_SEC;
+        let reply = make_ntp_reply(nonce, srv_t, srv_t + 2 * NS_PER_MS, 2, 0);
+        let act = client.handle_reply(sends[0].dest, &reply, &mut sys);
+        assert!(
+            matches!(act, Some(ClockAction::Stepped { offset_ms }) if (14_980..=15_020).contains(&offset_ms)),
+            "post-DNS timestamping must keep RTT valid and offset accurate, got {act:?}"
+        );
+        assert!(client.status().last_delay_ms <= 30);
+
+        // Second round 10 s later resolves server 2 while reusing cached server 1 (1 DNS call, 2 sends).
+        sys.advance_secs(10);
+        client.force_sync_now(sys.monotonic_ns());
+        let (sends2, _) = client.tick(&mut sys, true);
+        assert_eq!(sys.dns_calls, 2);
+        assert_eq!(sends2.len(), 2);
+
+        // Third round 10 s later resolves server 3 while reusing cached 1 & 2 (1 DNS call, 3 sends).
+        sys.advance_secs(10);
+        client.force_sync_now(sys.monotonic_ns());
+        let (sends3, _) = client.tick(&mut sys, true);
+        assert_eq!(sys.dns_calls, 3);
+        assert_eq!(sends3.len(), 3);
+
+        // Fourth round within cache TTL makes 0 DNS calls and still queries all 3 servers.
+        sys.advance_secs(10);
+        client.force_sync_now(sys.monotonic_ns());
+        let (sends4, _) = client.tick(&mut sys, true);
+        assert_eq!(sys.dns_calls, 3);
+        assert_eq!(sends4.len(), 3);
+    }
+
+    #[test]
+    fn rejects_failed_clock_set_and_single_server_huge_post_sync_step() {
+        let mut cfg = NetdConfig::default().ntp;
+        cfg.servers = vec![
+            String::from("192.0.2.101"),
+            String::from("192.0.2.102"),
+            String::from("192.0.2.103"),
+        ];
+        let mut sys = MockSystem::default();
+        let true_t0 = 1_798_461_296 * NS_PER_SEC;
+        sys.real_ns = (true_t0 - 10 * NS_PER_SEC) as i64;
+        sys.clock_set_err = Some(fe_ulib::Errno::EPERM);
+
+        let mut client = SntpClient::new(cfg, sys.monotonic_ns());
+        let (sends, _) = client.tick(&mut sys, true);
+        sys.advance_ns(10_000_000);
+        let mut act = None;
+        for send in &sends {
+            let nonce = u64::from_be_bytes(send.payload[40..48].try_into().unwrap());
+            let srv_t = (sys.real_ns as i128) - 5 * NS_PER_MS + 10 * NS_PER_SEC;
+            let reply = make_ntp_reply(nonce, srv_t, srv_t + NS_PER_MS, 2, 0);
+            if let Some(a) = client.handle_reply(send.dest, &reply, &mut sys) {
+                act = Some(a);
+            }
+        }
+        assert_eq!(act, None, "failed set_realtime_ns must not claim Stepped");
+        assert!(
+            !client.status().synced,
+            "failed set_realtime_ns must not set synced=true"
+        );
+        assert_eq!(client.status().adjustments, 0);
+        assert!(!sys.files.contains_key("/var/lib/clock"));
+        assert_eq!(client.status().consecutive_failures, 1);
+
+        // Clear error and complete initial sync cleanly.
+        sys.clock_set_err = None;
+        client.force_sync_now(sys.monotonic_ns());
+        let (sends, _) = client.tick(&mut sys, true);
+        sys.advance_ns(10_000_000);
+        let mut synced_act = None;
+        for send in &sends {
+            let nonce = u64::from_be_bytes(send.payload[40..48].try_into().unwrap());
+            let srv_t = (sys.real_ns as i128) - 5 * NS_PER_MS + 10 * NS_PER_SEC;
+            let reply = make_ntp_reply(nonce, srv_t, srv_t + NS_PER_MS, 2, 0);
+            if let Some(a) = client.handle_reply(send.dest, &reply, &mut sys) {
+                synced_act = Some(a);
+            }
+        }
+        assert!(matches!(synced_act, Some(ClockAction::Stepped { .. })));
+        assert!(client.status().synced);
+        let synced_real = sys.real_ns;
+        let adj_before = client.status().adjustments;
+
+        // Once synced, a single server claiming a +2 hour jump must be rejected (no consensus).
+        sys.advance_secs(3600);
+        let (sends, _) = client.tick(&mut sys, true);
+        sys.advance_ns(10_000_000);
+        let nonce0 = u64::from_be_bytes(sends[0].payload[40..48].try_into().unwrap());
+        let huge_t = (sys.real_ns as i128) - 5 * NS_PER_MS + 7200 * NS_PER_SEC;
+        let reply0 = make_ntp_reply(nonce0, huge_t, huge_t + NS_PER_MS, 2, 0);
+        assert_eq!(client.handle_reply(sends[0].dest, &reply0, &mut sys), None);
+        // Let round expire with only 1 server having answered.
+        sys.advance_secs(4);
+        let (_, expired_act) = client.tick(&mut sys, true);
+        assert_eq!(
+            expired_act, None,
+            "single-server >1h post-sync step must be rejected without consensus"
+        );
+        assert_eq!(client.status().adjustments, adj_before);
+        assert!(client.status().consecutive_failures >= 1);
+        assert!((sys.real_ns - synced_real - 3604 * 1_000_000_000).abs() < 50_000_000);
+
+        // Two agreeing servers (consensus) claiming a +2 hour jump ARE accepted.
+        client.force_sync_now(sys.monotonic_ns());
+        let (sends, _) = client.tick(&mut sys, true);
+        sys.advance_ns(10_000_000);
+        for send in sends.iter().take(2) {
+            let nonce = u64::from_be_bytes(send.payload[40..48].try_into().unwrap());
+            let huge_t = (sys.real_ns as i128) - 5 * NS_PER_MS + 7200 * NS_PER_SEC;
+            let reply = make_ntp_reply(nonce, huge_t, huge_t + NS_PER_MS, 2, 0);
+            let _ = client.handle_reply(send.dest, &reply, &mut sys);
+        }
+        sys.advance_secs(4);
+        let (_, consensus_act) = client.tick(&mut sys, true);
+        assert!(
+            matches!(consensus_act, Some(ClockAction::Stepped { offset_ms }) if (7_195_000..=7_205_000).contains(&offset_ms)),
+            "multi-server consensus >1h step should be accepted, got {consensus_act:?}"
+        );
     }
 }
