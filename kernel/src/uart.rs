@@ -1,6 +1,7 @@
 //! Serial port on the header pins 8 and 10, a PL011. 115200 baud, 8 data bits, no parity.
 //! Register names from the ARM PrimeCell UART (PL011) reference manual.
 
+use crate::board::{self, GpioPullMode};
 use crate::mm::phys_to_virt;
 use crate::sync::{Once, SleepLock, SpinLock};
 use crate::time::{delay_ns, now_ns};
@@ -8,10 +9,7 @@ use crate::{irq, mm};
 use core::sync::atomic::{AtomicBool, Ordering};
 use fe_hal::{Mmio, RawMmio};
 
-const UART0: u64 = 0xFE20_1000;
-const GPIO: u64 = 0xFE20_0000;
-/// SPI 121
-const IRQ: u32 = 153;
+const BAUD: u64 = 115_200;
 
 const DR: usize = 0x00;
 const FR: usize = 0x18;
@@ -35,27 +33,41 @@ static TX: SpinLock<()> = SpinLock::new(());
 
 fn regs() -> RawMmio {
     // SAFETY: mapped as device memory.
-    unsafe { RawMmio::new(phys_to_virt(UART0)) }
+    unsafe { RawMmio::new(phys_to_virt(board::current().uart0_phys)) }
 }
 
 pub fn init() {
     const { assert!(mm::PAGE_SIZE == 4096) };
+    let desc = board::current();
     // SAFETY: mapped as device memory.
-    let gpio = unsafe { RawMmio::new(phys_to_virt(GPIO)) };
+    let gpio = unsafe { RawMmio::new(phys_to_virt(desc.gpio_phys)) };
     // Pins 14 and 15 to function 0, the serial port. Pins 32 and 33 would connect it to the Bluetooth chip.
     gpio.modify32(0x04, 0o77 << 12, 0o44 << 12);
     gpio.modify32(0x0C, 0o77 << 6, 0);
     // Pull up the receive pin, so that an open pin does not look like input.
-    gpio.modify32(0xE4, 0xF << 28, 0x4 << 28);
+    match desc.gpio_pull_mode {
+        GpioPullMode::Bcm2711 => {
+            gpio.modify32(0xE4, 0xF << 28, 0x4 << 28);
+        }
+        GpioPullMode::Bcm2835 => {
+            gpio.write32(0x94, 2); // Pull-up
+            delay_ns(5_000);
+            gpio.write32(0x98, 1 << 15);
+            delay_ns(5_000);
+            gpio.write32(0x94, 0);
+            gpio.write32(0x98, 0);
+        }
+    }
     let r = regs();
     r.write32(CR, 0);
     wait_idle();
     r.write32(LCRH, 0);
     r.write32(ICR, 0x7FF);
     r.write32(IMSC, 0);
-    // The boot firmware sets the clock of this port to 48 MHz: 48e6 / (16 * 115200) = 26 + 3/64.
-    r.write32(IBRD, 26);
-    r.write32(FBRD, 3);
+    // Compute PL011 divisor in 1/64ths: clock / (16 * BAUD) = (clock * 4) / BAUD.
+    let div64 = (u64::from(desc.uart0_clock_hz) * 4 + BAUD / 2) / BAUD;
+    r.write32(IBRD, (div64 >> 6) as u32);
+    r.write32(FBRD, (div64 & 0x3F) as u32);
     // 8 bits, FIFOs on
     r.write32(LCRH, 0x70);
     r.write32(IFLS, 0);
@@ -149,7 +161,7 @@ pub fn start_receiving(receiver: fn(u8)) {
     if !RECEIVER.set(receiver) {
         return;
     }
-    irq::register(IRQ, 0, || {
+    irq::register(board::current().uart0_irq, 0, || {
         let r = regs();
         r.write32(ICR, 0x7FF);
         // The limit keeps a broken line from holding the core for ever.

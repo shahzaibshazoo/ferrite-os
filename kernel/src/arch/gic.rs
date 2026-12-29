@@ -1,10 +1,8 @@
 //! GIC-400 interrupt controller (GICv2). Register names from the ARM GICv2 architecture specification.
 
+use crate::board::{self, InterruptController};
 use crate::mm::phys_to_virt;
 use fe_hal::{Mmio, RawMmio};
-
-const GICD: u64 = 0xFF84_1000;
-const GICC: u64 = 0xFF84_2000;
 
 const GICD_CTLR: usize = 0x000;
 const GICD_TYPER: usize = 0x004;
@@ -27,14 +25,22 @@ const GICC_EOIR: usize = 0x10;
 pub const MAX_IRQ: u32 = 256;
 const PRIORITY: u32 = 0xA0A0_A0A0;
 
+fn bases() -> (u64, u64) {
+    match board::current().intc {
+        InterruptController::GicV2 { gicd, gicc } => (gicd, gicc),
+    }
+}
+
 fn dist() -> RawMmio {
+    let (gicd, _) = bases();
     // SAFETY: the distributor is mapped as device memory in the linear map.
-    unsafe { RawMmio::new(phys_to_virt(GICD)) }
+    unsafe { RawMmio::new(phys_to_virt(gicd)) }
 }
 
 fn cpu() -> RawMmio {
+    let (_, gicc) = bases();
     // SAFETY: as above, for the interface of the core that reads it.
-    unsafe { RawMmio::new(phys_to_virt(GICC)) }
+    unsafe { RawMmio::new(phys_to_virt(gicc)) }
 }
 
 /// Once, on the first core.

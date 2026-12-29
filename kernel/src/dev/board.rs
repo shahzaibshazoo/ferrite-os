@@ -13,13 +13,10 @@ use fe_bcm::{
 };
 use fe_hal::{Env, Level, RawMmio};
 
-/// Interrupt of the mailbox, SPI 33.
-const MAILBOX_IRQ: u32 = 65;
-
 struct Board {
     mailbox: Option<Mailbox<RawMmio>>,
     rng: Rng<RawMmio, RawSpin>,
-    thermal: Thermal<RawMmio>,
+    thermal: Option<Thermal<RawMmio>>,
     watchdog: Watchdog<RawMmio, RawSpin>,
     revision: u32,
     serial: u64,
@@ -48,22 +45,36 @@ pub fn is_emulated() -> bool {
     BOARD.get().is_some_and(|b| b.serial == 0)
 }
 
-/// Physical base of the BCM2711 GPIO block (used by the green ACT LED on GPIO 42).
-const GPIO_BASE: u64 = 0xFE20_0000;
-
-/// Drives the green activity LED (GPIO 42) without taking any lock.
+/// Drives the green activity LED without taking any lock (no-op if board has no GPIO LED).
 pub fn act_led_set(on: bool) {
-    ActivityLed::new(window(GPIO_BASE)).set(on);
+    let desc = crate::board::current();
+    if desc.act_led_pin.is_some() {
+        ActivityLed::new(window(desc.gpio_phys)).set(on);
+    }
 }
 
 /// Blinks the green activity LED `count` times (safe from panic context, no locks).
 pub fn act_led_blink(count: u32, delay_us: impl FnMut(u64)) {
-    ActivityLed::new(window(GPIO_BASE)).blink_code(count, delay_us);
+    let desc = crate::board::current();
+    if desc.act_led_pin.is_some() {
+        ActivityLed::new(window(desc.gpio_phys)).blink_code(count, delay_us);
+    }
+}
+
+/// Reads SoC temperature in milli-Celsius, preferring direct MMIO sensor then firmware mailbox.
+fn read_temp_milli_c(b: &Board) -> Option<i32> {
+    if let Some(t) = &b.thermal
+        && let Ok(mc) = t.read_milli_c()
+    {
+        return Some(mc);
+    }
+    b.mailbox.as_ref().and_then(|m| m.temperature().ok())
 }
 
 /// In a thread, before anything that needs the firmware or random numbers.
 pub fn init() {
-    let firmware = match Mailbox::new(window(0xFE00_B880), &ENV) {
+    let desc = crate::board::current();
+    let firmware = match Mailbox::new(window(desc.mailbox_phys), &ENV) {
         Ok(m) => Some(m),
         Err(e) => {
             error!("board: no firmware mailbox: {e}");
@@ -80,9 +91,9 @@ pub fn init() {
         ) as u32,
         serial: number(firmware.as_ref().and_then(|m| m.board_serial().ok())),
         mailbox: firmware,
-        rng: Rng::new(window(0xFE10_4000), &ENV),
-        thermal: Thermal::new(window(0xFD5D_2000)),
-        watchdog: Watchdog::new(window(0xFE10_0000)),
+        rng: Rng::new(window(desc.rng_phys), &ENV),
+        thermal: desc.thermal_phys.map(|addr| Thermal::new(window(addr))),
+        watchdog: Watchdog::new(window(desc.watchdog_phys)),
     });
     let Some(b) = BOARD.get() else { return };
     let revision = BoardRevision(b.revision);
@@ -94,7 +105,7 @@ pub fn init() {
         b.watchdog.reset_reason()
     );
     if let Some(m) = &b.mailbox {
-        irq::register(MAILBOX_IRQ, 0, || {
+        irq::register(desc.mailbox_irq, 0, || {
             if let Some(m) = mailbox() {
                 m.on_interrupt();
             }
@@ -155,7 +166,7 @@ fn start_governor(b: &'static Board) {
             // The busiest core decides, because one thread cannot use more than one.
             let load = busiest_core_load(&mut busy, current, now.saturating_sub(at));
             at = now;
-            let wanted = governor.update(load, b.thermal.read_milli_c().ok());
+            let wanted = governor.update(load, read_temp_milli_c(b));
             if wanted != set && clock.set(m, wanted).is_ok() {
                 set = wanted;
                 CLOCK_HZ.store(
@@ -204,7 +215,7 @@ fn busiest_core_load(
 pub fn fill(s: &mut SysInfo) {
     let Some(b) = BOARD.get() else { return };
     s.cpu_hz = CLOCK_HZ.load(Ordering::Relaxed) as u64;
-    s.temp_milli_c = b.thermal.read_milli_c().unwrap_or(0);
+    s.temp_milli_c = read_temp_milli_c(b).unwrap_or(0);
     s.board_revision = b.revision;
     s.board_serial = b.serial;
     s.throttled = THROTTLED.load(Ordering::Relaxed);

@@ -299,8 +299,9 @@ fn open_card() -> Option<Arc<dyn NetDevice>> {
             m[0] = m[0] & 0xFC | 2;
             m
         });
+    let genet_phys = crate::board::current().genet_phys?;
     // SAFETY: all peripherals are in the linear map as device memory.
-    let regs = unsafe { RawMmio::new(phys_to_virt(fe_genet::BASE as u64)) };
+    let regs = unsafe { RawMmio::new(phys_to_virt(genet_phys)) };
     match Genet::<RawMmio, RawSpin>::new(regs, &ENV, mac) {
         Ok(card) => Some(Arc::new(card)),
         Err(e) => {
@@ -335,8 +336,8 @@ fn run() {
         start_netlog();
     }
     let s = stack();
-    if has_card {
-        irq::register(fe_genet::IRQ_DEFAULT, 1, || {
+    if has_card && let Some(genet_irq) = crate::board::current().genet_irq {
+        irq::register(genet_irq, 1, || {
             if STACK.get().is_some_and(Stack::interrupt) {
                 wake_thread();
             }

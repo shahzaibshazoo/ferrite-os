@@ -11,11 +11,6 @@ use fe_bcm::{ClockId, Firmware};
 use fe_hal::RawMmio;
 use fe_sd::{Config, SdCard};
 
-/// Both controllers share this line.
-const IRQ: u32 = 158;
-const EMMC2: u64 = 0xFE34_0000;
-const ARASAN: u64 = 0xFE30_0000;
-
 type Card = SdCard<RawMmio, RawSpin>;
 
 static CARD: SpinLock<Option<Arc<Card>>> = SpinLock::new(None);
@@ -39,11 +34,17 @@ fn open(base: u64, config: Config) -> Option<Arc<Card>> {
 }
 
 fn find() -> Option<Arc<Card>> {
-    // The emulator puts the card on the older controller. On the board that one belongs to the Wi-Fi chip.
-    if board::is_emulated() {
-        open(ARASAN, Config::arasan(clock(ClockId::Emmc, 50_000_000)))
+    let desc = crate::board::current();
+    // On Pi 4 the emulator puts the card on the Arasan controller; real Pi 4 uses EMMC2.
+    if !board::is_emulated()
+        && let Some(emmc2) = desc.sd_emmc2_phys
+    {
+        open(emmc2, Config::emmc2(clock(ClockId::Emmc2, 100_000_000)))
     } else {
-        open(EMMC2, Config::emmc2(clock(ClockId::Emmc2, 100_000_000)))
+        open(
+            desc.sd_arasan_phys,
+            Config::arasan(clock(ClockId::Emmc, 50_000_000)),
+        )
     }
 }
 
@@ -76,7 +77,7 @@ fn watch() {
 }
 
 pub fn init() {
-    irq::register(IRQ, 0, || {
+    irq::register(crate::board::current().sd_irq, 0, || {
         if let Some(c) = &*CARD.lock() {
             c.interrupt();
         }

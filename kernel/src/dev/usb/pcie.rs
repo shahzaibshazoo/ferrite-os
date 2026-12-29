@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use fe_bcm::Firmware;
 use fe_hal::{Mmio, RawMmio};
-use fe_pcie::{Bdf, CLASS_XHCI, Pcie, REGISTERS_PHYS, Window};
+use fe_pcie::{Bdf, CLASS_XHCI, Pcie, Window};
 
 type RootComplex = Pcie<RawMmio, RawSpin>;
 
@@ -50,17 +50,19 @@ pub(crate) struct XhciTarget {
     pub device_id: u16,
 }
 
-fn bar_inside_window(phys: u64, size: u64) -> bool {
-    let start = Window::BCM2711.cpu_base;
-    let end = start + u64::from(Window::BCM2711.size);
+fn bar_inside_window(window: Window, phys: u64, size: u64) -> bool {
+    let start = window.cpu_base;
+    let end = start + u64::from(window.size);
     size > 0 && phys >= start && phys.checked_add(size).is_some_and(|bar_end| bar_end <= end)
 }
 
 /// Brings up the PCIe root complex and finds the xHCI controller behind it.
 pub(crate) fn bring_up() -> Option<XhciTarget> {
-    // SAFETY: the BCM2711 peripheral block including 0xFD50_0000..0xFD50_9310 is mapped as device memory in `mm::init`.
-    let regs = unsafe { RawMmio::new(phys_to_virt(REGISTERS_PHYS)) };
-    let pcie = match RootComplex::new(&ENV, regs, Window::BCM2711, &mut |at| {
+    let desc = crate::board::current();
+    let (regs_phys, window) = desc.pcie_phys.zip(desc.pcie_window)?;
+    // SAFETY: `regs_phys` is covered by `board::current().device_regions` mapped in `mm::init`.
+    let regs = unsafe { RawMmio::new(phys_to_virt(regs_phys)) };
+    let pcie = match RootComplex::new(&ENV, regs, window, &mut |at| {
         board::mailbox()
             .is_some_and(|m| m.notify_xhci_reset(at.bus, at.device, at.function).is_ok())
     }) {
@@ -84,7 +86,7 @@ pub(crate) fn bring_up() -> Option<XhciTarget> {
         warn!("usb: xHCI function {} has no memory BAR 0", dev.address);
         return None;
     };
-    if !bar_inside_window(phys, size) {
+    if !bar_inside_window(window, phys, size) {
         warn!("usb: xHCI BAR 0 ({phys:#x}, size {size:#x}) is outside the mapped PCIe window");
         return None;
     }

@@ -5,10 +5,6 @@ use crate::mm::{self, frame, phys_to_virt, virt_to_phys};
 use crate::{irq, sched, time};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The boot firmware keeps the other cores in a loop that waits for an address here,
-/// one entry per core ("cpu-release-addr" in the device tree).
-const SPIN_TABLE: u64 = 0xD8;
-
 /// Stack of each core, read by the assembly part.
 #[unsafe(no_mangle)]
 static SECONDARY_STACKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -37,7 +33,7 @@ pub fn start_others() {
             &raw const SECONDARY_STACKS as usize,
             size_of_val(&SECONDARY_STACKS),
         );
-        let slot = phys_to_virt(SPIN_TABLE + 8 * cpu as u64) as *mut u64;
+        let slot = phys_to_virt(crate::board::current().spin_table + 8 * cpu as u64) as *mut u64;
         // SAFETY: the table is in the first page of memory, which nothing else uses.
         unsafe { slot.write_volatile(entry) };
         flush_dcache(slot as usize, 8);

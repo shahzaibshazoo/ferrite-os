@@ -182,7 +182,7 @@ fn restart() -> ! {
 pub fn reset() -> ! {
     const PASSWORD: u32 = 0x5A00_0000;
     // SAFETY: the power management block is mapped as device memory.
-    let pm = unsafe { RawMmio::new(phys_to_virt(0xFE10_0000)) };
+    let pm = unsafe { RawMmio::new(phys_to_virt(crate::board::current().watchdog_phys)) };
     pm.write32(0x24, PASSWORD | 10);
     pm.write32(
         0x1C,
