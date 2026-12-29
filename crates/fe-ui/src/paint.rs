@@ -342,19 +342,16 @@ impl PaintCmd {
         match self {
             PaintCmd::Clear { .. } => None,
             PaintCmd::PushClip { .. } | PaintCmd::PopClip => None,
-            PaintCmd::FillRect { rect, .. }
-            | PaintCmd::StrokeRect { rect, .. }
+            PaintCmd::FillRect { rect, .. } | PaintCmd::Image { rect, .. } => Some(*rect),
+            PaintCmd::StrokeRect { rect, .. }
             | PaintCmd::FillRoundRect { rect, .. }
             | PaintCmd::StrokeRoundRect { rect, .. }
             | PaintCmd::Icon { rect, .. }
-            | PaintCmd::AppIcon { rect, .. }
-            | PaintCmd::Image { rect, .. } => Some(*rect),
-            PaintCmd::FillCircle { center, radius, .. } => Some(RectF::new(
-                center.x - *radius,
-                center.y - *radius,
-                radius * 2.0,
-                radius * 2.0,
-            )),
+            | PaintCmd::AppIcon { rect, .. } => Some(rect.inset(-1.0)),
+            PaintCmd::FillCircle { center, radius, .. } => {
+                let r = *radius + 1.0;
+                Some(RectF::new(center.x - r, center.y - r, r * 2.0, r * 2.0))
+            }
             PaintCmd::StrokeCircle {
                 center,
                 radius,
@@ -810,16 +807,24 @@ impl DamageTracker {
             curr_tail -= 1;
         }
 
-        let active_clip = active_clip_at(&curr_cmds[..prefix]);
-        let mut add_slice = |cmds: &[PaintCmd]| -> bool {
+        let base_stack = clip_stack_at(&curr_cmds[..prefix]);
+        let mut add_slice = |cmds: &[PaintCmd], mut stack: Vec<RectF>| -> Option<Vec<RectF>> {
             for cmd in cmds {
                 match cmd {
-                    PaintCmd::Clear { .. } | PaintCmd::PushClip { .. } | PaintCmd::PopClip => {
-                        return true;
+                    PaintCmd::Clear { .. } => return None,
+                    PaintCmd::PushClip { rect } => {
+                        let next = match stack.last() {
+                            Some(prev) => prev.intersect(*rect),
+                            None => *rect,
+                        };
+                        stack.push(next);
+                    }
+                    PaintCmd::PopClip => {
+                        stack.pop()?;
                     }
                     other => {
                         if let Some(bounds) = other.bounds() {
-                            let clipped = match active_clip {
+                            let clipped = match stack.last().copied() {
                                 Some(clip) => bounds.intersect(clip),
                                 None => bounds,
                             };
@@ -830,11 +835,15 @@ impl DamageTracker {
                     }
                 }
             }
-            false
+            Some(stack)
         };
 
-        let needs_full =
-            add_slice(&prev_cmds[prefix..prev_tail]) || add_slice(&curr_cmds[prefix..curr_tail]);
+        let prev_after = add_slice(&prev_cmds[prefix..prev_tail], base_stack.clone());
+        let curr_after = add_slice(&curr_cmds[prefix..curr_tail], base_stack);
+        let needs_full = match (prev_after, curr_after) {
+            (Some(a), Some(b)) => a != b,
+            _ => true,
+        };
         if needs_full {
             region.clear();
             region.add(full);
@@ -847,7 +856,7 @@ impl DamageTracker {
     }
 }
 
-fn active_clip_at(prefix: &[PaintCmd]) -> Option<RectF> {
+fn clip_stack_at(prefix: &[PaintCmd]) -> Vec<RectF> {
     let mut stack: Vec<RectF> = Vec::new();
     for cmd in prefix {
         match cmd {
@@ -864,7 +873,7 @@ fn active_clip_at(prefix: &[PaintCmd]) -> Option<RectF> {
             _ => {}
         }
     }
-    stack.last().copied()
+    stack
 }
 
 /// Rasterizes `list` onto `surface` at display `scale`, optionally restricted to `damage`.
@@ -918,23 +927,55 @@ fn rasterize_pass(
     canvas.clip_device(device_clip);
     canvas.scale(scale);
     let mut clip_depth = 0usize;
+    let mut dev_clips: Vec<Rect> = Vec::with_capacity(8);
+    dev_clips.push(device_clip);
 
     for cmd in list.commands() {
         match cmd {
             PaintCmd::Clear { color } => {
                 canvas.clear(*color);
+                continue;
             }
             PaintCmd::PushClip { rect } => {
                 canvas.save();
                 canvas.clip_rect(*rect);
+                let top = dev_clips.last().copied().unwrap_or(device_clip);
+                let next = top.intersect(scale_rect(*rect, scale));
+                dev_clips.push(next);
                 clip_depth += 1;
+                continue;
             }
             PaintCmd::PopClip => {
                 if clip_depth > 0 {
                     canvas.restore();
                     clip_depth -= 1;
+                    if dev_clips.len() > 1 {
+                        dev_clips.pop();
+                    }
+                }
+                continue;
+            }
+            _ => {
+                let active = dev_clips.last().copied().unwrap_or(device_clip);
+                if active.is_empty() {
+                    continue;
+                }
+                if let Some(bounds) = cmd.bounds() {
+                    let r = scale_rect(bounds, scale);
+                    let padded = Rect::new(
+                        r.x.saturating_sub(2),
+                        r.y.saturating_sub(2),
+                        r.w.saturating_add(4),
+                        r.h.saturating_add(4),
+                    );
+                    if padded.intersect(active).is_empty() {
+                        continue;
+                    }
                 }
             }
+        }
+        match cmd {
+            PaintCmd::Clear { .. } | PaintCmd::PushClip { .. } | PaintCmd::PopClip => {}
             PaintCmd::FillRect { rect, color } => {
                 canvas.fill_rect(*rect, *color);
             }

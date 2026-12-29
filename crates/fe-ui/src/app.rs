@@ -271,31 +271,32 @@ impl Proxy {
     }
 }
 
-/// Loads the system IBM Plex font files from `/usr/share/fonts/plex` when present.
+/// Loads the system IBM Plex font files from `/usr/share/fonts/plex` when present,
+/// falling back to the repository `third_party/fonts/plex` directory on host runs.
 pub fn load_system_fonts() -> FontSet {
     let mut set = FontSet::new();
-    let files = [
-        (
-            Family::Sans,
-            "/usr/share/fonts/plex/IBMPlexSans-Regular.ttf",
-        ),
-        (Family::Sans, "/usr/share/fonts/plex/IBMPlexSans-Medium.ttf"),
-        (
-            Family::Sans,
-            "/usr/share/fonts/plex/IBMPlexSans-SemiBold.ttf",
-        ),
-        (
-            Family::Mono,
-            "/usr/share/fonts/plex/IBMPlexMono-Regular.ttf",
-        ),
-        (
-            Family::Mono,
-            "/usr/share/fonts/plex/IBMPlexMono-SemiBold.ttf",
-        ),
+    let dirs = [
+        "/usr/share/fonts/plex",
+        "third_party/fonts/plex",
+        "../../third_party/fonts/plex",
     ];
-    for (family, path) in files {
-        if let Ok(bytes) = fs::read(path) {
-            let _ = set.add(family, bytes);
+    let files = [
+        (Family::Sans, "IBMPlexSans-Regular.ttf"),
+        (Family::Sans, "IBMPlexSans-Medium.ttf"),
+        (Family::Sans, "IBMPlexSans-SemiBold.ttf"),
+        (Family::Mono, "IBMPlexMono-Regular.ttf"),
+        (Family::Mono, "IBMPlexMono-SemiBold.ttf"),
+    ];
+    for (family, name) in files {
+        for dir in dirs {
+            let mut path = String::with_capacity(dir.len() + 1 + name.len());
+            path.push_str(dir);
+            path.push('/');
+            path.push_str(name);
+            if let Ok(bytes) = fs::read(&path) {
+                let _ = set.add(family, bytes);
+                break;
+            }
         }
     }
     set
@@ -646,6 +647,31 @@ fn sync_native_overlays(
     for layer in native_layers {
         let id = layer.id();
         let pos = if let Some(idx) = win.overlays.iter().position(|o| o.id == id) {
+            let old_rect = win.overlays[idx].rect;
+            let ov_win = win.overlays[idx].window;
+            let old_x = round_f32(old_rect.x * scale) as i32;
+            let old_y = round_f32(old_rect.y * scale) as i32;
+            let new_x = round_f32(layer.rect.x * scale) as i32;
+            let new_y = round_f32(layer.rect.y * scale) as i32;
+            if old_x != new_x || old_y != new_y {
+                conn.send(&Request::Move {
+                    window: ov_win,
+                    x: new_x,
+                    y: new_y,
+                })?;
+            }
+            let old_w = (round_f32(old_rect.w * scale) as u32).max(1);
+            let old_h = (round_f32(old_rect.h * scale) as u32).max(1);
+            let new_w = (round_f32(layer.rect.w * scale) as u32).max(1);
+            let new_h = (round_f32(layer.rect.h * scale) as u32).max(1);
+            if old_w != new_w || old_h != new_h {
+                conn.send(&Request::Resize {
+                    window: ov_win,
+                    width: new_w,
+                    height: new_h,
+                })?;
+                win.overlays[idx].damage_tracker.invalidate();
+            }
             win.overlays[idx].rect = layer.rect;
             idx
         } else {
@@ -767,6 +793,10 @@ fn handle_compositor_event<A: App>(
                     win.buffer.width() as f32 * inv,
                     win.buffer.height() as f32 * inv,
                 );
+            }
+            win.damage_tracker.invalidate();
+            for ov in &mut win.overlays {
+                ov.damage_tracker.invalidate();
             }
             win.needs_update = true;
         }

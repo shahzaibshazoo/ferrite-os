@@ -15,7 +15,7 @@ use core::fmt;
 use core::time::Duration;
 
 use fe_display::keyboard::{Shortcut, ShortcutKey};
-use fe_display::{KeyAction, Modifiers, PointerShape, WindowId};
+use fe_display::{Appearance, KeyAction, Modifiers, PointerShape, WindowId, WindowState};
 use fe_font::{FontSet, GlyphCache};
 use fe_gfx::{Point, RectF, Region, ShadowCache, Surface};
 use fe_image::{Image, PngCompression, encode_png};
@@ -284,6 +284,8 @@ pub enum TestStep {
     ClickAt(f32, f32),
     /// Double primary click at logical `(x, y)`.
     DoubleClickAt(f32, f32),
+    /// Triple primary click at logical `(x, y)`.
+    TripleClickAt(f32, f32),
     /// Secondary (right) click at logical `(x, y)`.
     RightClickAt(f32, f32),
     /// Find a rendered widget by exact label and click its center.
@@ -321,6 +323,10 @@ pub enum TestStep {
     SetTheme(Box<Theme>),
     /// Switch the display scale factor.
     SetScale(f32),
+    /// Apply a full compositor [`Appearance`] update (theme, accent, scale, font size, reduce_motion).
+    ApplyAppearance(Box<Appearance>),
+    /// Deliver clipboard text to the active window.
+    SetClipboard(String),
     /// Switch active input target to the open window with the given application key.
     FocusWindow(Id),
     /// Deliver a compositor popup dismissal event to the active window.
@@ -356,6 +362,12 @@ impl InputScript {
     /// Appends a double primary click at logical coordinates.
     pub fn double_click_at(mut self, x: f32, y: f32) -> InputScript {
         self.steps.push(TestStep::DoubleClickAt(x, y));
+        self
+    }
+
+    /// Appends a triple primary click at logical coordinates.
+    pub fn triple_click_at(mut self, x: f32, y: f32) -> InputScript {
+        self.steps.push(TestStep::TripleClickAt(x, y));
         self
     }
 
@@ -422,6 +434,19 @@ impl InputScript {
     /// Appends a display scale switch.
     pub fn set_scale(mut self, scale: f32) -> InputScript {
         self.steps.push(TestStep::SetScale(scale));
+        self
+    }
+
+    /// Appends a full compositor [`Appearance`] update.
+    pub fn apply_appearance(mut self, appearance: Appearance) -> InputScript {
+        self.steps
+            .push(TestStep::ApplyAppearance(Box::new(appearance)));
+        self
+    }
+
+    /// Appends a clipboard delivery step.
+    pub fn set_clipboard(mut self, text: impl Into<String>) -> InputScript {
+        self.steps.push(TestStep::SetClipboard(text.into()));
         self
     }
 
@@ -678,6 +703,20 @@ impl<A: App> TestApp<A> {
             .collect()
     }
 
+    /// Finds every recorded widget on the active window matching `kind` (e.g. `"button"`).
+    pub fn find_by_kind(&self, kind: &str) -> Vec<&WidgetSnapshot> {
+        self.active_win()
+            .widgets
+            .iter()
+            .filter(|w| w.kind == kind)
+            .collect()
+    }
+
+    /// Finds the recorded widget on the active window with exact [`Id`] `id`.
+    pub fn find_by_id(&self, id: Id) -> Option<&WidgetSnapshot> {
+        self.active_win().widgets.iter().find(|w| w.id == id)
+    }
+
     /// Returns the logical bounding rectangle of the topmost widget matching `label`.
     pub fn widget_rect(&self, label: &str) -> Option<RectF> {
         self.find_by_label(label).map(|w| w.rect)
@@ -740,9 +779,49 @@ impl<A: App> TestApp<A> {
         self.active_win().state.focused()
     }
 
+    /// Returns true if `id` currently holds keyboard focus on the active window.
+    pub fn is_keyboard_focused(&self, id: Id) -> bool {
+        self.active_win().state.is_keyboard_focused(id)
+    }
+
     /// Device-pixel damage region redrawn during the active window's last frame.
     pub fn last_damage(&self) -> &Region {
         &self.active_win().last_damage
+    }
+
+    /// Returns true when the last frame performed a non-empty partial redraw smaller than the full surface.
+    pub fn is_damage_partial(&self) -> bool {
+        let win = self.active_win();
+        if win.last_damage.is_empty() {
+            return false;
+        }
+        let b = win.last_damage.bounds();
+        let full_area = (win.surface.width_px() as i64) * (win.surface.height_px() as i64);
+        let dmg_area = (b.w as i64) * (b.h as i64);
+        dmg_area > 0 && dmg_area < full_area
+    }
+
+    /// Returns the most recent text written via [`WindowCommand::SetClipboard`] on the last frame.
+    pub fn last_clipboard_written(&self) -> Option<&str> {
+        self.active_win()
+            .commands
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                WindowCommand::SetClipboard(text) => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
+    /// Runs follow-up idle frames while immediate repaints (`Duration::ZERO`) are requested,
+    /// returning the number of frames executed (capped at `max_frames`).
+    pub fn drain_repaints(&mut self, max_frames: usize) -> usize {
+        let mut ran = 0;
+        while ran < max_frames && self.repaint_after() == Some(Duration::ZERO) {
+            self.step();
+            ran += 1;
+        }
+        ran
     }
 
     /// Window commands emitted during the active window's most recent frame.
@@ -851,6 +930,27 @@ impl<A: App> TestApp<A> {
         });
     }
 
+    /// Performs a triple primary click at logical `(x, y)` on the active window.
+    pub fn triple_click_at(&mut self, x: f32, y: f32) {
+        self.double_click_at(x, y);
+        let pos = Point::new(x, y);
+        let modifiers = self.active_win().input.modifiers;
+        self.send_event(UiEvent::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            clicks: 3,
+            modifiers,
+        });
+        self.send_event(UiEvent::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: false,
+            clicks: 3,
+            modifiers,
+        });
+    }
+
     /// Performs a secondary (right) click at logical `(x, y)` on the active window.
     pub fn right_click_at(&mut self, x: f32, y: f32) {
         self.mouse_down(x, y, PointerButton::Secondary);
@@ -876,17 +976,27 @@ impl<A: App> TestApp<A> {
 
     /// Emits a logical scroll delta at the current pointer position (or window center).
     pub fn scroll(&mut self, dx: f32, dy: f32) {
+        let modifiers = self.active_win().input.modifiers;
+        self.scroll_with_modifiers(dx, dy, modifiers);
+    }
+
+    /// Emits a logical scroll delta with explicit modifier keys (e.g. Shift+wheel).
+    pub fn scroll_with_modifiers(&mut self, dx: f32, dy: f32, modifiers: Modifiers) {
         let win = self.active_win();
         let pos = win.input.pointer.pos.unwrap_or_else(|| {
             let s = win.surface.logical_size();
             Point::new(s.w * 0.5, s.h * 0.5)
         });
-        let modifiers = win.input.modifiers;
         self.send_event(UiEvent::Scroll {
             pos,
             delta: ScrollDelta { x: dx, y: dy },
             modifiers,
         });
+    }
+
+    /// Delivers clipboard text to the active window via [`UiEvent::Clipboard`].
+    pub fn set_clipboard(&mut self, text: impl Into<String>) {
+        self.send_event(UiEvent::Clipboard(text.into()));
     }
 
     /// Types UTF-8 text into the currently focused widget on the active window.
@@ -942,7 +1052,7 @@ impl<A: App> TestApp<A> {
         self.send_event(UiEvent::Tick(dt));
     }
 
-    /// Resizes the active window's offscreen surface and renders a fresh frame.
+    /// Resizes the active window's offscreen surface, delivers [`UiEvent::Configure`], and renders a fresh frame.
     pub fn resize(&mut self, width: f32, height: f32) -> Result<(), TestError> {
         let id = self.active_window;
         let next = TestSurface::new(Size::new(width, height), self.theme_ctx.scale)?;
@@ -950,7 +1060,35 @@ impl<A: App> TestApp<A> {
         win.surface = next;
         win.damage.invalidate();
         win.input.begin_frame();
+        let ev = UiEvent::Configure {
+            width,
+            height,
+            state: WindowState::default(),
+        };
+        self.app.on_window_event(id, &ev);
+        self.active_win_mut().input.apply_event(ev);
         self.run_frame_for(id, true);
+        Ok(())
+    }
+
+    /// Applies a full compositor [`Appearance`] change, notifies [`App::on_appearance_changed`],
+    /// updates surfaces if scale changed, and renders fresh frames across all open windows.
+    pub fn apply_appearance(&mut self, appearance: Appearance) -> Result<(), TestError> {
+        let prev_scale = self.theme_ctx.scale;
+        self.theme_ctx.apply_appearance(&appearance);
+        self.app.on_appearance_changed(&appearance);
+        if (self.theme_ctx.scale - prev_scale).abs() > 1e-4 {
+            self.set_scale(self.theme_ctx.scale)?;
+        } else {
+            let ids: Vec<WindowId> = self.windows.iter().map(|w| w.id).collect();
+            for id in ids {
+                if let Some(win) = self.find_win_mut(id) {
+                    win.damage.invalidate();
+                    win.input.begin_frame();
+                }
+                self.run_frame_for(id, true);
+            }
+        }
         Ok(())
     }
 
@@ -998,6 +1136,7 @@ impl<A: App> TestApp<A> {
                 TestStep::MoveTo(x, y) => self.move_to(*x, *y),
                 TestStep::ClickAt(x, y) => self.click_at(*x, *y),
                 TestStep::DoubleClickAt(x, y) => self.double_click_at(*x, *y),
+                TestStep::TripleClickAt(x, y) => self.triple_click_at(*x, *y),
                 TestStep::RightClickAt(x, y) => self.right_click_at(*x, *y),
                 TestStep::ClickLabel(label) => self.click_label(label)?,
                 TestStep::Drag { from, to } => self.drag(*from, *to),
@@ -1009,6 +1148,10 @@ impl<A: App> TestApp<A> {
                 TestStep::Resize(w, h) => self.resize(*w, *h)?,
                 TestStep::SetTheme(theme) => self.set_theme(**theme),
                 TestStep::SetScale(scale) => self.set_scale(*scale)?,
+                TestStep::ApplyAppearance(appearance) => {
+                    self.apply_appearance((**appearance).clone())?
+                }
+                TestStep::SetClipboard(text) => self.set_clipboard(text.clone()),
                 TestStep::FocusWindow(key) => self.focus_window_by_key(*key)?,
                 TestStep::DismissPopup => self.dismiss_popup(),
                 TestStep::Step => self.step(),
