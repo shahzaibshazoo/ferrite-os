@@ -3,11 +3,11 @@
 use alloc::collections::BinaryHeap;
 use core::cmp::Ordering;
 
-use fe_ulib::fs::{self, File};
+use fe_ulib::fs::{self, File, OpenOptions, Permissions};
 use fe_ulib::io::BufWriter;
 use fe_ulib::prelude::*;
+use fe_ulib::{Errno, path as fe_path, rand};
 use fe_util::args::Command;
-use fe_util::text::sort::natural_cmp;
 
 use crate::util::input::{BLOCK, display_name, next_line, open_buffered, or_stdin};
 use crate::util::{options, put, quote, usage, warn};
@@ -366,22 +366,24 @@ fn parse_general_float(bytes: &[u8]) -> Option<f64> {
     while i < bytes.len() && is_blank(bytes[i]) {
         i += 1;
     }
-    let rest = &bytes[i..];
-    let text = core::str::from_utf8(rest).ok()?;
-    // Find longest valid numeric prefix (sign, digits, dot, exponent).
+    let tb = &bytes[i..];
+    // Scan ASCII float prefix byte-by-byte so trailing non-UTF-8 bytes (e.g. "42\xff")
+    // do not reject a valid leading number.
     let mut end = 0;
-    let tb = text.as_bytes();
     if end < tb.len() && matches!(tb[end], b'+' | b'-') {
         end += 1;
     }
-    let lower_head = text[end..].to_ascii_lowercase();
-    if lower_head.starts_with("infinity") {
+    let after_sign = &tb[end..];
+    if after_sign.len() >= 8 && after_sign[..8].eq_ignore_ascii_case(b"infinity") {
         end += 8;
-        return text[..end].parse::<f64>().ok();
+        return core::str::from_utf8(&tb[..end]).ok()?.parse::<f64>().ok();
     }
-    if lower_head.starts_with("inf") || lower_head.starts_with("nan") {
+    if after_sign.len() >= 3
+        && (after_sign[..3].eq_ignore_ascii_case(b"inf")
+            || after_sign[..3].eq_ignore_ascii_case(b"nan"))
+    {
         end += 3;
-        return text[..end].parse::<f64>().ok();
+        return core::str::from_utf8(&tb[..end]).ok()?.parse::<f64>().ok();
     }
     let mut has_digit = false;
     while end < tb.len() && tb[end].is_ascii_digit() {
@@ -412,7 +414,7 @@ fn parse_general_float(bytes: &[u8]) -> Option<f64> {
             end = save;
         }
     }
-    text[..end].parse::<f64>().ok()
+    core::str::from_utf8(&tb[..end]).ok()?.parse::<f64>().ok()
 }
 
 fn cmp_general_numeric(a: &[u8], b: &[u8]) -> Ordering {
@@ -509,6 +511,137 @@ fn cmp_lex_filtered(a: &[u8], b: &[u8], opts: OrderOpts) -> Ordering {
     }
 }
 
+/// Strip trailing file extensions matching `(\.[A-Za-z~][A-Za-z0-9~]*)*$`
+/// per GNU `filevercmp` so version stems compare before extension suffixes.
+fn match_version_prefix_len(s: &[u8]) -> usize {
+    let mut len = s.len();
+    let mut i = 0;
+    let mut ext_start: Option<usize> = None;
+    while i < s.len() {
+        if s[i] == b'.' {
+            let mut j = i + 1;
+            if j < s.len() && (s[j].is_ascii_alphabetic() || s[j] == b'~') {
+                j += 1;
+                while j < s.len() && (s[j].is_ascii_alphanumeric() || s[j] == b'~') {
+                    j += 1;
+                }
+                if ext_start.is_none() {
+                    ext_start = Some(i);
+                }
+                i = j;
+                continue;
+            }
+        }
+        ext_start = None;
+        i += 1;
+    }
+    if let Some(start) = ext_start
+        && start > 0
+    {
+        len = start;
+    }
+    len
+}
+
+fn version_char_order(c: Option<u8>) -> i32 {
+    match c {
+        None => 0,
+        Some(b'~') => -1,
+        Some(b) if b.is_ascii_digit() => 0,
+        Some(b) if b.is_ascii_alphabetic() => i32::from(b),
+        Some(b) => i32::from(b) + 256,
+    }
+}
+
+fn verrevcmp(a: &[u8], b: &[u8]) -> Ordering {
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    while ia < a.len() || ib < b.len() {
+        while (ia < a.len() && !a[ia].is_ascii_digit()) || (ib < b.len() && !b[ib].is_ascii_digit())
+        {
+            let ca = a.get(ia).copied().filter(|c| !c.is_ascii_digit());
+            let cb = b.get(ib).copied().filter(|c| !c.is_ascii_digit());
+            let ord = version_char_order(ca).cmp(&version_char_order(cb));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            if ca.is_some() {
+                ia += 1;
+            }
+            if cb.is_some() {
+                ib += 1;
+            }
+        }
+        while ia < a.len() && a[ia] == b'0' {
+            ia += 1;
+        }
+        while ib < b.len() && b[ib] == b'0' {
+            ib += 1;
+        }
+        let mut first_diff = Ordering::Equal;
+        while ia < a.len() && a[ia].is_ascii_digit() && ib < b.len() && b[ib].is_ascii_digit() {
+            if first_diff == Ordering::Equal && a[ia] != b[ib] {
+                first_diff = a[ia].cmp(&b[ib]);
+            }
+            ia += 1;
+            ib += 1;
+        }
+        if ia < a.len() && a[ia].is_ascii_digit() {
+            return Ordering::Greater;
+        }
+        if ib < b.len() && b[ib].is_ascii_digit() {
+            return Ordering::Less;
+        }
+        if first_diff != Ordering::Equal {
+            return first_diff;
+        }
+    }
+    Ordering::Equal
+}
+
+/// GNU `filevercmp`-compatible version comparison (letters sort before `-`, `~` sorts first).
+fn cmp_version(a: &[u8], b: &[u8]) -> Ordering {
+    if a == b {
+        return Ordering::Equal;
+    }
+    if a.is_empty() {
+        return Ordering::Less;
+    }
+    if b.is_empty() {
+        return Ordering::Greater;
+    }
+    if a == b"." {
+        return Ordering::Less;
+    }
+    if b == b"." {
+        return Ordering::Greater;
+    }
+    if a == b".." {
+        return Ordering::Less;
+    }
+    if b == b".." {
+        return Ordering::Greater;
+    }
+    match (a[0] == b'.', b[0] == b'.') {
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        _ => {}
+    }
+    let a_rest = if a[0] == b'.' { &a[1..] } else { a };
+    let b_rest = if b[0] == b'.' { &b[1..] } else { b };
+    let a_stem = &a_rest[..match_version_prefix_len(a_rest)];
+    let b_stem = &b_rest[..match_version_prefix_len(b_rest)];
+    let ord = verrevcmp(a_stem, b_stem);
+    if ord != Ordering::Equal {
+        return ord;
+    }
+    let ord_full = verrevcmp(a_rest, b_rest);
+    if ord_full != Ordering::Equal {
+        return ord_full;
+    }
+    a.cmp(b)
+}
+
 fn cmp_slice_with_opts(a: &[u8], b: &[u8], opts: OrderOpts) -> Ordering {
     let ord = if opts.numeric {
         cmp_numeric(a, b)
@@ -519,9 +652,7 @@ fn cmp_slice_with_opts(a: &[u8], b: &[u8], opts: OrderOpts) -> Ordering {
     } else if opts.month_sort {
         parse_month(a).cmp(&parse_month(b))
     } else if opts.version_sort {
-        let sa = String::from_utf8_lossy(a);
-        let sb = String::from_utf8_lossy(b);
-        natural_cmp(&sa, &sb)
+        cmp_version(a, b)
     } else {
         cmp_lex_filtered(a, b, opts)
     };
@@ -829,18 +960,80 @@ pub fn sort(args: &[String]) -> i32 {
                 }
             }
         }
-        let mut merged_buf: Option<Vec<u8>> = m.value("output").map(|_| Vec::new());
-        let mut stdout_writer = BufWriter::with_capacity(BLOCK, fe_ulib::io::stdout());
+        // Stream `-m -o` through a unique temp file in the destination directory instead
+        // of buffering the entire merged output in memory.
+        enum MergeSink {
+            Stdout(BufWriter<fe_ulib::io::Stdout>),
+            TempFile {
+                writer: BufWriter<File>,
+                temp_path: String,
+                target: String,
+                mode: u32,
+            },
+        }
+        let mut sink = if let Some(out_path) = m.value("output") {
+            let target = match fs::canonicalize(out_path) {
+                Ok(c) => c,
+                Err(_) => String::from(out_path),
+            };
+            let existing_mode = fs::metadata(&target)
+                .ok()
+                .map(|meta| meta.mode())
+                .unwrap_or(0o644);
+            let dir = match fe_path::parent(&target) {
+                Some("") | None => ".",
+                Some(d) => d,
+            };
+            let base = fe_path::file_name(&target).unwrap_or("sort");
+            let mut keep = base.len().min(200);
+            while !base.is_char_boundary(keep) {
+                keep -= 1;
+            }
+            let (temp_path, file) = loop {
+                let candidate = fe_path::join(
+                    dir,
+                    &format!(".{}.sort.{:016x}.tmp", &base[..keep], rand::u64()),
+                );
+                match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&candidate)
+                {
+                    Ok(f) => break (candidate, f),
+                    Err(Errno::EEXIST) => {}
+                    Err(e) => {
+                        warn!("sort", "{out_path}: {e}");
+                        return 2;
+                    }
+                }
+            };
+            MergeSink::TempFile {
+                writer: BufWriter::with_capacity(BLOCK, file),
+                temp_path,
+                target,
+                mode: existing_mode,
+            }
+        } else {
+            MergeSink::Stdout(BufWriter::with_capacity(BLOCK, fe_ulib::io::stdout()))
+        };
+
         let mut prev: Option<Vec<u8>> = None;
+        let mut merge_err: Option<Errno> = None;
         while let Some(item) = heap.pop() {
             let emit = !matches!(&prev, Some(p) if cfg.unique && cfg.cmp_keys(p, &item.line) == Ordering::Equal);
             if emit {
-                if let Some(ref mut buf) = merged_buf {
-                    buf.extend_from_slice(&item.line);
-                    buf.push(cfg.delim);
-                } else {
-                    let _ = stdout_writer.write_all(&item.line);
-                    let _ = stdout_writer.write_all(&[cfg.delim]);
+                let write_res = match &mut sink {
+                    MergeSink::Stdout(w) => w
+                        .write_all(&item.line)
+                        .and_then(|()| w.write_all(&[cfg.delim])),
+                    MergeSink::TempFile { writer, .. } => writer
+                        .write_all(&item.line)
+                        .and_then(|()| writer.write_all(&[cfg.delim])),
+                };
+                if let Err(e) = write_res {
+                    merge_err = Some(e);
+                    break;
                 }
                 prev = Some(item.line);
             }
@@ -853,22 +1046,52 @@ pub fn sort(args: &[String]) -> i32 {
                 }),
                 Ok(None) => {}
                 Err(e) => {
+                    if let MergeSink::TempFile { temp_path, .. } = sink {
+                        let _ = fs::remove_file(&temp_path);
+                    }
                     warn!("sort", "{}: {e}", display_name(&files[item.source_idx]));
                     return 2;
                 }
             }
         }
-        if let Some(path) = m.value("output") {
-            if let Some(buf) = merged_buf
-                && let Err(e) = fs::write_atomic(path, &buf)
-            {
-                warn!("sort", "{path}: {e}");
-                return 2;
+        // Drop input readers before finalizing rename on platforms sensitive to open files.
+        drop(readers);
+
+        match sink {
+            MergeSink::Stdout(mut w) => {
+                let res = match merge_err {
+                    Some(e) => Err(e),
+                    None => w.flush(),
+                };
+                match res {
+                    Ok(()) | Err(Errno::EPIPE) => return 0,
+                    Err(e) => {
+                        warn!("sort", "write failed: {e}");
+                        return 2;
+                    }
+                }
             }
-        } else {
-            let _ = stdout_writer.flush();
+            MergeSink::TempFile {
+                mut writer,
+                temp_path,
+                target,
+                mode,
+            } => {
+                let res = match merge_err {
+                    Some(e) => Err(e),
+                    None => writer.flush().and_then(|()| {
+                        let _ = fs::set_permissions(&temp_path, Permissions::from_mode(mode));
+                        fs::rename(&temp_path, &target)
+                    }),
+                };
+                if let Err(e) = res {
+                    let _ = fs::remove_file(&temp_path);
+                    warn!("sort", "{target}: {e}");
+                    return 2;
+                }
+                return 0;
+            }
         }
-        return 0;
     }
 
     let mut lines: Vec<Vec<u8>> = Vec::new();
@@ -1124,16 +1347,19 @@ pub fn uniq(args: &[String]) -> i32 {
      -> fe_ulib::Result<()> {
         if let Some(mode) = all_repeated {
             if count > 1 {
-                if (mode == AllRepeated::Prepend)
-                    || (mode == AllRepeated::Separate && *emitted_groups > 0)
-                {
-                    emit(&[delim])?;
+                let start = usize::from(unique_only);
+                if start < members.len() {
+                    if (mode == AllRepeated::Prepend)
+                        || (mode == AllRepeated::Separate && *emitted_groups > 0)
+                    {
+                        emit(&[delim])?;
+                    }
+                    for item in &members[start..] {
+                        emit(item)?;
+                        emit(&[delim])?;
+                    }
+                    *emitted_groups += 1;
                 }
-                for item in members {
-                    emit(item)?;
-                    emit(&[delim])?;
-                }
-                *emitted_groups += 1;
             }
             return Ok(());
         }

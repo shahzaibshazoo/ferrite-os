@@ -2,14 +2,16 @@
 
 use alloc::collections::{BTreeSet, VecDeque};
 
+use fe_ulib::Errno;
 use fe_ulib::fs;
-use fe_ulib::io::stdout;
+use fe_ulib::io::{BufReader, stdout};
 use fe_ulib::prelude::*;
 use fe_util::args::Command;
+use fe_util::regex::{Flags, Regex};
 
 use crate::util::fnmatch::Pattern as GlobPattern;
-use crate::util::input::{display_name, next_line, open_buffered};
-use crate::util::pattern::{Hay, Matcher, Syntax};
+use crate::util::input::{BLOCK, Input, display_name, next_line, open, open_buffered};
+use crate::util::pattern::{Hay, Matcher, Syntax, translate};
 use crate::util::{join, list_dir, options, put, quote, usage, warn};
 
 const COLOR_MATCH: &[u8] = b"\x1b[01;31m";
@@ -51,62 +53,173 @@ struct GrepOpts {
     exclude_dirs: Vec<GlobPattern>,
 }
 
+const BINARY_PROBE_BYTES: usize = 32 * 1024;
+
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn is_word_boundary_match(text: &str, s: usize, e: usize) -> bool {
-    let left_ok = s == 0
-        || text[..s]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_word_char(c));
-    let right_ok = e == text.len() || text[e..].chars().next().is_none_or(|c| !is_word_char(c));
-    left_ok && right_ok
+/// Shift numeric backreferences `\1`..`\8` by +1 outside bracket expressions when
+/// wrapping a translated pattern in an outer capturing group.
+fn shift_backrefs(translated: &str) -> String {
+    let chars: Vec<char> = translated.chars().collect();
+    let mut out = String::with_capacity(translated.len());
+    let mut i = 0;
+    let mut in_bracket = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_bracket {
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                i += 1;
+                out.push(chars[i]);
+            } else if c == ']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '[' {
+            in_bracket = true;
+            out.push(c);
+            i += 1;
+            if i < chars.len() && chars[i] == '^' {
+                out.push('^');
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == ']' {
+                out.push(']');
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            out.push('\\');
+            if ('1'..='8').contains(&next) {
+                out.push(char::from(next as u8 + 1));
+            } else {
+                out.push(next);
+            }
+            i += 2;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Pattern matcher supporting `-w` word-boundary alternations (e.g. `-Ew 'a|ab'` on `ab`).
+struct GrepMatcher {
+    raw: Matcher,
+    word_regexes: Option<Vec<Regex>>,
+}
+
+impl GrepMatcher {
+    fn new(
+        patterns: &[String],
+        syntax: Syntax,
+        ignore_case: bool,
+        word_regexp: bool,
+    ) -> Result<Self, String> {
+        let raw = Matcher::new(patterns, syntax, ignore_case)?;
+        let word_regexes = if word_regexp {
+            let mut compiled = Vec::with_capacity(patterns.len());
+            let flags = Flags {
+                case_insensitive: ignore_case,
+                ..Flags::default()
+            };
+            for p in patterns {
+                let translated = translate(p, syntax, false)?;
+                let shifted = shift_backrefs(&translated);
+                let wrapped = format!("(?:^|[^[:alnum:]_])({shifted})(?:$|[^[:alnum:]_])");
+                let re = Regex::with_flags(&wrapped, flags).map_err(|e| e.to_string())?;
+                compiled.push(re);
+            }
+            Some(compiled)
+        } else {
+            None
+        };
+        Ok(Self { raw, word_regexes })
+    }
+
+    fn find_word_at(&self, text: &str, min_start: usize) -> Option<(usize, usize)> {
+        let regexes = self.word_regexes.as_ref()?;
+        if min_start > text.len() {
+            return None;
+        }
+        // Back up by one non-word character if present so a match starting right at
+        // `min_start` can satisfy the leading `(?:^|[^[:alnum:]_])` context.
+        let search_start = if min_start > 0
+            && let Some(prev) = text[..min_start].chars().next_back()
+            && !is_word_char(prev)
+        {
+            min_start - prev.len_utf8()
+        } else {
+            min_start
+        };
+
+        let mut best: Option<(usize, usize)> = None;
+        for re in regexes {
+            let mut at = search_start;
+            while at <= text.len() {
+                let Some(caps) = re.captures_at(text, at) else {
+                    break;
+                };
+                let whole = caps.get(0)?;
+                let inner = caps.get(1)?;
+                let (s, e) = (inner.start(), inner.end());
+                if s >= min_start {
+                    if best.is_none_or(|(bs, be)| s < bs || (s == bs && e > be)) {
+                        best = Some((s, e));
+                    }
+                    break;
+                }
+                if let Some(ch) = text[whole.start()..].chars().next() {
+                    at = whole.start() + ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        best
+    }
 }
 
 /// Find the next match `(start, end)` in `text` at or after `from`, honoring `-w` and `-x`.
 fn find_next_match(
-    matcher: &Matcher,
+    matcher: &GrepMatcher,
     text: &str,
     from: usize,
     word: bool,
     whole_line: bool,
 ) -> Option<(usize, usize)> {
     if whole_line {
-        if from == 0 && matcher.is_full_match(text) {
+        if from == 0 && matcher.raw.is_full_match(text) {
             return Some((0, text.len()));
         }
         return None;
     }
-    let mut pos = from;
-    while pos <= text.len() {
-        let (s, e) = matcher.find_at(text, pos)?;
-        if !word || is_word_boundary_match(text, s, e) {
-            return Some((s, e));
-        }
-        if let Some(ch) = text[s..].chars().next() {
-            pos = s + ch.len_utf8();
-        } else {
-            break;
-        }
+    if word {
+        return matcher.find_word_at(text, from);
     }
-    None
+    matcher.raw.find_at(text, from)
 }
 
-fn line_matches(matcher: &Matcher, text: &str, word: bool, whole_line: bool) -> bool {
+fn line_matches(matcher: &GrepMatcher, text: &str, word: bool, whole_line: bool) -> bool {
     if whole_line {
-        matcher.is_full_match(text)
+        matcher.raw.is_full_match(text)
     } else if !word {
-        matcher.is_match(text)
+        matcher.raw.is_match(text)
     } else {
-        find_next_match(matcher, text, 0, true, false).is_some()
+        matcher.find_word_at(text, 0).is_some()
     }
 }
 
 /// Collect all non-overlapping match byte spans in `line` for highlighting or `-o`.
 fn collect_match_spans(
-    matcher: &Matcher,
+    matcher: &GrepMatcher,
     line: &[u8],
     hay: &Hay<'_>,
     word: bool,
@@ -134,6 +247,24 @@ fn collect_match_spans(
         }
     }
     spans
+}
+
+struct PrefixedReader {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: Input,
+}
+
+impl Read for PrefixedReader {
+    fn read(&mut self, buf: &mut [u8]) -> fe_ulib::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
 }
 
 fn emit_prefix(
@@ -220,7 +351,7 @@ struct FileResult {
 
 fn grep_file(
     path: &str,
-    matcher: &Matcher,
+    matcher: &GrepMatcher,
     opts: &GrepOpts,
     printed_any_global: &mut bool,
 ) -> FileResult {
@@ -229,8 +360,8 @@ fn grep_file(
     } else {
         path
     };
-    let mut reader = match open_buffered(path) {
-        Ok(r) => r,
+    let mut input = match open(path) {
+        Ok(i) => i,
         Err(e) => {
             if !opts.no_messages {
                 warn!("grep", "{}: {e}", display_name(path));
@@ -242,6 +373,73 @@ fn grep_file(
         }
     };
 
+    // Probe an initial block before printing any line so `-I` never prints
+    // lines from a binary file containing a mid-file NUL before exiting 1.
+    let mut probe = Vec::new();
+    let mut is_binary_file = false;
+    if opts.binary != BinaryMode::Text {
+        let mut buf = vec![0u8; BINARY_PROBE_BYTES];
+        let is_regular =
+            matches!(input, Input::File(ref f) if f.metadata().is_ok_and(|m| m.is_file()));
+        if is_regular {
+            let mut got = 0;
+            while got < buf.len() {
+                match input.read(&mut buf[got..]) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(Errno::EINTR) => {}
+                    Err(e) => {
+                        if !opts.no_messages {
+                            warn!("grep", "{}: {e}", display_name(path));
+                        }
+                        return FileResult {
+                            matched: false,
+                            error: true,
+                        };
+                    }
+                }
+            }
+            probe.extend_from_slice(&buf[..got]);
+        } else {
+            loop {
+                match input.read(&mut buf) {
+                    Ok(n) => {
+                        probe.extend_from_slice(&buf[..n]);
+                        break;
+                    }
+                    Err(Errno::EINTR) => {}
+                    Err(e) => {
+                        if !opts.no_messages {
+                            warn!("grep", "{}: {e}", display_name(path));
+                        }
+                        return FileResult {
+                            matched: false,
+                            error: true,
+                        };
+                    }
+                }
+            }
+        }
+        if probe.contains(&0) {
+            is_binary_file = true;
+            if opts.binary == BinaryMode::WithoutMatch {
+                return FileResult {
+                    matched: false,
+                    error: false,
+                };
+            }
+        }
+    }
+
+    let mut reader = BufReader::with_capacity(
+        BLOCK,
+        PrefixedReader {
+            prefix: probe,
+            pos: 0,
+            inner: input,
+        },
+    );
+
     let has_context = opts.before > 0 || opts.after > 0;
     let mut before_buf: VecDeque<(u64, u64, Vec<u8>)> = VecDeque::new();
     let mut after_remaining: usize = 0;
@@ -252,7 +450,6 @@ fn grep_file(
     let mut line_no: u64 = 0;
     let mut byte_off: u64 = 0;
     let mut match_count: u64 = 0;
-    let mut is_binary_file = false;
     let mut had_error = false;
 
     loop {
@@ -498,64 +695,117 @@ fn should_search_file(name: &str, opts: &GrepOpts) -> bool {
     true
 }
 
-fn collect_recursive(
-    root: &str,
+enum WalkItem {
+    Visit { path: String, is_cli_arg: bool },
+    LeaveDir((u32, u64)),
+}
+
+/// Stream recursive directory traversal iteratively with a work stack so `-q` and
+/// broken pipes stop immediately, tracking only active ancestor `(dev, ino)` pairs
+/// so non-cyclic DAG symlinks are all visited under `-R`.
+fn grep_recursive_stream(
+    roots: &[String],
+    matcher: &GrepMatcher,
     opts: &GrepOpts,
-    is_cli_arg: bool,
-    visited: &mut BTreeSet<(u32, u64)>,
-    out_files: &mut Vec<String>,
+    any_match: &mut bool,
     had_error: &mut bool,
-) {
-    let meta = if opts.deref_recursive || is_cli_arg {
-        fs::metadata(root)
-    } else {
-        fs::symlink_metadata(root)
-    };
-    let meta = match meta {
-        Ok(m) => m,
-        Err(e) => {
-            if !opts.no_messages {
-                warn!("grep", "{root}: {e}");
+    printed_any_global: &mut bool,
+) -> bool {
+    let mut stack: Vec<WalkItem> = Vec::with_capacity(roots.len());
+    for root in roots.iter().rev() {
+        stack.push(WalkItem::Visit {
+            path: root.clone(),
+            is_cli_arg: true,
+        });
+    }
+    let mut ancestors: BTreeSet<(u32, u64)> = BTreeSet::new();
+
+    while let Some(item) = stack.pop() {
+        let (path, is_cli_arg) = match item {
+            WalkItem::LeaveDir(key) => {
+                ancestors.remove(&key);
+                continue;
             }
-            *had_error = true;
-            return;
-        }
-    };
-    if meta.is_symlink() && !opts.deref_recursive && !is_cli_arg {
-        return;
-    }
-    if !meta.is_dir() {
-        let base = crate::util::base_name(root).unwrap_or(root);
-        if is_cli_arg || should_search_file(base, opts) {
-            out_files.push(String::from(root));
-        }
-        return;
-    }
-    if !is_cli_arg {
-        let base = crate::util::base_name(root).unwrap_or(root);
-        if opts.exclude_dirs.iter().any(|p| p.matches(base)) {
-            return;
-        }
-    }
-    let key = (meta.dev(), meta.ino());
-    if !visited.insert(key) {
-        return;
-    }
-    let mut entries = match list_dir("grep", root, had_error) {
-        Ok(e) => e,
-        Err(e) => {
-            if !opts.no_messages {
-                warn!("grep", "{root}: {e}");
+            WalkItem::Visit { path, is_cli_arg } => (path, is_cli_arg),
+        };
+        if path == "-" {
+            let res = grep_file(&path, matcher, opts, printed_any_global);
+            if res.matched {
+                *any_match = true;
+                if opts.quiet {
+                    return true;
+                }
             }
-            *had_error = true;
-            return;
+            if res.error {
+                *had_error = true;
+            }
+            continue;
         }
-    };
-    entries.sort();
-    for entry in entries {
-        let child = join(root, &entry);
-        collect_recursive(&child, opts, false, visited, out_files, had_error);
+        let meta = if opts.deref_recursive || is_cli_arg {
+            fs::metadata(&path)
+        } else {
+            fs::symlink_metadata(&path)
+        };
+        let meta = match meta {
+            Ok(m) => m,
+            Err(e) => {
+                if !opts.no_messages {
+                    warn!("grep", "{path}: {e}");
+                }
+                *had_error = true;
+                continue;
+            }
+        };
+        if meta.is_symlink() && !opts.deref_recursive && !is_cli_arg {
+            continue;
+        }
+        if !meta.is_dir() {
+            let base = crate::util::base_name(&path).unwrap_or(&path);
+            if is_cli_arg || should_search_file(base, opts) {
+                let res = grep_file(&path, matcher, opts, printed_any_global);
+                if res.matched {
+                    *any_match = true;
+                    if opts.quiet {
+                        return true;
+                    }
+                }
+                if res.error {
+                    *had_error = true;
+                }
+            }
+            continue;
+        }
+        if !is_cli_arg {
+            let base = crate::util::base_name(&path).unwrap_or(&path);
+            if opts.exclude_dirs.iter().any(|p| p.matches(base)) {
+                continue;
+            }
+        }
+        let key = (meta.dev(), meta.ino());
+        if !ancestors.insert(key) {
+            continue;
+        }
+        let mut entries = match list_dir("grep", &path, had_error) {
+            Ok(e) => e,
+            Err(e) => {
+                ancestors.remove(&key);
+                if !opts.no_messages {
+                    warn!("grep", "{path}: {e}");
+                }
+                *had_error = true;
+                continue;
+            }
+        };
+        entries.sort();
+        stack.push(WalkItem::LeaveDir(key));
+        for entry in entries.into_iter().rev() {
+            stack.push(WalkItem::Visit {
+                path: join(&path, &entry),
+                is_cli_arg: false,
+            });
+        }
     }
+    false
 }
 
 /// The `grep` command: print lines matching patterns.
@@ -742,7 +992,12 @@ pub fn grep(args: &[String]) -> i32 {
         return usage("grep", "missing pattern");
     };
 
-    let matcher = match Matcher::new(&patterns, syntax, m.flag("ignore-case")) {
+    let matcher = match GrepMatcher::new(
+        &patterns,
+        syntax,
+        m.flag("ignore-case"),
+        m.flag("word-regexp"),
+    ) {
         Ok(mat) => mat,
         Err(msg) => {
             warn!("grep", "{msg}");
@@ -864,22 +1119,18 @@ pub fn grep(args: &[String]) -> i32 {
     };
 
     let mut had_error = false;
-    let mut expanded_files = Vec::new();
+    let mut any_match = false;
+    let mut printed_any_global = false;
     if opts.recursive {
-        let mut visited = BTreeSet::new();
-        for target in &raw_targets {
-            if target == "-" {
-                expanded_files.push(target.clone());
-            } else {
-                collect_recursive(
-                    target,
-                    &opts,
-                    true,
-                    &mut visited,
-                    &mut expanded_files,
-                    &mut had_error,
-                );
-            }
+        if grep_recursive_stream(
+            &raw_targets,
+            &matcher,
+            &opts,
+            &mut any_match,
+            &mut had_error,
+            &mut printed_any_global,
+        ) {
+            return 0;
         }
     } else {
         for target in &raw_targets {
@@ -890,22 +1141,16 @@ pub fn grep(args: &[String]) -> i32 {
                 had_error = true;
                 continue;
             }
-            expanded_files.push(target.clone());
-        }
-    }
-
-    let mut any_match = false;
-    let mut printed_any_global = false;
-    for path in &expanded_files {
-        let res = grep_file(path, &matcher, &opts, &mut printed_any_global);
-        if res.matched {
-            any_match = true;
-            if opts.quiet {
-                return 0;
+            let res = grep_file(target, &matcher, &opts, &mut printed_any_global);
+            if res.matched {
+                any_match = true;
+                if opts.quiet {
+                    return 0;
+                }
             }
-        }
-        if res.error {
-            had_error = true;
+            if res.error {
+                had_error = true;
+            }
         }
     }
 
@@ -924,7 +1169,7 @@ mod tests {
 
     #[test]
     fn word_boundary_and_multiple_spans() {
-        let m = Matcher::new(&[String::from("cat")], Syntax::Fixed, false).unwrap();
+        let m = GrepMatcher::new(&[String::from("cat")], Syntax::Fixed, false, true).unwrap();
         assert!(!line_matches(&m, "concatenate", true, false));
         assert!(line_matches(&m, "the cat sat", true, false));
         assert!(line_matches(&m, "scatter cat!", true, false));
@@ -937,7 +1182,8 @@ mod tests {
 
     #[test]
     fn extended_regex_and_highlight() {
-        let m = Matcher::new(&[String::from("foo|bar")], Syntax::Extended, true).unwrap();
+        let m =
+            GrepMatcher::new(&[String::from("foo|bar")], Syntax::Extended, true, false).unwrap();
         let line = b"xxFOOyyBarzz";
         let hay = Hay::new(line);
         let spans = collect_match_spans(&m, line, &hay, false, false);

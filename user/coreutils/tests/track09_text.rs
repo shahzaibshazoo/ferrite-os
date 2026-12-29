@@ -1490,3 +1490,121 @@ fn review_batch1_tac_long_line_and_multibyte_boundary() {
     exp_before.extend_from_slice(&vec![b'x'; 65535]);
     assert_eq!(out_before.stdout, exp_before);
 }
+
+#[test]
+fn review_batch2_grep_word_alternation_and_binary_probe() {
+    // Finding #11: -Ew 'a|ab' on 'ab\n' must match 'ab', including with -o.
+    assert_matches_gnu("grep", &["-Ew", "a|ab"], Some(b"ab\n"), None);
+    assert_matches_gnu("grep", &["-Ewo", "a|ab"], Some(b"ab a ab\n"), None);
+    assert_matches_gnu("grep", &["-Gw", r"a\|ab"], Some(b"ab\n"), None);
+    assert_matches_gnu("grep", &["-Ew", "a-"], Some(b"a- b\na-b\n"), None);
+    assert_matches_gnu("grep", &["-Ewo", "a"], Some(b"a-a\n"), None);
+
+    // Finding #11: -I must probe initial block before printing any lines so a mid-file NUL
+    // never causes lines to be printed before exiting 1.
+    let tmp = TempDir::new("grep_bin_probe");
+    let f = tmp.write(
+        "midnul.bin",
+        b"hello line 1\nhello line 2\nmid\0nul\nhello line 3\n",
+    );
+    let out = run_ferrite("grep", &["-I", "hello", f.to_str().unwrap()], None, None);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "grep -I should exit 1 on binary file"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "grep -I must not print lines before mid-file NUL, got: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn review_batch2_grep_recursive_dag_symlinks_and_streaming_quiet() {
+    // Finding #12: under -R, non-cyclic DAG symlinks (link1 -> real, link2 -> real) must BOTH be visited,
+    // while cyclic symlinks (loop -> root) must terminate cleanly.
+    let tmp = TempDir::new("grep_dag");
+    let real = tmp.path("real");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("hit.txt"), b"needle_value\n").unwrap();
+
+    let scan = tmp.path("scan");
+    fs::create_dir_all(&scan).unwrap();
+    std::os::unix::fs::symlink(&real, scan.join("link1")).unwrap();
+    std::os::unix::fs::symlink(&real, scan.join("link2")).unwrap();
+    std::os::unix::fs::symlink(&scan, scan.join("cycle")).unwrap();
+
+    let out = run_ferrite(
+        "grep",
+        &["-R", "needle_value", scan.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("link1/hit.txt:needle_value"),
+        "missing link1 match: {text:?}"
+    );
+    assert!(
+        text.contains("link2/hit.txt:needle_value"),
+        "missing link2 match: {text:?}"
+    );
+
+    // Finding #12: -q with -r exits immediately once a match is found.
+    let out_q = run_ferrite(
+        "grep",
+        &["-Rq", "needle_value", scan.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(out_q.status.code(), Some(0));
+    assert!(out_q.stdout.is_empty());
+}
+
+#[test]
+fn review_batch2_sort_float_merge_version_and_uniq_du() {
+    // Finding #18: parse_general_float scans ASCII prefix byte-by-byte so "42\xff" parses as 42.
+    let out = run_ferrite("sort", &["-g"], Some(b"100\n42\xff\n5\n"), None);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.stdout, b"5\n42\xff\n100\n");
+
+    // Finding #18: sort -m -o streams through temp file (even when overwriting one of its inputs)
+    // and handles EPIPE cleanly.
+    let tmp = TempDir::new("sort_merge_o");
+    let f1 = tmp.write("m1.txt", b"a\nc\ne\n");
+    let f2 = tmp.write("m2.txt", b"b\nd\nf\n");
+    let out_m = run_ferrite(
+        "sort",
+        &[
+            "-m",
+            "-o",
+            f1.to_str().unwrap(),
+            f1.to_str().unwrap(),
+            f2.to_str().unwrap(),
+        ],
+        None,
+        None,
+    );
+    assert_eq!(out_m.status.code(), Some(0));
+    assert_eq!(fs::read(&f1).unwrap(), b"a\nb\nc\nd\ne\nf\n");
+
+    // Finding #20c: sort -V orders letters before '-' (GNU filevercmp).
+    assert_matches_gnu("sort", &["-V"], Some(b"a-1\naa\na1\na~1\na.1\n"), None);
+    assert_matches_gnu(
+        "sort",
+        &["-V"],
+        Some(b"v1.0-alpha\nv1.0\nv1.0a\nv1.0~rc1\nv1.0.1\n"),
+        None,
+    );
+
+    // Finding #20b: uniq -D -u conflict handling matches GNU uniq.
+    assert_matches_gnu("uniq", &["-D", "-u"], Some(b"a\na\na\nb\nc\nc\nd\n"), None);
+    assert_matches_gnu(
+        "uniq",
+        &["--all-repeated=separate", "-u"],
+        Some(b"a\na\nb\nc\nc\nd\n"),
+        None,
+    );
+}
