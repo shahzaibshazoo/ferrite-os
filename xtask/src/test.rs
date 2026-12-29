@@ -409,6 +409,8 @@ pub fn run_login_sequence(
         });
     }
 
+    let rem = remaining_budget(deadline, "login")?;
+    let _ = session.wait_for_any(&["$ ", "# "], rem.min(Duration::from_secs(5)));
     session.send_line("pwd && echo FERRITE''_PWD_OK")?;
     let rem = remaining_budget(deadline, "login")?;
     let (idx, captured) = session.wait_for_any(&["FERRITE_PWD_OK", "kernel panic"], rem)?;
@@ -419,7 +421,8 @@ pub fn run_login_sequence(
         });
     }
     let saw_abs_path = captured.lines().any(|line| {
-        let trimmed = line.trim();
+        let cleaned = strip_ansi_escapes(line);
+        let trimmed = cleaned.trim();
         trimmed.starts_with('/') && !trimmed.contains("pwd") && !trimmed.contains("$ ")
     });
     if !saw_abs_path {
@@ -432,6 +435,8 @@ pub fn run_login_sequence(
         });
     }
 
+    let rem = remaining_budget(deadline, "login")?;
+    let _ = session.wait_for_any(&["$ ", "# "], rem.min(Duration::from_secs(5)));
     session.send_line("id")?;
     let rem = remaining_budget(deadline, "login")?;
     let (idx, _) = session.wait_for_any(&["uid=", "kernel panic"], rem)?;
@@ -512,9 +517,9 @@ where
         run_boot_check(&mut session, rem)?;
         authenticate_serial(&mut session, creds, deadline)?;
 
-        session.send_line(&format!("echo '{marker_token}' > {persist_path}"))?;
-        session.send_line("sync")?;
-        session.send_line("echo FERRITE''_PERSIST_WRITTEN")?;
+        session.send_line(&format!(
+            "echo '{marker_token}' > {persist_path} && sync && echo FERRITE''_PERSIST_WRITTEN"
+        ))?;
 
         let rem = remaining_budget(deadline, "persist")?;
         let (idx, _) = session.wait_for_any(
@@ -534,6 +539,9 @@ where
             });
         }
 
+        if let Ok(rem) = remaining_budget(deadline, "persist") {
+            let _ = session.wait_for_any(&["$ ", "# "], rem.min(Duration::from_secs(5)));
+        }
         let _ = session.send_line("poweroff");
         let shutdown_budget = remaining_budget(deadline, "persist")?.min(Duration::from_secs(10));
         if session.wait_exit(shutdown_budget).is_err() {
@@ -1604,6 +1612,55 @@ pub fn run(paths: &WorkspacePaths, args: &[String]) -> Result<(), XtaskError> {
     execute(paths, &opts)
 }
 
+/// Strips ANSI CSI, OSC, and simple 2-byte ESC sequences while preserving UTF-8 boundaries.
+pub fn strip_ansi_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    let mut j = i + 2;
+                    while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    i = if j < bytes.len() { j + 1 } else { bytes.len() };
+                }
+                b']' => {
+                    let mut j = i + 2;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                }
+                b if b.is_ascii() => {
+                    i += 2;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2156,5 +2213,18 @@ mod tests {
         assert_eq!(resolved, existing_key);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_ansi_escapes_handles_shell_csi_osc_and_utf8() {
+        assert_eq!(
+            strip_ansi_escapes("\x1b[?2004l\x1b[?25h/home/testuser\r"),
+            "/home/testuser\r"
+        );
+        assert_eq!(
+            strip_ansi_escapes("\x1b]0;ferrite\x07\x1b[32m/root\x1b[0m"),
+            "/root"
+        );
+        assert_eq!(strip_ansi_escapes("\x1bé/home"), "é/home");
     }
 }

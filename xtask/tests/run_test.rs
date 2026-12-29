@@ -137,7 +137,7 @@ fn mock_guest_helper() {
                 } else if trimmed == "echo FERRITE''_PERSIST_WRITTEN" {
                     let _ = writeln!(out, "FERRITE_PERSIST_WRITTEN");
                 } else if trimmed == "pwd && echo FERRITE''_PWD_OK" {
-                    let _ = writeln!(out, "/home/{user}");
+                    let _ = writeln!(out, "\x1b[?2004l\x1b[?25h/home/{user}");
                     let _ = writeln!(out, "FERRITE_PWD_OK");
                 } else if trimmed == "pwd" {
                     let _ = writeln!(out, "/home/{user}");
@@ -147,10 +147,13 @@ fn mock_guest_helper() {
                         "uid=1000({user}) gid=1000({user}) groups=1000({user}),10(admin)"
                     );
                 } else if let Some(rest) = trimmed.strip_prefix("echo '")
-                    && let Some((payload, _target)) = rest.split_once("' > ")
+                    && let Some((payload, tail)) = rest.split_once("' > ")
                 {
                     if let Some(ref sf) = state_path {
                         let _ = fs::write(sf, format!("{payload}\n"));
+                    }
+                    if tail.contains("echo FERRITE''_PERSIST_WRITTEN") {
+                        let _ = writeln!(out, "FERRITE_PERSIST_WRITTEN");
                     }
                 } else if trimmed == "sync" {
                     // Flushed to host temp file on write.
