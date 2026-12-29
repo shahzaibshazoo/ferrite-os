@@ -6,6 +6,8 @@ publish = false
 description = "Terminal window"
 
 [dependencies]
+fe-abi = { workspace = true }
+fe-display = { workspace = true }
 fe-util = { workspace = true }
 fe-ulib = { workspace = true }
 fe-ui = { workspace = true }
