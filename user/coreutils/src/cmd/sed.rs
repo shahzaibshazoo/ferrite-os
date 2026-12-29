@@ -2,10 +2,11 @@
 
 use alloc::collections::BTreeMap;
 
-use fe_ulib::fs::{self, File};
+use fe_ulib::fs::{self, File, OpenOptions};
 use fe_ulib::io::BufWriter;
 use fe_ulib::prelude::*;
 use fe_ulib::process::id as pid;
+use fe_ulib::{Errno, rand};
 use fe_util::args::Command;
 use fe_util::regex::Regex;
 
@@ -57,7 +58,10 @@ enum Action {
     Append(Vec<u8>),
     Insert(Vec<u8>),
     Change(Vec<u8>),
-    Transliterate { src: Vec<char>, dst: Vec<char> },
+    Transliterate {
+        src: Vec<char>,
+        dst: Vec<char>,
+    },
     Quit(i32),
     QuitSilent(i32),
     LineNumber,
@@ -76,7 +80,8 @@ enum Action {
     WriteFile(String),
     List,
     Zap,
-    Block(Vec<Cmd>),
+    /// Jumps past the end of a `{ ... }` block when its address does not match.
+    SkipBlock(usize),
 }
 
 #[derive(Clone)]
@@ -198,23 +203,30 @@ impl<'a> Parser<'a> {
                     return Err(String::from("unterminated regex"));
                 };
                 if next == delim {
-                    // Escape becomes literal delimiter unless regex special.
-                    if matches!(
-                        delim,
-                        '.' | '*'
-                            | '['
-                            | ']'
-                            | '^'
-                            | '$'
-                            | '\\'
-                            | '('
-                            | ')'
-                            | '{'
-                            | '}'
-                            | '|'
-                            | '+'
-                            | '?'
-                    ) {
+                    // Escape becomes literal delimiter unless regex special in active syntax.
+                    let is_special = match self.syntax {
+                        Syntax::Basic => {
+                            matches!(delim, '.' | '*' | '[' | ']' | '^' | '$' | '\\')
+                        }
+                        Syntax::Extended => matches!(
+                            delim,
+                            '.' | '*'
+                                | '['
+                                | ']'
+                                | '^'
+                                | '$'
+                                | '\\'
+                                | '('
+                                | ')'
+                                | '{'
+                                | '}'
+                                | '|'
+                                | '+'
+                                | '?'
+                        ),
+                        Syntax::Fixed => false,
+                    };
+                    if is_special {
                         pat.push('\\');
                     }
                     pat.push(delim);
@@ -505,6 +517,11 @@ impl<'a> Parser<'a> {
 
     fn parse_list(&mut self, inside_block: bool) -> Result<Vec<Cmd>, String> {
         let mut cmds = Vec::new();
+        self.parse_into(&mut cmds, inside_block)?;
+        Ok(cmds)
+    }
+
+    fn parse_into(&mut self, cmds: &mut Vec<Cmd>, inside_block: bool) -> Result<(), String> {
         loop {
             self.skip_ws_and_seps();
             match self.peek() {
@@ -512,12 +529,12 @@ impl<'a> Parser<'a> {
                     if inside_block {
                         return Err(String::from("unmatched {"));
                     }
-                    return Ok(cmds);
+                    return Ok(());
                 }
                 Some('}') => {
                     if inside_block {
                         self.pos += 1;
-                        return Ok(cmds);
+                        return Ok(());
                     }
                     return Err(String::from("unexpected }"));
                 }
@@ -567,6 +584,22 @@ impl<'a> Parser<'a> {
             let Some(ch) = self.bump() else {
                 return Err(String::from("missing command"));
             };
+
+            if ch == '{' {
+                let range_id = self.next_range_id;
+                self.next_range_id += 1;
+                let block_idx = cmds.len();
+                cmds.push(Cmd {
+                    range,
+                    negated,
+                    action: Action::SkipBlock(0),
+                    range_id,
+                });
+                self.parse_into(cmds, true)?;
+                let end_idx = cmds.len();
+                cmds[block_idx].action = Action::SkipBlock(end_idx);
+                continue;
+            }
 
             let action = match ch {
                 's' => Action::Subst(self.parse_subst()?),
@@ -640,7 +673,6 @@ impl<'a> Parser<'a> {
                 }
                 'l' => Action::List,
                 'z' => Action::Zap,
-                '{' => Action::Block(self.parse_list(true)?),
                 other => return Err(format!("unknown command: '{other}'")),
             };
 
@@ -659,11 +691,13 @@ impl<'a> Parser<'a> {
 #[derive(Clone, Copy)]
 struct RangeState {
     active: bool,
+    entered: bool,
     end_line: Option<u64>,
 }
 
 enum Flow {
     Continue,
+    EndCycle,
     NextCycle,
     RestartWithPattern,
     Quit(i32),
@@ -787,6 +821,7 @@ impl SedVm {
             ranges: vec![
                 RangeState {
                     active: false,
+                    entered: false,
                     end_line: None,
                 };
                 num_ranges
@@ -803,6 +838,7 @@ impl SedVm {
         self.append_queue.clear();
         for r in &mut self.ranges {
             r.active = false;
+            r.entered = false;
             r.end_line = None;
         }
     }
@@ -846,12 +882,13 @@ impl SedVm {
                 let state = self.ranges[cmd.range_id];
                 if !state.active {
                     let start_hit = match a1 {
-                        Address::Line(0) => true,
+                        Address::Line(0) => !state.entered,
                         _ => self.eval_address(a1)?,
                     };
                     if !start_hit {
                         (false, false)
                     } else {
+                        self.ranges[cmd.range_id].entered = true;
                         let immediate_end = match end {
                             AddrEnd::Addr(Address::Line(n)) => self.line_no >= *n,
                             AddrEnd::Relative(0) => true,
@@ -1025,7 +1062,11 @@ impl SedVm {
             let cmd = &cmds[idx];
             let (selected, ended_range) = self.eval_range(cmd)?;
             if !selected {
-                idx += 1;
+                if let Action::SkipBlock(end_idx) = cmd.action {
+                    idx = end_idx;
+                } else {
+                    idx += 1;
+                }
                 continue;
             }
             let flow = match &cmd.action {
@@ -1086,16 +1127,43 @@ impl SedVm {
                     Flow::NextCycle
                 }
                 Action::Transliterate { src, dst } => {
-                    let text = String::from_utf8_lossy(&self.pattern);
-                    let mut mapped = String::with_capacity(text.len());
-                    for c in text.chars() {
-                        if let Some(p) = src.iter().position(|&sc| sc == c) {
-                            mapped.push(dst[p]);
-                        } else {
-                            mapped.push(c);
+                    let mut mapped = Vec::with_capacity(self.pattern.len());
+                    let mut rest = self.pattern.as_slice();
+                    let mut utf8_buf = [0u8; 4];
+                    while !rest.is_empty() {
+                        match core::str::from_utf8(rest) {
+                            Ok(valid) => {
+                                for c in valid.chars() {
+                                    let out_c =
+                                        src.iter().position(|&sc| sc == c).map_or(c, |p| dst[p]);
+                                    mapped.extend_from_slice(
+                                        out_c.encode_utf8(&mut utf8_buf).as_bytes(),
+                                    );
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                let valid_len = err.valid_up_to();
+                                if valid_len > 0 {
+                                    let valid =
+                                        core::str::from_utf8(&rest[..valid_len]).unwrap_or("");
+                                    for c in valid.chars() {
+                                        let out_c = src
+                                            .iter()
+                                            .position(|&sc| sc == c)
+                                            .map_or(c, |p| dst[p]);
+                                        mapped.extend_from_slice(
+                                            out_c.encode_utf8(&mut utf8_buf).as_bytes(),
+                                        );
+                                    }
+                                }
+                                let err_len = err.error_len().unwrap_or(rest.len() - valid_len);
+                                mapped.extend_from_slice(&rest[valid_len..valid_len + err_len]);
+                                rest = &rest[valid_len + err_len..];
+                            }
                         }
                     }
-                    self.pattern = mapped.into_bytes();
+                    self.pattern = mapped;
                     Flow::Continue
                 }
                 Action::Quit(code) => {
@@ -1167,13 +1235,13 @@ impl SedVm {
                     Flow::Continue
                 }
                 Action::Label(_) => Flow::Continue,
-                Action::Branch(None) => return Ok(Flow::Continue),
+                Action::Branch(None) => Flow::EndCycle,
                 Action::Branch(Some(lbl)) => Flow::Jump(lbl.clone()),
                 Action::TestBranch(target) => {
                     if self.substituted {
                         self.substituted = false;
                         match target {
-                            None => return Ok(Flow::Continue),
+                            None => Flow::EndCycle,
                             Some(lbl) => Flow::Jump(lbl.clone()),
                         }
                     } else {
@@ -1183,7 +1251,7 @@ impl SedVm {
                 Action::TestNotBranch(target) => {
                     if !self.substituted {
                         match target {
-                            None => return Ok(Flow::Continue),
+                            None => Flow::EndCycle,
                             Some(lbl) => Flow::Jump(lbl.clone()),
                         }
                     } else {
@@ -1230,7 +1298,7 @@ impl SedVm {
                     self.pattern.clear();
                     Flow::Continue
                 }
-                Action::Block(inner) => self.run_block(inner, stream, out, steps)?,
+                Action::SkipBlock(_) => Flow::Continue,
             };
 
             match flow {
@@ -1266,7 +1334,7 @@ impl SedVm {
             loop {
                 let flow = self.run_block(cmds, stream, out, &mut steps)?;
                 match flow {
-                    Flow::Continue => {
+                    Flow::Continue | Flow::EndCycle => {
                         if !self.quiet {
                             self.emit_pattern(out).map_err(|e| format!("{e}"))?;
                         }
@@ -1294,6 +1362,30 @@ impl SedVm {
 fn find_label_in(cmds: &[Cmd], label: &str) -> Option<usize> {
     cmds.iter()
         .position(|c| matches!(&c.action, Action::Label(l) if l == label))
+}
+
+fn create_inplace_temp(dir: &str, my_pid: u32, idx: usize) -> fe_ulib::Result<(String, File)> {
+    let mut last_err = None;
+    for attempt in 0..64u32 {
+        let r = rand::u64();
+        let tmp_path = join(dir, &format!(".sed.{my_pid}.{idx}.{r:016x}.{attempt}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+        {
+            Ok(f) => return Ok((tmp_path, f)),
+            Err(e) => {
+                let is_exists = e == Errno::EEXIST;
+                last_err = Some(e);
+                if !is_exists {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or(Errno::EEXIST))
 }
 
 /// The `sed` command: stream editor for filtering and transforming text.
@@ -1419,11 +1511,10 @@ pub fn sed(args: &[String]) -> i32 {
                 }
             };
             let dir = dir_name(path);
-            let tmp_path = join(dir, &format!(".sed.{my_pid}.{idx}.tmp"));
-            let tmp_file = match File::create(&tmp_path) {
-                Ok(f) => f,
+            let (tmp_path, tmp_file) = match create_inplace_temp(dir, my_pid, idx) {
+                Ok(pair) => pair,
                 Err(e) => {
-                    warn!("sed", "couldn't open temporary file {tmp_path}: {e}");
+                    warn!("sed", "couldn't open temporary file in {dir}: {e}");
                     had_error = true;
                     continue;
                 }
@@ -1435,11 +1526,14 @@ pub fn sed(args: &[String]) -> i32 {
             let flush_res = writer.flush();
             drop(writer);
 
-            if let Err(msg) = run_res {
-                let _ = fs::remove_file(&tmp_path);
-                warn!("sed", "{msg}");
-                return 1;
-            }
+            let quit_code = match run_res {
+                Ok(code) => code,
+                Err(msg) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    warn!("sed", "{msg}");
+                    return 1;
+                }
+            };
             if let Err(e) = flush_res {
                 let _ = fs::remove_file(&tmp_path);
                 warn!("sed", "write error: {e}");
@@ -1451,6 +1545,7 @@ pub fn sed(args: &[String]) -> i32 {
                 continue;
             }
             let _ = fs::set_permissions(&tmp_path, meta.permissions());
+            let mut backed_up: Option<String> = None;
             if !backup_suffix.is_empty() {
                 let bak = format!("{path}{backup_suffix}");
                 if let Err(e) = fs::rename(path, &bak) {
@@ -1459,11 +1554,19 @@ pub fn sed(args: &[String]) -> i32 {
                     had_error = true;
                     continue;
                 }
+                backed_up = Some(bak);
             }
             if let Err(e) = fs::rename(&tmp_path, path) {
                 let _ = fs::remove_file(&tmp_path);
+                if let Some(bak) = backed_up {
+                    let _ = fs::rename(&bak, path);
+                }
                 warn!("sed", "cannot rename {tmp_path} to {path}: {e}");
                 had_error = true;
+                continue;
+            }
+            if let Some(code) = quit_code {
+                return code;
             }
         }
         return i32::from(had_error);
@@ -1554,7 +1657,7 @@ mod tests {
                 .run_block(&cmds, &mut dummy, &mut out, &mut steps)
                 .unwrap()
             {
-                Flow::Continue => {
+                Flow::Continue | Flow::EndCycle => {
                     if !vm.quiet {
                         vm.emit_pattern(&mut out).unwrap();
                     }

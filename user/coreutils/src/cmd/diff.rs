@@ -394,16 +394,15 @@ fn format_range_normal(start: usize, count: usize) -> String {
     }
 }
 
-fn render_unified(
+fn collect_hunks(
     old: &[DiffLine],
     new: &[DiffLine],
     changes: &[Change],
-    label1: &str,
-    label2: &str,
     context: usize,
-    color: bool,
-) -> Vec<u8> {
-    // Group non-equal changes into hunks separated by more than 2 * context equal lines.
+    ignore_blank_lines: bool,
+) -> Vec<(usize, usize)> {
+    // Group non-equal changes into hunks separated by more than 2 * context equal lines,
+    // suppressing a hunk under `-B` only when every change in that hunk is blank-only.
     let mut hunks: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < changes.len() {
@@ -424,8 +423,48 @@ fn render_unified(
             }
             i += 1;
         }
-        hunks.push((start, end));
+        let suppress = ignore_blank_lines
+            && changes[start..=end]
+                .iter()
+                .filter(|c| c.tag != Tag::Equal)
+                .all(|c| change_is_blank_only(c, old, new));
+        if !suppress {
+            hunks.push((start, end));
+        }
     }
+    hunks
+}
+
+fn hunk_context_bounds(
+    changes: &[Change],
+    h_start: usize,
+    h_end: usize,
+    context: usize,
+) -> (usize, usize) {
+    let prev_eq = if h_start > 0 && changes[h_start - 1].tag == Tag::Equal {
+        changes[h_start - 1].old.len()
+    } else {
+        0
+    };
+    let next_eq = if h_end + 1 < changes.len() && changes[h_end + 1].tag == Tag::Equal {
+        changes[h_end + 1].old.len()
+    } else {
+        0
+    };
+    (prev_eq.min(context), next_eq.min(context))
+}
+
+fn render_unified(
+    old: &[DiffLine],
+    new: &[DiffLine],
+    changes: &[Change],
+    label1: &str,
+    label2: &str,
+    context: usize,
+    opts: DiffOpts,
+) -> Vec<u8> {
+    let color = opts.color;
+    let hunks = collect_hunks(old, new, changes, context, opts.ignore_blank_lines);
     if hunks.is_empty() {
         return Vec::new();
     }
@@ -438,7 +477,7 @@ fn render_unified(
         let mut ops: Vec<(u8, &DiffLine)> = Vec::new();
         let lead_old = changes[h_start].old.start;
         let lead_new = changes[h_start].new.start;
-        let lead_ctx = lead_old.min(lead_new).min(context);
+        let (lead_ctx, tail_ctx) = hunk_context_bounds(changes, h_start, h_end, context);
         let old_start = lead_old - lead_ctx;
         let new_start = lead_new - lead_ctx;
         for line in &old[old_start..lead_old] {
@@ -465,9 +504,6 @@ fn render_unified(
         }
         let tail_old = changes[h_end].old.end;
         let tail_new = changes[h_end].new.end;
-        let tail_ctx = (old.len() - tail_old)
-            .min(new.len() - tail_new)
-            .min(context);
         for line in &old[tail_old..tail_old + tail_ctx] {
             ops.push((b' ', line));
         }
@@ -503,6 +539,15 @@ fn render_unified(
     out
 }
 
+fn emit_context_line(out: &mut Vec<u8>, prefix: &[u8], line: &DiffLine) {
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(&line.raw);
+    out.push(b'\n');
+    if !line.has_nl {
+        out.extend_from_slice(b"\\ No newline at end of file\n");
+    }
+}
+
 fn render_context(
     old: &[DiffLine],
     new: &[DiffLine],
@@ -510,29 +555,9 @@ fn render_context(
     label1: &str,
     label2: &str,
     context: usize,
+    ignore_blank_lines: bool,
 ) -> Vec<u8> {
-    let mut hunks: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < changes.len() {
-        if changes[i].tag == Tag::Equal {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut end = i;
-        i += 1;
-        while i < changes.len() {
-            if changes[i].tag == Tag::Equal {
-                if changes[i].old.len() > context.saturating_mul(2) {
-                    break;
-                }
-            } else {
-                end = i;
-            }
-            i += 1;
-        }
-        hunks.push((start, end));
-    }
+    let hunks = collect_hunks(old, new, changes, context, ignore_blank_lines);
     if hunks.is_empty() {
         return Vec::new();
     }
@@ -543,14 +568,11 @@ fn render_context(
         out.extend_from_slice(b"***************\n");
         let lead_old = changes[h_start].old.start;
         let lead_new = changes[h_start].new.start;
-        let lead_ctx = lead_old.min(lead_new).min(context);
+        let (lead_ctx, tail_ctx) = hunk_context_bounds(changes, h_start, h_end, context);
         let old_start = lead_old - lead_ctx;
         let new_start = lead_new - lead_ctx;
         let tail_old = changes[h_end].old.end;
         let tail_new = changes[h_end].new.end;
-        let tail_ctx = (old.len() - tail_old)
-            .min(new.len() - tail_new)
-            .min(context);
         let old_end = tail_old + tail_ctx;
         let new_end = tail_new + tail_ctx;
 
@@ -565,27 +587,21 @@ fn render_context(
             .any(|c| c.tag == Tag::Delete);
         if has_del {
             for line in &old[old_start..lead_old] {
-                out.extend_from_slice(b"  ");
-                out.extend_from_slice(&line.raw);
-                out.push(b'\n');
+                emit_context_line(&mut out, b"  ", line);
             }
             let mut j = h_start;
             while j <= h_end {
                 match changes[j].tag {
                     Tag::Equal => {
                         for idx in changes[j].old.clone() {
-                            out.extend_from_slice(b"  ");
-                            out.extend_from_slice(&old[idx].raw);
-                            out.push(b'\n');
+                            emit_context_line(&mut out, b"  ", &old[idx]);
                         }
                     }
                     Tag::Delete => {
                         let is_change = j < h_end && changes[j + 1].tag == Tag::Insert;
                         let prefix = if is_change { b"! " } else { b"- " };
                         for idx in changes[j].old.clone() {
-                            out.extend_from_slice(prefix);
-                            out.extend_from_slice(&old[idx].raw);
-                            out.push(b'\n');
+                            emit_context_line(&mut out, prefix, &old[idx]);
                         }
                     }
                     Tag::Insert => {}
@@ -593,9 +609,7 @@ fn render_context(
                 j += 1;
             }
             for line in &old[tail_old..old_end] {
-                out.extend_from_slice(b"  ");
-                out.extend_from_slice(&line.raw);
-                out.push(b'\n');
+                emit_context_line(&mut out, b"  ", line);
             }
         }
 
@@ -610,27 +624,21 @@ fn render_context(
             .any(|c| c.tag == Tag::Insert);
         if has_ins {
             for line in &new[new_start..lead_new] {
-                out.extend_from_slice(b"  ");
-                out.extend_from_slice(&line.raw);
-                out.push(b'\n');
+                emit_context_line(&mut out, b"  ", line);
             }
             let mut j = h_start;
             while j <= h_end {
                 match changes[j].tag {
                     Tag::Equal => {
                         for idx in changes[j].new.clone() {
-                            out.extend_from_slice(b"  ");
-                            out.extend_from_slice(&new[idx].raw);
-                            out.push(b'\n');
+                            emit_context_line(&mut out, b"  ", &new[idx]);
                         }
                     }
                     Tag::Insert => {
                         let is_change = j > h_start && changes[j - 1].tag == Tag::Delete;
                         let prefix = if is_change { b"! " } else { b"+ " };
                         for idx in changes[j].new.clone() {
-                            out.extend_from_slice(prefix);
-                            out.extend_from_slice(&new[idx].raw);
-                            out.push(b'\n');
+                            emit_context_line(&mut out, prefix, &new[idx]);
                         }
                     }
                     Tag::Delete => {}
@@ -638,16 +646,20 @@ fn render_context(
                 j += 1;
             }
             for line in &new[tail_new..new_end] {
-                out.extend_from_slice(b"  ");
-                out.extend_from_slice(&line.raw);
-                out.push(b'\n');
+                emit_context_line(&mut out, b"  ", line);
             }
         }
     }
     out
 }
 
-fn render_normal(old: &[DiffLine], new: &[DiffLine], changes: &[Change], color: bool) -> Vec<u8> {
+fn render_normal(
+    old: &[DiffLine],
+    new: &[DiffLine],
+    changes: &[Change],
+    color: bool,
+    ignore_blank_lines: bool,
+) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < changes.len() {
@@ -659,6 +671,13 @@ fn render_normal(old: &[DiffLine], new: &[DiffLine], changes: &[Change], color: 
                 let del = &changes[i];
                 if i + 1 < changes.len() && changes[i + 1].tag == Tag::Insert {
                     let ins = &changes[i + 1];
+                    if ignore_blank_lines
+                        && change_is_blank_only(del, old, new)
+                        && change_is_blank_only(ins, old, new)
+                    {
+                        i += 2;
+                        continue;
+                    }
                     let hdr = format!(
                         "{}c{}\n",
                         format_range_normal(del.old.start, del.old.len()),
@@ -680,6 +699,10 @@ fn render_normal(old: &[DiffLine], new: &[DiffLine], changes: &[Change], color: 
                     }
                     i += 2;
                 } else {
+                    if ignore_blank_lines && change_is_blank_only(del, old, new) {
+                        i += 1;
+                        continue;
+                    }
                     let hdr = format!(
                         "{}d{}\n",
                         format_range_normal(del.old.start, del.old.len()),
@@ -697,6 +720,10 @@ fn render_normal(old: &[DiffLine], new: &[DiffLine], changes: &[Change], color: 
             }
             Tag::Insert => {
                 let ins = &changes[i];
+                if ignore_blank_lines && change_is_blank_only(ins, old, new) {
+                    i += 1;
+                    continue;
+                }
                 let hdr = format!(
                     "{}a{}\n",
                     ins.old.start,
@@ -738,42 +765,43 @@ fn diff_bytes(
     let new_keys: Vec<&[u8]> = new.iter().map(|l| l.key.as_slice()).collect();
     let mut changes = myers_diff(&old_keys, &new_keys);
 
-    // If the two files differ only in whether the final line has a newline, mark that line changed.
-    if changes.iter().all(|c| c.tag == Tag::Equal)
-        && !old.is_empty()
-        && old.len() == new.len()
-        && old[old.len() - 1].has_nl != new[new.len() - 1].has_nl
+    // Whenever the final chunk is Equal and the last lines differ in trailing newline,
+    // split the final line out into Delete + Insert so the mismatch is reported.
+    if changes
+        .last()
+        .is_some_and(|c| c.tag == Tag::Equal && !c.old.is_empty())
+        && old
+            .last()
+            .zip(new.last())
+            .is_some_and(|(o, n)| o.has_nl != n.has_nl)
+        && let Some(last_eq) = changes.pop()
     {
-        let last = old.len() - 1;
-        changes.clear();
-        if last > 0 {
+        let o_start = last_eq.old.start;
+        let o_end = last_eq.old.end;
+        let n_start = last_eq.new.start;
+        let n_end = last_eq.new.end;
+        if o_end - o_start > 1 {
             changes.push(Change {
                 tag: Tag::Equal,
-                old: 0..last,
-                new: 0..last,
+                old: o_start..(o_end - 1),
+                new: n_start..(n_end - 1),
             });
         }
         changes.push(Change {
             tag: Tag::Delete,
-            old: last..last + 1,
-            new: last..last,
+            old: (o_end - 1)..o_end,
+            new: (n_end - 1)..(n_end - 1),
         });
         changes.push(Change {
             tag: Tag::Insert,
-            old: last + 1..last + 1,
-            new: last..last + 1,
+            old: o_end..o_end,
+            new: (n_end - 1)..n_end,
         });
     }
 
-    if opts.ignore_blank_lines {
-        for c in &mut changes {
-            if c.tag != Tag::Equal && change_is_blank_only(c, &old, &new) {
-                c.tag = Tag::Equal;
-            }
-        }
-    }
-
-    let has_diff = changes.iter().any(|c| c.tag != Tag::Equal);
+    let has_diff = changes.iter().any(|c| {
+        c.tag != Tag::Equal && !(opts.ignore_blank_lines && change_is_blank_only(c, &old, &new))
+    });
     if !has_diff {
         return (false, Vec::new());
     }
@@ -782,16 +810,31 @@ fn diff_bytes(
         return (true, msg.into_bytes());
     }
     let out = match opts.format {
-        DiffFormat::Unified(ctx) => {
-            render_unified(&old, &new, &changes, label1, label2, ctx, opts.color)
+        DiffFormat::Unified(ctx) => render_unified(&old, &new, &changes, label1, label2, ctx, opts),
+        DiffFormat::Context(ctx) => render_context(
+            &old,
+            &new,
+            &changes,
+            label1,
+            label2,
+            ctx,
+            opts.ignore_blank_lines,
+        ),
+        DiffFormat::Normal => {
+            render_normal(&old, &new, &changes, opts.color, opts.ignore_blank_lines)
         }
-        DiffFormat::Context(ctx) => render_context(&old, &new, &changes, label1, label2, ctx),
-        DiffFormat::Normal => render_normal(&old, &new, &changes, opts.color),
     };
     (true, out)
 }
 
 fn diff_files_pair(path1: &str, path2: &str, label1: &str, label2: &str, opts: DiffOpts) -> i32 {
+    if path1 == "-" && path2 == "-" {
+        if opts.report_identical {
+            let msg = format!("Files {label1} and {label2} are identical\n");
+            put(msg.as_bytes());
+        }
+        return 0;
+    }
     let data1 = match read_all(path1) {
         Ok(d) => d,
         Err(e) => {
@@ -819,11 +862,117 @@ fn diff_files_pair(path1: &str, path2: &str, label1: &str, label2: &str, opts: D
     }
 }
 
-fn diff_dirs(dir1: &str, dir2: &str, opts: DiffOpts) -> i32 {
+fn dir_id(path: &str) -> Option<(u32, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+fn diff_one_sided_dir(
+    present_dir: &str,
+    absent_dir: &str,
+    present_is_left: bool,
+    opts: DiffOpts,
+    ancestors: &mut BTreeSet<(u32, u64)>,
+) -> i32 {
+    let id = dir_id(present_dir);
+    if let Some(key) = id {
+        if ancestors.contains(&key) {
+            warn!("diff", "{present_dir}: recursive directory loop");
+            return 2;
+        }
+        ancestors.insert(key);
+    }
+
+    let mut failed = false;
+    let list = match list_dir("diff", present_dir, &mut failed) {
+        Ok(l) => l,
+        Err(e) => {
+            if let Some(key) = id {
+                ancestors.remove(&key);
+            }
+            warn!("diff", "{present_dir}: {e}");
+            return 2;
+        }
+    };
+    let sorted: BTreeSet<String> = list.into_iter().collect();
+    let mut status = i32::from(failed) * 2;
+    for name in sorted {
+        let p_present = join(present_dir, &name);
+        let p_absent = join(absent_dir, &name);
+        match fs::metadata(&p_present) {
+            Ok(meta) if meta.is_dir() => {
+                let rc =
+                    diff_one_sided_dir(&p_present, &p_absent, present_is_left, opts, ancestors);
+                status = status.max(rc);
+            }
+            Ok(meta) if meta.is_file() => match read_all(&p_present) {
+                Ok(data) => {
+                    let (differ, out) = if present_is_left {
+                        diff_bytes(&data, b"", &p_present, &p_absent, opts)
+                    } else {
+                        diff_bytes(b"", &data, &p_absent, &p_present, opts)
+                    };
+                    if differ {
+                        put(&out);
+                        status = status.max(1);
+                    }
+                }
+                Err(e) => {
+                    warn!("diff", "{p_present}: {e}");
+                    status = 2;
+                }
+            },
+            Ok(_) => {}
+            Err(e) => {
+                warn!("diff", "{p_present}: {e}");
+                status = 2;
+            }
+        }
+    }
+
+    if let Some(key) = id {
+        ancestors.remove(&key);
+    }
+    status
+}
+
+fn diff_dirs(
+    dir1: &str,
+    dir2: &str,
+    opts: DiffOpts,
+    ancestors1: &mut BTreeSet<(u32, u64)>,
+    ancestors2: &mut BTreeSet<(u32, u64)>,
+) -> i32 {
+    let id1 = dir_id(dir1);
+    let id2 = dir_id(dir2);
+    if let Some(k1) = id1
+        && ancestors1.contains(&k1)
+    {
+        warn!("diff", "{dir1}: recursive directory loop");
+        return 2;
+    }
+    if let Some(k2) = id2
+        && ancestors2.contains(&k2)
+    {
+        warn!("diff", "{dir2}: recursive directory loop");
+        return 2;
+    }
+    if let Some(k1) = id1 {
+        ancestors1.insert(k1);
+    }
+    if let Some(k2) = id2 {
+        ancestors2.insert(k2);
+    }
+
     let mut failed = false;
     let list1 = match list_dir("diff", dir1, &mut failed) {
         Ok(l) => l,
         Err(e) => {
+            if let Some(k1) = id1 {
+                ancestors1.remove(&k1);
+            }
+            if let Some(k2) = id2 {
+                ancestors2.remove(&k2);
+            }
             warn!("diff", "{dir1}: {e}");
             return 2;
         }
@@ -831,6 +980,12 @@ fn diff_dirs(dir1: &str, dir2: &str, opts: DiffOpts) -> i32 {
     let list2 = match list_dir("diff", dir2, &mut failed) {
         Ok(l) => l,
         Err(e) => {
+            if let Some(k1) = id1 {
+                ancestors1.remove(&k1);
+            }
+            if let Some(k2) = id2 {
+                ancestors2.remove(&k2);
+            }
             warn!("diff", "{dir2}: {e}");
             return 2;
         }
@@ -847,22 +1002,28 @@ fn diff_dirs(dir1: &str, dir2: &str, opts: DiffOpts) -> i32 {
             (true, false) => {
                 if opts.new_file
                     && let Ok(m1) = fs::metadata(&p1)
-                    && m1.is_file()
                 {
-                    match read_all(&p1) {
-                        Ok(d1) => {
-                            let (differ, out) = diff_bytes(&d1, b"", &p1, &p2, opts);
-                            if differ {
-                                put(&out);
-                                status = status.max(1);
+                    if m1.is_file() {
+                        match read_all(&p1) {
+                            Ok(d1) => {
+                                let (differ, out) = diff_bytes(&d1, b"", &p1, &p2, opts);
+                                if differ {
+                                    put(&out);
+                                    status = status.max(1);
+                                }
+                            }
+                            Err(e) => {
+                                warn!("diff", "{p1}: {e}");
+                                status = 2;
                             }
                         }
-                        Err(e) => {
-                            warn!("diff", "{p1}: {e}");
-                            status = 2;
-                        }
+                        continue;
                     }
-                    continue;
+                    if opts.recursive && m1.is_dir() {
+                        let rc = diff_one_sided_dir(&p1, &p2, true, opts, ancestors1);
+                        status = status.max(rc);
+                        continue;
+                    }
                 }
                 let msg = format!("Only in {dir1}: {name}\n");
                 put(msg.as_bytes());
@@ -871,22 +1032,28 @@ fn diff_dirs(dir1: &str, dir2: &str, opts: DiffOpts) -> i32 {
             (false, true) => {
                 if opts.new_file
                     && let Ok(m2) = fs::metadata(&p2)
-                    && m2.is_file()
                 {
-                    match read_all(&p2) {
-                        Ok(d2) => {
-                            let (differ, out) = diff_bytes(b"", &d2, &p1, &p2, opts);
-                            if differ {
-                                put(&out);
-                                status = status.max(1);
+                    if m2.is_file() {
+                        match read_all(&p2) {
+                            Ok(d2) => {
+                                let (differ, out) = diff_bytes(b"", &d2, &p1, &p2, opts);
+                                if differ {
+                                    put(&out);
+                                    status = status.max(1);
+                                }
+                            }
+                            Err(e) => {
+                                warn!("diff", "{p2}: {e}");
+                                status = 2;
                             }
                         }
-                        Err(e) => {
-                            warn!("diff", "{p2}: {e}");
-                            status = 2;
-                        }
+                        continue;
                     }
-                    continue;
+                    if opts.recursive && m2.is_dir() {
+                        let rc = diff_one_sided_dir(&p2, &p1, false, opts, ancestors2);
+                        status = status.max(rc);
+                        continue;
+                    }
                 }
                 let msg = format!("Only in {dir2}: {name}\n");
                 put(msg.as_bytes());
@@ -898,7 +1065,7 @@ fn diff_dirs(dir1: &str, dir2: &str, opts: DiffOpts) -> i32 {
                 match (m1, m2) {
                     (Ok(a), Ok(b)) if a.is_dir() && b.is_dir() => {
                         if opts.recursive {
-                            let rc = diff_dirs(&p1, &p2, opts);
+                            let rc = diff_dirs(&p1, &p2, opts, ancestors1, ancestors2);
                             status = status.max(rc);
                         } else {
                             let msg = format!("Common subdirectories: {p1} and {p2}\n");
@@ -936,6 +1103,12 @@ fn diff_dirs(dir1: &str, dir2: &str, opts: DiffOpts) -> i32 {
             }
             (false, false) => {}
         }
+    }
+    if let Some(k1) = id1 {
+        ancestors1.remove(&k1);
+    }
+    if let Some(k2) = id2 {
+        ancestors2.remove(&k2);
     }
     status
 }
@@ -1061,7 +1234,9 @@ pub fn diff(args: &[String]) -> i32 {
         let is_dir1 = fs::metadata(p1).is_ok_and(|meta| meta.is_dir());
         let is_dir2 = fs::metadata(p2).is_ok_and(|meta| meta.is_dir());
         if is_dir1 && is_dir2 {
-            return diff_dirs(p1, p2, opts);
+            let mut ancestors1 = BTreeSet::new();
+            let mut ancestors2 = BTreeSet::new();
+            return diff_dirs(p1, p2, opts, &mut ancestors1, &mut ancestors2);
         }
         if is_dir1 {
             let base = crate::util::base_name(p2).unwrap_or(p2);

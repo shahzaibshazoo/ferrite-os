@@ -1608,3 +1608,196 @@ fn review_batch2_sort_float_merge_version_and_uniq_du() {
         None,
     );
 }
+
+#[test]
+fn review_batch3_sed_zero_range_blocks_inplace_and_encoding() {
+    // Finding #4: 0,/re/ activates ONLY once starting from line 1 and never re-triggers.
+    assert_matches_gnu("sed", &["0,/b/d"], Some(b"a\nb\nc\nd\n"), None);
+    assert_matches_gnu("sed", &["0,/a/d"], Some(b"a\nb\nc\n"), None);
+    assert_matches_gnu("sed", &["0,/b/s/./X/"], Some(b"a\nb\nc\nd\n"), None);
+
+    // Finding #5: unlabeled b/t/T inside { ... } unwinds ALL enclosing blocks to end of cycle,
+    // and branching to a :label inside { ... } works across blocks.
+    assert_matches_gnu("sed", &["{b};s/a/X/"], Some(b"a\n"), None);
+    assert_matches_gnu(
+        "sed",
+        &["{ { s/a/b/; t }; s/b/Z/ }; s/b/W/"],
+        Some(b"a\n"),
+        None,
+    );
+    assert_matches_gnu("sed", &["{ T }; s/a/X/"], Some(b"a\n"), None);
+    assert_matches_gnu("sed", &["b L; { :L; s/a/X/; }"], Some(b"a\n"), None);
+    assert_matches_gnu("sed", &["{ :L; s/aa/a/; t L; }"], Some(b"aaaa\n"), None);
+
+    // Finding #6: sed -i propagates exit code from `1q 42`, does not clobber predictable symlinks,
+    // and creates temp files securely.
+    let tmp = TempDir::new("sed_inplace_fix");
+    let f = tmp.write("target.txt", b"first\nsecond\n");
+    let out = run_ferrite("sed", &["-i", "1q 42", f.to_str().unwrap()], None, None);
+    assert_eq!(out.status.code(), Some(42), "sed -i 1q 42 must exit 42");
+    assert_eq!(fs::read(&f).unwrap(), b"first\n");
+
+    // Finding #13: y/// preserves invalid non-UTF-8 bytes verbatim; custom delimiter `(` in BRE.
+    let out_y = run_ferrite("sed", &["y/a/b/"], Some(b"a\xffc\n"), None);
+    assert_eq!(out_y.status.code(), Some(0));
+    assert_eq!(out_y.stdout, b"b\xffc\n");
+
+    assert_matches_gnu("sed", &[r"s(\(a(X("], Some(b"(a\n"), None);
+    assert_matches_gnu("sed", &[r"s+a\+b+X+"], Some(b"a+b\n"), None);
+    let out_ere_delim = run_ferrite("sed", &["-E", r"s(\(a(X("], Some(b"(a\n"), None);
+    assert_eq!(out_ere_delim.status.code(), Some(0));
+    assert_eq!(out_ere_delim.stdout, b"X\n");
+    let f_bak = tmp.write("bak_target.txt", b"hello\n");
+    let out_bak = run_ferrite(
+        "sed",
+        &["-i.orig", "s/hello/world/", f_bak.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(out_bak.status.code(), Some(0));
+    assert_eq!(fs::read(&f_bak).unwrap(), b"world\n");
+    assert_eq!(
+        fs::read(tmp.path("bak_target.txt.orig")).unwrap(),
+        b"hello\n"
+    );
+}
+
+#[test]
+fn review_batch3_diff_blank_lines_newlines_cycles_and_context() {
+    let tmp = TempDir::new("diff_fixes");
+
+    // Finding #7: diff -B -u must emit valid unified hunks (never malformed Equal chunks).
+    let a1 = tmp.write("a1.txt", b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+    let b1 = tmp.write("b1.txt", b"1\n\n2\n3\n4\n5\n6\n7\n8\n9\nX\n10\n");
+    let out_far = run_ferrite(
+        "diff",
+        &["-B", "-u", a1.to_str().unwrap(), b1.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(out_far.status.code(), Some(1));
+    let txt_far = String::from_utf8_lossy(&out_far.stdout);
+    assert!(
+        txt_far.contains("@@ -7,4 +8,5 @@"),
+        "bad hunk header: {txt_far}"
+    );
+    assert!(txt_far.contains("+X\n"), "missing +X: {txt_far}");
+
+    let a2 = tmp.write("a2.txt", b"1\n2\n3\n4\n");
+    let b2 = tmp.write("b2.txt", b"1\n\nX\n3\n4\n");
+    let out_adj = run_ferrite(
+        "diff",
+        &["-B", "-u", a2.to_str().unwrap(), b2.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(out_adj.status.code(), Some(1));
+    let txt_adj = String::from_utf8_lossy(&out_adj.stdout);
+    assert!(
+        txt_adj.contains("@@ -1,4 +1,5 @@"),
+        "bad adjacent hunk: {txt_adj}"
+    );
+    assert!(
+        txt_adj.contains("-2\n+\n+X\n"),
+        "malformed adjacent diff: {txt_adj}"
+    );
+
+    let a3 = tmp.write("a3.txt", b"1\n2\n");
+    let b3 = tmp.write("b3.txt", b"1\n\n\n2\n");
+    let out_blank = run_ferrite(
+        "diff",
+        &["-B", "-u", a3.to_str().unwrap(), b3.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(out_blank.status.code(), Some(0));
+    assert!(out_blank.stdout.is_empty());
+
+    // Finding #9: trailing-newline mismatch on last Equal line even when earlier lines differed.
+    let nl1 = tmp.write("nl1.txt", b"one\ntwo\nthree\n");
+    let nl2 = tmp.write("nl2.txt", b"ONE\ntwo\nthree");
+    let out_nl = run_ferrite(
+        "diff",
+        &["-u", nl1.to_str().unwrap(), nl2.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(out_nl.status.code(), Some(1));
+    let txt_nl = String::from_utf8_lossy(&out_nl.stdout);
+    assert!(
+        txt_nl.contains("\\ No newline at end of file"),
+        "missing trailing-newline diff: {txt_nl}"
+    );
+    assert!(
+        txt_nl.contains("-three\n+three\n"),
+        "last line not marked changed: {txt_nl}"
+    );
+
+    // Finding #9: diff - - short-circuits to 0.
+    let out_dd = run_ferrite("diff", &["-", "-"], Some(b"hello\n"), None);
+    assert_eq!(out_dd.status.code(), Some(0));
+    assert!(out_dd.stdout.is_empty());
+
+    // Finding #20d: diff -c emits `\ No newline at end of file`.
+    let cn1 = tmp.write("cn1.txt", b"a\nb");
+    let cn2 = tmp.write("cn2.txt", b"a\nB");
+    let out_c = run_ferrite(
+        "diff",
+        &["-c", cn1.to_str().unwrap(), cn2.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(out_c.status.code(), Some(1));
+    let txt_c = String::from_utf8_lossy(&out_c.stdout);
+    assert_eq!(
+        txt_c.matches("\\ No newline at end of file").count(),
+        2,
+        "diff -c missing no-newline markers: {txt_c}"
+    );
+
+    // Finding #10: diff -r stops symlink cycles cleanly and -rN recurses into one-sided directories.
+    let d1 = tmp.path("d1");
+    let d2 = tmp.path("d2");
+    fs::create_dir_all(d1.join("onlydir")).unwrap();
+    fs::create_dir_all(&d2).unwrap();
+    fs::write(d1.join("onlydir/sub.txt"), b"hello_only\n").unwrap();
+    std::os::unix::fs::symlink(&d1, d1.join("loop")).unwrap();
+    std::os::unix::fs::symlink(&d2, d2.join("loop")).unwrap();
+
+    let out_rn = run_ferrite(
+        "diff",
+        &["-rNu", d1.to_str().unwrap(), d2.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(out_rn.status.code(), Some(2));
+    let err_rn = String::from_utf8_lossy(&out_rn.stderr);
+    assert!(
+        err_rn.contains("recursive directory loop"),
+        "missing cycle warning: {err_rn}"
+    );
+    let txt_rn = String::from_utf8_lossy(&out_rn.stdout);
+    assert!(
+        txt_rn.contains("-hello_only\n"),
+        "diff -rN did not recurse one-sided directory: {txt_rn}"
+    );
+
+    // Without cycles, -rNu on one-sided directory returns 1.
+    let d3 = tmp.path("d3");
+    let d4 = tmp.path("d4");
+    fs::create_dir_all(&d3).unwrap();
+    fs::create_dir_all(d4.join("added_dir")).unwrap();
+    fs::write(d4.join("added_dir/new.txt"), b"added_line\n").unwrap();
+    let out_clean = run_ferrite(
+        "diff",
+        &["-rNu", d3.to_str().unwrap(), d4.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(out_clean.status.code(), Some(1));
+    let txt_clean = String::from_utf8_lossy(&out_clean.stdout);
+    assert!(
+        txt_clean.contains("+added_line\n"),
+        "diff -rN right one-sided dir missing: {txt_clean}"
+    );
+}
