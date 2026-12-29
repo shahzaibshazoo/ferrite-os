@@ -9,6 +9,7 @@
 mod config;
 mod dhcp;
 mod iface;
+mod sntp;
 mod sys_if;
 
 fe_ulib::entry!(main);
