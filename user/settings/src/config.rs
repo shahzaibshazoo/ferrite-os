@@ -18,6 +18,54 @@ pub const DEFAULT_WINDOW_H: f32 = 680.0;
 pub const MIN_WINDOW_W: f32 = 680.0;
 /// Minimum window logical height.
 pub const MIN_WINDOW_H: f32 = 440.0;
+/// Minimum pointer speed multiplier shared between UI and config.
+pub const MIN_POINTER_SPEED: f32 = 0.25;
+/// Maximum pointer speed multiplier shared between UI and config.
+pub const MAX_POINTER_SPEED: f32 = 2.5;
+
+/// Overwrites a byte slice with zeros while preventing dead-store elimination.
+pub fn zero_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        *b = 0;
+    }
+    core::hint::black_box(buf);
+}
+
+/// Overwrites a byte buffer across its full allocated capacity before clearing it.
+pub fn zero_vec(v: &mut Vec<u8>) {
+    let cap = v.capacity();
+    v.clear();
+    v.resize(cap, 0);
+    zero_bytes(v.as_mut_slice());
+    v.clear();
+}
+
+/// Overwrites a secret `String` across its full allocated capacity before clearing it.
+pub fn zero_string(s: &mut String) {
+    let cap = s.capacity();
+    s.clear();
+    for _ in 0..cap {
+        s.push('\0');
+    }
+    core::hint::black_box(s.as_bytes());
+    s.clear();
+}
+
+/// Returns true if a secret byte slice is free of CR, LF, and NUL control bytes.
+pub fn valid_secret_bytes(bytes: &[u8]) -> bool {
+    !bytes.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0))
+}
+
+/// Returns true if a config value contains no line breaks or NUL bytes.
+pub fn is_safe_config_value(val: &str) -> bool {
+    !val.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
+}
+
+/// Validates a custom or built-in wallpaper value for `~/.config/appearance.conf`.
+pub fn is_valid_wallpaper_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    !trimmed.is_empty() && trimmed.len() <= fe_display::MAX_PATH && is_safe_config_value(trimmed)
+}
 
 /// All nine top-level pages of the Ferrite OS control centre.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -231,10 +279,10 @@ pub struct LaunchArgs {
     pub page: Option<SettingsPage>,
     /// Privileged helper invocation: `settings --apply KEY VALUE`.
     pub apply: Option<(String, String)>,
-    /// Optional root directory override for `--apply` testing (`--root DIR`).
-    pub root: Option<String>,
     /// Unknown page name supplied on CLI (reported clearly instead of silently ignored).
     pub unknown_page: Option<String>,
+    /// CLI syntax error (unknown option or incomplete `--apply`).
+    pub cli_error: Option<String>,
     /// Show CLI usage and exit.
     pub show_help: bool,
     /// Show version and exit.
@@ -261,31 +309,23 @@ impl LaunchArgs {
                     if i + 2 < args.len() {
                         out.apply = Some((args[i + 1].clone(), args[i + 2].clone()));
                         i += 3;
-                    } else if i + 1 < args.len() {
-                        out.apply = Some((args[i + 1].clone(), String::new()));
-                        i += 2;
                     } else {
-                        out.show_help = true;
-                        i += 1;
+                        out.cli_error = Some(String::from(
+                            "--apply requires both KEY and VALUE arguments.",
+                        ));
+                        break;
                     }
                 }
-                "--root" => {
-                    if i + 1 < args.len() {
-                        out.root = Some(args[i + 1].clone());
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
+                other if other.starts_with('-') => {
+                    out.cli_error = Some(format!("unknown option '{other}'."));
+                    break;
                 }
-                other if !other.starts_with('-') => {
+                other => {
                     if let Some(p) = SettingsPage::from_arg(other) {
                         out.page = Some(p);
                     } else if out.unknown_page.is_none() {
                         out.unknown_page = Some(other.to_string());
                     }
-                    i += 1;
-                }
-                _ => {
                     i += 1;
                 }
             }
@@ -418,11 +458,10 @@ impl AppearanceState {
         {
             out.accent = acc;
         }
-        if let Some(wp) = cfg.get("wallpaper") {
-            let trimmed = wp.trim();
-            if !trimmed.is_empty() && trimmed.len() <= fe_display::MAX_PATH {
-                out.wallpaper = trimmed.to_string();
-            }
+        if let Some(wp) = cfg.get("wallpaper")
+            && is_valid_wallpaper_value(wp)
+        {
+            out.wallpaper = wp.trim().to_string();
         }
         if let Some(scale) = cfg.get("scale").and_then(|v| v.trim().parse::<f32>().ok())
             && scale.is_finite()
@@ -502,10 +541,14 @@ impl AppearanceState {
 ",
             self.accent.id()
         ));
+        let safe_wp = if is_valid_wallpaper_value(&self.wallpaper) {
+            self.wallpaper.trim()
+        } else {
+            "core-plane"
+        };
         out.push_str(&format!(
-            "wallpaper = {}
-",
-            self.wallpaper
+            "wallpaper = {safe_wp}
+"
         ));
         out.push_str(&format!(
             "scale = {}.{:02}
@@ -538,12 +581,18 @@ impl AppearanceState {
 ",
             self.night_light
         ));
+        let safe_bar = if is_safe_config_value(&self.bar_edge) && !self.bar_edge.trim().is_empty() {
+            self.bar_edge.trim()
+        } else {
+            "bottom"
+        };
         out.push_str(&format!(
-            "bar_edge = {}
-",
-            self.bar_edge
+            "bar_edge = {safe_bar}
+"
         ));
-        if let Some(pinned) = &self.pinned {
+        if let Some(pinned) = &self.pinned
+            && is_safe_config_value(pinned)
+        {
             out.push_str(&format!(
                 "pinned = {pinned}
 "
@@ -612,7 +661,7 @@ impl InputPrefs {
             .and_then(|v| v.trim().parse::<f32>().ok())
             && s.is_finite()
         {
-            out.pointer_speed = s.clamp(0.4, 2.5);
+            out.pointer_speed = s.clamp(MIN_POINTER_SPEED, MAX_POINTER_SPEED);
         }
         out.natural_scroll = cfg.bool_or("natural_scroll", out.natural_scroll);
         out
@@ -628,7 +677,11 @@ impl InputPrefs {
 
     /// Serializes to `key = value` format.
     pub fn to_config_string(&self) -> String {
-        let speed_pct = round_u32(self.pointer_speed.clamp(0.4, 2.5) * 100.0);
+        let speed_pct = round_u32(
+            self.pointer_speed
+                .clamp(MIN_POINTER_SPEED, MAX_POINTER_SPEED)
+                * 100.0,
+        );
         format!(
             "# Ferrite keyboard and mouse preferences
 layout = {}
@@ -689,6 +742,18 @@ pub fn write_atomic_text(target: &str, content: &str) -> Result<(), String> {
             .map_err(|e| format!("Could not create folder '{parent}': {e}"))?;
     }
     fs::write_atomic(target, content.as_bytes())
+        .map_err(|e| format!("Could not write '{target}': {e}"))
+}
+
+/// Atomically writes UTF-8 text to `target` with an explicit POSIX file mode (for example `0o644`).
+pub fn write_atomic_text_mode(target: &str, content: &str, mode: u32) -> Result<(), String> {
+    if let Some(parent) = path::parent(target)
+        && !parent.is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create folder '{parent}': {e}"))?;
+    }
+    fs::write_atomic_mode(target, content.as_bytes(), mode)
         .map_err(|e| format!("Could not write '{target}': {e}"))
 }
 

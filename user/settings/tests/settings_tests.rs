@@ -7,7 +7,7 @@
 //! hooks, modal `sudo` password flow, and visual screenshots at 1280x720 and
 //! 1024x600 (1.5x scale) in Core Light and Core Dark.
 
-use fe_abi::input::{KEY_DOWN, KEY_ESC, KEY_UP};
+use fe_abi::input::{KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_UP};
 use fe_display::Appearance;
 use fe_image::PngCompression;
 use fe_theme::{Accent, Theme, ThemeId};
@@ -15,8 +15,9 @@ use fe_ui::Modifiers;
 use fe_ui::testing::{TestApp, TestConfig};
 use settings::config::{AppearanceState, InputPrefs, LaunchArgs, SettingsConfig, SettingsPage};
 use settings::system::{
-    AboutSnapshot, NetInterfaceInfo, ServiceEntry, StorageMount, SystemEnv, add_authorized_key,
-    load_authorized_keys, remove_authorized_key, search_timezones,
+    AboutSnapshot, NetInterfaceInfo, RemoteAccessSnapshot, ServiceEntry, StorageMount, SystemEnv,
+    add_authorized_key, format_datetime, load_authorized_keys, load_service_log,
+    remove_authorized_key, search_timezones,
 };
 use settings::{ApplyRequest, SettingsApp, SettingsHooks, run_apply};
 use std::cell::RefCell;
@@ -127,12 +128,18 @@ fn config_and_launch_args_roundtrip_and_preserve_shell_keys() {
     assert_eq!(args.page, Some(SettingsPage::RemoteAccess));
     assert!(args.unknown_page.is_none());
 
-    let args = LaunchArgs::parse(["--apply", "hostname", "pi4-lab", "--root", "/tmp/r"]);
+    let args = LaunchArgs::parse(["--apply", "hostname", "pi4-lab"]);
     assert_eq!(
         args.apply,
         Some((String::from("hostname"), String::from("pi4-lab")))
     );
-    assert_eq!(args.root.as_deref(), Some("/tmp/r"));
+    assert!(args.cli_error.is_none());
+
+    // Unknown options (including removed --root) and incomplete --apply must fail loudly.
+    let rejected_root = LaunchArgs::parse(["--apply", "hostname", "pi4-lab", "--root", "/tmp/r"]);
+    assert!(rejected_root.cli_error.is_some());
+    let incomplete_apply = LaunchArgs::parse(["--apply", "hostname"]);
+    assert!(incomplete_apply.cli_error.is_some());
 
     let bad = LaunchArgs::parse(["nonexistent-page"]);
     assert_eq!(bad.unknown_page.as_deref(), Some("nonexistent-page"));
@@ -254,8 +261,19 @@ fn privileged_apply_validates_and_mutates_sandbox() {
     assert!(run("keyboard.layout", "klingon", None).is_err());
     assert!(run("keyboard.layout", "uk", None).is_ok());
 
-    // Users: refuse removing sole admin rights, add/update/remove cleanly.
+    // Users: refuse removing sole admin rights OR removing the sole admin account.
     assert!(run("user.admin", "alice|false", None).is_err());
+    assert!(run("user.remove", "alice", None).is_err());
+    // Reject CR/LF/NUL control bytes in passwords.
+    assert!(
+        run(
+            "user.add",
+            "carol|true|Carol Scientist",
+            Some(b"pass\nword")
+        )
+        .is_err()
+    );
+    assert!(run("user.passwd", "alice", Some(b"pass\0word")).is_err());
     assert!(run("user.add", "carol|true|Carol Scientist", Some(b"12")).is_err());
     assert!(run("user.add", "carol|true|Carol Scientist", Some(b"carolpass")).is_ok());
     assert!(run("user.fullname", "carol|Dr Carol Scientist", None).is_ok());
@@ -475,6 +493,24 @@ fn ui_all_nine_pages_clicks_keys_modals_and_screenshots() {
     ta.step();
     assert!(!ta.app().has_modal_open(), "Esc dismisses sudo modal");
 
+    // Re-open modal, type password into auto-focused field, and submit via Authenticate.
+    ta.click_label("Apply name").expect("re-open sudo modal");
+    ta.step();
+    assert!(ta.app().has_modal_open(), "sudo modal must re-open");
+    ta.type_text("secret123");
+    ta.step();
+    ta.click_label("Authenticate").expect("click Authenticate");
+    ta.step();
+    assert!(!ta.app().has_modal_open(), "sudo modal closes after submit");
+    assert!(
+        privileged_seen
+            .borrow()
+            .iter()
+            .any(|(k, _)| k == "hostname"),
+        "privileged hook must fire on hostname submit"
+    );
+    populate_demo_state(ta.app_mut());
+
     // 3. Remote access in Core Dark.
     ta.app_mut().select_page(SettingsPage::RemoteAccess);
     ta.set_theme(Theme::load_or_default("core-dark", "cobalt", 13));
@@ -489,6 +525,16 @@ fn ui_all_nine_pages_clicks_keys_modals_and_screenshots() {
 
     ta.app_mut().select_page(SettingsPage::KeyboardMouse);
     ta.step();
+    ta.click_label("Layout").expect("open Layout combo box");
+    ta.step();
+    ta.press_key(KEY_DOWN, Modifiers::NONE);
+    ta.step();
+    ta.press_key(KEY_ENTER, Modifiers::NONE);
+    ta.step();
+    assert!(
+        !layouts_seen.borrow().is_empty(),
+        "keyboard layout hook must fire on layout change"
+    );
 
     ta.app_mut().select_page(SettingsPage::Storage);
     ta.step();
@@ -535,6 +581,80 @@ fn ui_all_nine_pages_clicks_keys_modals_and_screenshots() {
     ta_compact.step();
     save_shot(&mut ta_compact, "users_light_1024_15x");
 
-    let _ = layouts_seen;
-    let _ = privileged_seen;
+    assert!(!layouts_seen.borrow().is_empty());
+    assert!(!privileged_seen.borrow().is_empty());
+}
+
+#[test]
+fn security_hardening_symlinks_vnc_and_datetime_regression() {
+    let sb = Sandbox::new("sec");
+    let root_str = sb.root.to_string_lossy().into_owned();
+
+    // 1. Symlink refusal in privileged apply and authorized_keys / service logs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = sb.root.join("etc/victim.txt");
+        fs::write(&victim, b"do-not-touch\n").unwrap();
+        let sym_tz = sb.root.join("etc/timezone");
+        let _ = fs::remove_file(&sym_tz);
+        symlink(&victim, &sym_tz).unwrap();
+
+        let req = ApplyRequest::new("timezone", "Asia/Tokyo").with_root(root_str.clone());
+        assert!(
+            run_apply(&req).is_err(),
+            "apply must reject symlink /etc/timezone"
+        );
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do-not-touch\n");
+
+        let ssh_link = sb.home.join(".ssh");
+        symlink(sb.root.join("etc"), &ssh_link).unwrap();
+        assert!(load_authorized_keys(&sb.home.to_string_lossy()).is_err());
+        let keypair = fe_ssh::HostKey::from_seed(&[9u8; 32]);
+        assert!(
+            add_authorized_key(
+                &sb.home.to_string_lossy(),
+                &keypair.public().to_line("test")
+            )
+            .is_err()
+        );
+
+        let log_link = sb.root.join("var/log/sym.log");
+        symlink(&victim, &log_link).unwrap();
+        assert!(load_service_log(&sb.env(), "sym").is_err());
+    }
+
+    // 2. Wallpaper control-character injection rejected on load/save.
+    let app_path = sb.cfg_path("evil_appearance.conf");
+    let st = AppearanceState {
+        wallpaper: String::from("/tmp/ok.png\nscale = 3.0"),
+        ..AppearanceState::default()
+    };
+    st.save_to(&app_path).unwrap();
+    let raw = fs::read_to_string(&app_path).unwrap();
+    assert!(!raw.contains("/tmp/ok.png"));
+    assert!(raw.contains("wallpaper = core-plane"));
+
+    // 3. Date/time tuple order: (date, time).
+    let (date_str, time_str) = format_datetime(1_798_545_600, 0, true);
+    assert_eq!(date_str, "2026-12-29");
+    assert_eq!(time_str, "12:00:00");
+
+    // 4. VNC command formatting for loopback vs LAN and high ports (> 5999).
+    let mut snap = RemoteAccessSnapshot {
+        ssh_port: 2222,
+        remoted_port: 5901,
+        remoted_listen: String::from("127.0.0.1"),
+        ssh_host: String::from("192.168.1.42"),
+        current_user: String::from("alice"),
+        ..RemoteAccessSnapshot::default()
+    };
+    assert_eq!(snap.vnc_connect_command(), "vncviewer 127.0.0.1:1");
+    assert_eq!(
+        snap.vnc_tunnel_command(),
+        "ssh -p 2222 -L 5901:127.0.0.1:5901 alice@192.168.1.42"
+    );
+    snap.remoted_listen = String::from("0.0.0.0");
+    snap.remoted_port = 6100;
+    assert_eq!(snap.vnc_connect_command(), "vncviewer 192.168.1.42::6100");
 }

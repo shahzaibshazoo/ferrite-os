@@ -10,19 +10,23 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 use fe_display::keyboard::Layout;
+use fe_ulib::Errno;
 use fe_ulib::fs;
 use fe_ulib::time::SystemTime;
 use fe_users::{Database, NewUser, Removal, UserChange};
 use fe_util::config::Config;
 
-use crate::config::write_atomic_text;
+use crate::config::{valid_secret_bytes, write_atomic_text, write_atomic_text_mode, zero_vec};
+
+/// Maximum configuration file size read by the privileged helper (256 KiB).
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 use crate::system::{
     INIT_SOCKET, init_control_request, parse_datetime_utc, validate_hostname,
     validate_service_name, validate_static_network, validate_timezone,
 };
 
 /// A validated request for `settings --apply KEY VALUE`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ApplyRequest {
     pub key: String,
     pub value: String,
@@ -63,6 +67,14 @@ impl ApplyRequest {
             String::from(abs)
         } else {
             fe_ulib::path::join(&self.root, abs.trim_start_matches('/'))
+        }
+    }
+}
+
+impl Drop for ApplyRequest {
+    fn drop(&mut self) {
+        if let Some(sec) = &mut self.secret {
+            zero_vec(sec);
         }
     }
 }
@@ -133,7 +145,9 @@ fn apply_network_auto(req: &ApplyRequest) -> Result<String, ApplyError> {
     update_config_file(&req.resolve("/etc/ferrite.conf"), |cfg| {
         cfg.set_in("network", "mode", "auto")
             .map_err(|e| format!("{e}"))?;
+        cfg.remove_in("network", "dhcp");
         cfg.remove_in("network", "address");
+        cfg.remove_in("network", "ip");
         cfg.remove_in("network", "prefix");
         cfg.remove_in("network", "gateway");
         cfg.remove_in("network", "dns");
@@ -161,6 +175,9 @@ fn apply_network_static(req: &ApplyRequest, val: &str) -> Result<String, ApplyEr
     update_config_file(&req.resolve("/etc/ferrite.conf"), |cfg| {
         cfg.set_in("network", "mode", "static")
             .map_err(|e| format!("{e}"))?;
+        cfg.remove_in("network", "dhcp");
+        cfg.remove_in("network", "ip");
+        cfg.remove_in("network", "prefix");
         cfg.set_in("network", "address", &cidr)
             .map_err(|e| format!("{e}"))?;
         if gw.is_empty() {
@@ -183,7 +200,7 @@ fn apply_network_static(req: &ApplyRequest, val: &str) -> Result<String, ApplyEr
 fn apply_sshd_password_auth(req: &ApplyRequest, val: &str) -> Result<String, ApplyError> {
     let enabled = parse_strict_bool(val)?;
     let sshd_path = req.resolve("/etc/sshd.conf");
-    let existing = fs::read_to_string(&sshd_path).unwrap_or_default();
+    let existing = read_regular_config_or_missing(&sshd_path)?;
     let parsed = Config::parse(&existing);
     let pubkey_enabled = parsed.bool_or("publickey_auth", true);
     if !enabled && !pubkey_enabled {
@@ -234,8 +251,9 @@ fn apply_remoted_port(req: &ApplyRequest, val: &str) -> Result<String, ApplyErro
 
 fn apply_timezone(req: &ApplyRequest, val: &str) -> Result<String, ApplyError> {
     let tz = validate_timezone(val).map_err(ApplyError::new)?;
-    write_atomic_text(&req.resolve("/etc/timezone"), &format!("{tz}\n"))
-        .map_err(ApplyError::new)?;
+    let tz_path = req.resolve("/etc/timezone");
+    ensure_regular_or_missing(&tz_path)?;
+    write_atomic_text_mode(&tz_path, &format!("{tz}\n"), 0o644).map_err(ApplyError::new)?;
     update_config_file(&req.resolve("/etc/ferrite.conf"), |cfg| {
         cfg.set("timezone", &tz).map_err(|e| format!("{e}"))
     })?;
@@ -326,6 +344,11 @@ fn apply_user_add(req: &ApplyRequest, val: &str) -> Result<String, ApplyError> {
             "Password must be at least 4 characters long.",
         ));
     }
+    if !valid_secret_bytes(secret) {
+        return Err(ApplyError::new(
+            "Password cannot contain line breaks or NUL bytes.",
+        ));
+    }
 
     let db = Database::at(&req.root);
     let mut new_user = NewUser::new(name);
@@ -345,6 +368,22 @@ fn apply_user_remove(req: &ApplyRequest, val: &str) -> Result<String, ApplyError
         )));
     }
     let db = Database::at(&req.root);
+    let users = db
+        .users()
+        .map_err(|e| ApplyError::new(format!("Could not read users: {e}")))?;
+    if let Some(target) = users.iter().find(|u| u.name == name)
+        && db.is_admin(target).unwrap_or(false)
+    {
+        let other_admins = users
+            .iter()
+            .filter(|u| u.uid >= 1000 && u.name != name && db.is_admin(u).unwrap_or(false))
+            .count();
+        if other_admins == 0 {
+            return Err(ApplyError::new(
+                "Cannot remove the only administrator account.",
+            ));
+        }
+    }
     db.remove_user(
         name,
         Removal {
@@ -445,6 +484,11 @@ fn apply_user_passwd(req: &ApplyRequest, val: &str) -> Result<String, ApplyError
         .as_deref()
         .filter(|b| b.len() >= 4)
         .ok_or_else(|| ApplyError::new("New password must be at least 4 characters long."))?;
+    if !valid_secret_bytes(secret) {
+        return Err(ApplyError::new(
+            "New password cannot contain line breaks or NUL bytes.",
+        ));
+    }
     let db = Database::at(&req.root);
     db.set_password(name, secret)
         .map_err(|e| ApplyError::new(format!("Could not change password for '{name}': {e}")))?;
@@ -461,13 +505,51 @@ fn parse_strict_bool(val: &str) -> Result<bool, ApplyError> {
     }
 }
 
+fn ensure_regular_or_missing(file_path: &str) -> Result<bool, ApplyError> {
+    match fs::symlink_metadata(file_path) {
+        Ok(meta) => {
+            if meta.is_symlink() {
+                return Err(ApplyError::new(format!(
+                    "Refusing to modify symbolic link '{file_path}'."
+                )));
+            }
+            if !meta.is_file() {
+                return Err(ApplyError::new(format!(
+                    "Refusing to modify non-regular file '{file_path}'."
+                )));
+            }
+            if meta.len() > MAX_CONFIG_BYTES {
+                return Err(ApplyError::new(format!(
+                    "Configuration file '{file_path}' exceeds 256 KiB limit."
+                )));
+            }
+            Ok(true)
+        }
+        Err(Errno::ENOENT) => Ok(false),
+        Err(e) => Err(ApplyError::new(format!(
+            "Could not inspect '{file_path}': {e}"
+        ))),
+    }
+}
+
+fn read_regular_config_or_missing(file_path: &str) -> Result<String, ApplyError> {
+    if !ensure_regular_or_missing(file_path)? {
+        return Ok(String::new());
+    }
+    fs::read_to_string(file_path).map_err(|e| {
+        ApplyError::new(format!(
+            "Could not read existing configuration '{file_path}': {e}"
+        ))
+    })
+}
+
 fn update_config_file(
     file_path: &str,
     mutate: impl FnOnce(&mut Config) -> Result<(), String>,
 ) -> Result<(), ApplyError> {
-    let existing = fs::read_to_string(file_path).unwrap_or_default();
+    let existing = read_regular_config_or_missing(file_path)?;
     let mut cfg = Config::parse(&existing);
     mutate(&mut cfg).map_err(ApplyError::new)?;
     let rendered = cfg.to_string();
-    write_atomic_text(file_path, &rendered).map_err(ApplyError::new)
+    write_atomic_text_mode(file_path, &rendered, 0o644).map_err(ApplyError::new)
 }

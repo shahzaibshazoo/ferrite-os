@@ -22,8 +22,9 @@ use fe_ui::{
 use fe_ulib::time::Instant;
 
 use crate::config::{
-    AppearanceState, InputPrefs, MIN_WINDOW_H, MIN_WINDOW_W, SettingsConfig, SettingsPage,
-    default_appearance_path, default_input_path, default_settings_path,
+    AppearanceState, InputPrefs, MAX_POINTER_SPEED, MIN_POINTER_SPEED, MIN_WINDOW_H, MIN_WINDOW_W,
+    SettingsConfig, SettingsPage, default_appearance_path, default_input_path,
+    default_settings_path, is_valid_wallpaper_value, valid_secret_bytes, zero_string, zero_vec,
 };
 use crate::system::{
     AboutSnapshot, DateTimeSnapshot, LICENCES, NetworkConfigState, RemoteAccessSnapshot,
@@ -66,7 +67,7 @@ pub enum SettingsBackend {
     Test(SettingsHooks),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct PendingPrivileged {
     key: String,
     value: String,
@@ -77,12 +78,18 @@ struct PendingPrivileged {
 impl PendingPrivileged {
     fn zero_secret(&mut self) {
         if let Some(sec) = &mut self.secret_stdin {
-            sec.fill(0);
+            zero_vec(sec);
         }
     }
 }
 
-#[derive(Clone, Debug, Default)]
+impl Drop for PendingPrivileged {
+    fn drop(&mut self) {
+        self.zero_secret();
+    }
+}
+
+#[derive(Debug, Default)]
 enum ActiveModal {
     #[default]
     None,
@@ -90,12 +97,14 @@ enum ActiveModal {
         pending: PendingPrivileged,
         password: String,
         error: Option<String>,
+        focus_pending: bool,
     },
     ChangePassword {
         username: String,
         new_pw: String,
         confirm_pw: String,
         error: Option<String>,
+        focus_pending: bool,
     },
     ConfirmRemoveUser {
         username: String,
@@ -114,18 +123,24 @@ impl ActiveModal {
                 pending, password, ..
             } => {
                 pending.zero_secret();
-                clear_secret_string(password);
+                zero_string(password);
             }
             ActiveModal::ChangePassword {
                 new_pw, confirm_pw, ..
             } => {
-                clear_secret_string(new_pw);
-                clear_secret_string(confirm_pw);
+                zero_string(new_pw);
+                zero_string(confirm_pw);
             }
             ActiveModal::None
             | ActiveModal::ConfirmRemoveUser { .. }
             | ActiveModal::WallpaperChooser => {}
         }
+    }
+}
+
+impl Drop for ActiveModal {
+    fn drop(&mut self) {
+        self.zero_secrets();
     }
 }
 
@@ -212,6 +227,9 @@ pub struct SettingsApp {
     // Modal and status feedback.
     modal: ActiveModal,
     banner: Option<StatusBanner>,
+
+    // Live clock reference timestamp from the last datetime refresh.
+    datetime_refreshed_at: Option<Instant>,
 
     // Debounced window resize persistence.
     last_window_size: Size,
@@ -342,12 +360,16 @@ impl SettingsApp {
             wallpaper_picker_path,
             modal: ActiveModal::None,
             banner: None,
+            datetime_refreshed_at: None,
             last_window_size: init_size,
             pending_resize_save: None,
         };
         if app.appearance.wallpaper.starts_with('/') {
             let p = app.appearance.wallpaper.clone();
             app.request_wallpaper_preview(p);
+        }
+        if app.active_page == SettingsPage::Storage {
+            app.request_storage_scan();
         }
         app
     }
@@ -460,33 +482,73 @@ impl SettingsApp {
     }
 
     fn apply_refresh(&mut self, r: FullRefresh) {
-        self.hostname_draft = r.network.hostname.clone();
-        self.net_mode_static = r.network.mode_static;
-        self.static_ip_draft = r.network.static_ip.clone();
-        self.static_prefix_draft = if r.network.static_prefix.is_empty() {
-            String::from("24")
+        let initial = self.datetime_refreshed_at.is_none();
+
+        if initial || self.hostname_draft == self.network.hostname || self.hostname_draft.is_empty()
+        {
+            self.hostname_draft = r.network.hostname.clone();
+        }
+        if initial || self.net_mode_static == self.network.mode_static {
+            self.net_mode_static = r.network.mode_static;
+        }
+        if initial || self.static_ip_draft == self.network.static_ip {
+            self.static_ip_draft = r.network.static_ip.clone();
+        }
+        let prev_pfx = if self.network.static_prefix.is_empty() {
+            "24"
         } else {
-            r.network.static_prefix.clone()
+            self.network.static_prefix.as_str()
         };
-        self.static_gateway_draft = r.network.static_gateway.clone();
-        self.static_dns_draft = r.network.static_dns.clone();
+        if initial || self.static_prefix_draft == prev_pfx {
+            self.static_prefix_draft = if r.network.static_prefix.is_empty() {
+                String::from("24")
+            } else {
+                r.network.static_prefix.clone()
+            };
+        }
+        if initial || self.static_gateway_draft == self.network.static_gateway {
+            self.static_gateway_draft = r.network.static_gateway.clone();
+        }
+        if initial || self.static_dns_draft == self.network.static_dns {
+            self.static_dns_draft = r.network.static_dns.clone();
+        }
 
-        self.ssh_port_draft = r.remote.ssh_port.to_string();
-        self.remoted_port_draft = r.remote.remoted_port.to_string();
+        if initial || self.ssh_port_draft == self.remote.ssh_port.to_string() {
+            self.ssh_port_draft = r.remote.ssh_port.to_string();
+        }
+        if initial || self.remoted_port_draft == self.remote.remoted_port.to_string() {
+            self.remoted_port_draft = r.remote.remoted_port.to_string();
+        }
 
+        let prev_full = self
+            .users
+            .as_ref()
+            .ok()
+            .and_then(|l| l.iter().find(|u| u.is_current))
+            .map(|u| u.full_name.as_str());
         if let Ok(ref list) = r.users
             && let Some(me) = list.iter().find(|u| u.is_current)
+            && (initial || prev_full.is_none_or(|p| self.my_fullname_draft == p))
         {
             self.my_fullname_draft = me.full_name.clone();
         }
 
-        self.selected_tz = r.datetime.timezone.clone();
-        self.manual_dt_draft = format_datetime_input_utc(r.datetime.utc_seconds);
+        if initial || self.selected_tz == self.datetime.timezone {
+            self.selected_tz = r.datetime.timezone.clone();
+        }
+        if r.datetime.utc_seconds > 0
+            && (initial
+                || self.datetime.utc_seconds == 0
+                || self.manual_dt_draft == format_datetime_input_utc(self.datetime.utc_seconds))
+        {
+            self.manual_dt_draft = format_datetime_input_utc(r.datetime.utc_seconds);
+        }
 
         self.network = r.network;
         self.remote = r.remote;
         self.users = r.users;
         self.datetime = r.datetime;
+        self.datetime_refreshed_at = Some(Instant::now());
         self.mounts = r.mounts;
         self.services = r.services;
         self.services_error = r.services_error;
@@ -625,6 +687,7 @@ impl SettingsApp {
             },
             password: String::new(),
             error: None,
+            focus_pending: true,
         };
     }
 
@@ -654,7 +717,7 @@ impl SettingsApp {
                 } else {
                     Err(String::from("No test privileged handler configured."))
                 };
-                sudo_pw_bytes.fill(0);
+                zero_vec(&mut sudo_pw_bytes);
                 pending.zero_secret();
                 match res {
                     Ok(msg) => {
@@ -923,25 +986,33 @@ impl SettingsApp {
     fn draw_status_banner(&mut self, ui: &mut Ui<'_>, banner: &StatusBanner) {
         let colors = *ui.colors();
         let metrics = *ui.metrics();
-        let (bg, border, text_style) = match banner.kind {
-            ToastKind::Ok => (colors.ok_soft, colors.ok, LabelStyle::Ok),
-            ToastKind::Warn => (colors.warn_soft, colors.warn, LabelStyle::Warn),
-            ToastKind::Danger => (colors.danger_soft, colors.danger, LabelStyle::Danger),
-            ToastKind::Info => (colors.info_soft, colors.info, LabelStyle::Body),
+        let (accent_bar, text_style) = match banner.kind {
+            ToastKind::Ok => (colors.ok, LabelStyle::Ok),
+            ToastKind::Warn => (colors.warn, LabelStyle::Warn),
+            ToastKind::Danger => (colors.danger, LabelStyle::Danger),
+            ToastKind::Info => (colors.accent, LabelStyle::Body),
         };
         let mut dismiss = false;
         let card_rect = ui.card(|ui| {
-            ui.row_with(StackLayout::row(metrics.space_3), |ui| {
+            ui.column_with(StackLayout::column(metrics.space_2), |ui| {
                 ui.label_wrapped(&banner.text, text_style);
-                if ui.button_styled("Dismiss", ButtonStyle::Flat).clicked {
-                    dismiss = true;
-                }
+                ui.row_with(StackLayout::row(metrics.space_2), |ui| {
+                    if ui.button_styled("Dismiss", ButtonStyle::Flat).clicked {
+                        dismiss = true;
+                    }
+                });
             });
         });
         {
             let mut p = ui.painter();
-            p.stroke_round_rect(card_rect, metrics.radius_control, metrics.line, border);
-            let _ = bg;
+            p.stroke_round_rect(card_rect, metrics.radius_control, metrics.line, accent_bar);
+            let bar = RectF::new(
+                card_rect.x + 1.0,
+                card_rect.y + 4.0,
+                3.0,
+                (card_rect.h - 8.0).max(4.0),
+            );
+            p.fill_round_rect(bar, 1.5, accent_bar);
         }
         if dismiss {
             self.banner = None;
@@ -1724,24 +1795,55 @@ impl SettingsApp {
                     );
                 }
 
-                let direct_cmd = self.remote.vnc_connect_command();
+                let vnc_cmd = self.remote.vnc_connect_command();
                 let tunnel_cmd = self.remote.vnc_tunnel_command();
-                ui.label_styled("Direct connection", LabelStyle::Strong);
-                ui.row_with(StackLayout::row(metrics.space_2), |ui| {
-                    ui.label_styled(&direct_cmd, LabelStyle::Mono);
-                    if ui.button("Copy direct").clicked {
-                        ui.set_clipboard(direct_cmd);
-                        self.set_banner("Copied VNC command to clipboard.", ToastKind::Ok);
-                    }
-                });
-                ui.label_styled("Encrypted SSH tunnel (recommended)", LabelStyle::Strong);
-                ui.row_with(StackLayout::row(metrics.space_2), |ui| {
-                    ui.label_styled(&tunnel_cmd, LabelStyle::Mono);
-                    if ui.button("Copy tunnel").clicked {
-                        ui.set_clipboard(tunnel_cmd);
-                        self.set_banner("Copied SSH tunnel command to clipboard.", ToastKind::Ok);
-                    }
-                });
+                if self.remote.remoted_is_loopback() {
+                    ui.label_styled(
+                        "Step 1: Open encrypted SSH tunnel (loopback only)",
+                        LabelStyle::Strong,
+                    );
+                    ui.row_with(StackLayout::row(metrics.space_2), |ui| {
+                        ui.label_styled(&tunnel_cmd, LabelStyle::Mono);
+                        if ui.button("Copy tunnel").clicked {
+                            ui.set_clipboard(tunnel_cmd);
+                            self.set_banner(
+                                "Copied SSH tunnel command to clipboard.",
+                                ToastKind::Ok,
+                            );
+                        }
+                    });
+                    ui.label_styled(
+                        "Step 2: Connect VNC viewer through tunnel",
+                        LabelStyle::Strong,
+                    );
+                    ui.row_with(StackLayout::row(metrics.space_2), |ui| {
+                        ui.label_styled(&vnc_cmd, LabelStyle::Mono);
+                        if ui.button("Copy VNC command").clicked {
+                            ui.set_clipboard(vnc_cmd);
+                            self.set_banner("Copied VNC command to clipboard.", ToastKind::Ok);
+                        }
+                    });
+                } else {
+                    ui.label_styled("Direct VNC connection", LabelStyle::Strong);
+                    ui.row_with(StackLayout::row(metrics.space_2), |ui| {
+                        ui.label_styled(&vnc_cmd, LabelStyle::Mono);
+                        if ui.button("Copy direct").clicked {
+                            ui.set_clipboard(vnc_cmd);
+                            self.set_banner("Copied VNC command to clipboard.", ToastKind::Ok);
+                        }
+                    });
+                    ui.label_styled("Encrypted SSH tunnel (recommended)", LabelStyle::Strong);
+                    ui.row_with(StackLayout::row(metrics.space_2), |ui| {
+                        ui.label_styled(&tunnel_cmd, LabelStyle::Mono);
+                        if ui.button("Copy tunnel").clicked {
+                            ui.set_clipboard(tunnel_cmd);
+                            self.set_banner(
+                                "Copied SSH tunnel command to clipboard.",
+                                ToastKind::Ok,
+                            );
+                        }
+                    });
+                }
             });
         });
     }
@@ -1776,21 +1878,24 @@ impl SettingsApp {
                     });
                     draw_kv_row(ui, "Home folder", &me.home);
                     draw_kv_row(ui, "Shell", &me.shell);
+                    let my_full_valid = fe_users::valid_full_name(self.my_fullname_draft.trim());
                     ui.row_with(StackLayout::row(metrics.space_2), |ui| {
                         ui.text_field_with(
                             "my_fullname",
                             &mut self.my_fullname_draft,
                             &TextFieldOptions::default().placeholder("Full name"),
                         );
-                        if ui.button("Update full name").clicked {
-                            let val = format!("{}|{}", me.name, self.my_fullname_draft.trim());
-                            self.prompt_privileged(
-                                "user.fullname",
-                                val,
-                                format!("Update full name for '{}'", me.name),
-                                None,
-                            );
-                        }
+                        ui.with_disabled(!my_full_valid, |ui| {
+                            if ui.button("Update full name").clicked {
+                                let val = format!("{}|{}", me.name, self.my_fullname_draft.trim());
+                                self.prompt_privileged(
+                                    "user.fullname",
+                                    val,
+                                    format!("Update full name for '{}'", me.name),
+                                    None,
+                                );
+                            }
+                        });
                         if ui.primary_button("Change password").clicked {
                             self.modal.zero_secrets();
                             self.modal = ActiveModal::ChangePassword {
@@ -1798,9 +1903,16 @@ impl SettingsApp {
                                 new_pw: String::new(),
                                 confirm_pw: String::new(),
                                 error: None,
+                                focus_pending: true,
                             };
                         }
                     });
+                    if !my_full_valid {
+                        ui.label_wrapped(
+                            "Full name cannot contain colons or control characters.",
+                            LabelStyle::Danger,
+                        );
+                    }
                 });
             });
         }
@@ -1843,6 +1955,7 @@ impl SettingsApp {
                                         new_pw: String::new(),
                                         confirm_pw: String::new(),
                                         error: None,
+                                        focus_pending: true,
                                     };
                                 }
                                 let can_toggle_admin =
@@ -1873,7 +1986,9 @@ impl SettingsApp {
                                         );
                                     }
                                 });
-                                let can_remove = user.name != "root" && !user.is_current;
+                                let can_remove = user.name != "root"
+                                    && !user.is_current
+                                    && (!user.is_admin || admin_count > 1);
                                 ui.with_disabled(!can_remove, |ui| {
                                     if ui.danger_button("Remove").clicked {
                                         self.modal.zero_secrets();
@@ -1929,6 +2044,8 @@ impl SettingsApp {
                     Some("Full name cannot contain colons or control characters.")
                 } else if self.new_user_pw.len() < 4 {
                     Some("Password must be at least 4 characters long.")
+                } else if !valid_secret_bytes(self.new_user_pw.as_bytes()) {
+                    Some("Password cannot contain line breaks or NUL bytes.")
                 } else if self.new_user_pw != self.new_user_pw_confirm {
                     Some("Passwords do not match.")
                 } else {
@@ -1951,8 +2068,8 @@ impl SettingsApp {
                         );
                         let desc = format!("Create user account '{}'", self.new_user_name.trim());
                         let pw_bytes = self.new_user_pw.as_bytes().to_vec();
-                        clear_secret_string(&mut self.new_user_pw);
-                        clear_secret_string(&mut self.new_user_pw_confirm);
+                        zero_string(&mut self.new_user_pw);
+                        zero_string(&mut self.new_user_pw_confirm);
                         self.new_user_name.clear();
                         self.new_user_full.clear();
                         self.new_user_admin = false;
@@ -1975,13 +2092,20 @@ impl SettingsApp {
             ui.column_with(StackLayout::column(metrics.space_2), |ui| {
                 ui.section_title("Current time");
                 let offset = timezone_offset_mins(&self.datetime.timezone);
-                let (time_str, date_str) =
-                    format_datetime(self.datetime.utc_seconds, offset, self.appearance.clock_24h);
+                let elapsed_secs = self
+                    .datetime_refreshed_at
+                    .map_or(0, |since| since.elapsed().as_secs());
+                let live_utc = self.datetime.utc_seconds.saturating_add(elapsed_secs);
+                let (date_str, time_str) =
+                    format_datetime(live_utc, offset, self.appearance.clock_24h);
                 ui.label_styled(&time_str, LabelStyle::PageTitle);
                 ui.label_styled(
                     &format!("{}  ({})", date_str, self.datetime.timezone),
                     LabelStyle::Secondary,
                 );
+                if matches!(self.backend, SettingsBackend::Live(_)) {
+                    ui.request_repaint_after(Duration::from_secs(1));
+                }
                 if ui
                     .toggle("Use 24-hour clock", &mut self.appearance.clock_24h)
                     .changed
@@ -2119,7 +2243,11 @@ impl SettingsApp {
                     .position(|l| l.name().eq_ignore_ascii_case(&self.input_prefs.layout))
                     .unwrap_or(0);
                 let titles: Vec<&str> = Layout::ALL.iter().map(|l| l.title()).collect();
-                if ui.combo_box("Layout", &titles, &mut selected_idx).changed {
+                let combo_resp = ui.combo_box("Layout", &titles, &mut selected_idx);
+                if ui.is_focused(combo_resp.id) {
+                    self.text_field_focused_cur = true;
+                }
+                if combo_resp.changed {
                     self.input_prefs.layout = String::from(Layout::ALL[selected_idx].name());
                     prefs_changed = true;
                     layout_changed = true;
@@ -2185,10 +2313,19 @@ impl SettingsApp {
                 ui.section_title("Mouse and pointer");
                 let mut speed = self.input_prefs.pointer_speed;
                 let speed_label = format!("Pointer speed ({:.2}x)", self.input_prefs.pointer_speed);
-                if ui.slider(&speed_label, &mut speed, 0.25, 2.5).changed {
+                if ui
+                    .slider(
+                        &speed_label,
+                        &mut speed,
+                        MIN_POINTER_SPEED,
+                        MAX_POINTER_SPEED,
+                    )
+                    .changed
+                {
                     let quantized = ((speed * 20.0 + 0.5) as i32) as f32 / 20.0;
                     if (quantized - self.input_prefs.pointer_speed).abs() >= 0.01 {
-                        self.input_prefs.pointer_speed = quantized.clamp(0.25, 2.5);
+                        self.input_prefs.pointer_speed =
+                            quantized.clamp(MIN_POINTER_SPEED, MAX_POINTER_SPEED);
                         prefs_changed = true;
                     }
                 }
@@ -2323,15 +2460,21 @@ impl SettingsApp {
         ui.card(|ui| {
             ui.column_with(StackLayout::column(metrics.space_2), |ui| {
                 ui.section_title("System services");
+                let init_offline = self.services_error.is_some();
                 if let Some(ref err) = self.services_error {
-                    ui.empty_state("server", "Service supervisor unavailable", err);
+                    if self.services.is_empty() {
+                        ui.empty_state("server", "Service supervisor unavailable", err);
+                    } else {
+                        ui.label_wrapped(err, LabelStyle::Warn);
+                    }
                 } else if self.services.is_empty() {
                     ui.empty_state(
                         "server",
                         "No managed services reported",
                         "The system supervisor returned an empty service list.",
                     );
-                } else {
+                }
+                if !self.services.is_empty() {
                     let list = self.services.clone();
                     for (idx, svc) in list.iter().enumerate() {
                         ui.push_id(("svc_row", idx), |ui| {
@@ -2344,30 +2487,32 @@ impl SettingsApp {
                             });
                             ui.row_with(StackLayout::row(metrics.space_2), |ui| {
                                 let running = svc.state == "running";
-                                if !running && ui.primary_button("Start").clicked {
-                                    self.prompt_privileged(
-                                        "service.start",
-                                        svc.name.clone(),
-                                        format!("Start service '{}'", svc.name),
-                                        None,
-                                    );
-                                }
-                                if running && ui.button("Stop").clicked {
-                                    self.prompt_privileged(
-                                        "service.stop",
-                                        svc.name.clone(),
-                                        format!("Stop service '{}'", svc.name),
-                                        None,
-                                    );
-                                }
-                                if ui.button("Restart").clicked {
-                                    self.prompt_privileged(
-                                        "service.restart",
-                                        svc.name.clone(),
-                                        format!("Restart service '{}'", svc.name),
-                                        None,
-                                    );
-                                }
+                                ui.with_disabled(init_offline, |ui| {
+                                    if !running && ui.primary_button("Start").clicked {
+                                        self.prompt_privileged(
+                                            "service.start",
+                                            svc.name.clone(),
+                                            format!("Start service '{}'", svc.name),
+                                            None,
+                                        );
+                                    }
+                                    if running && ui.button("Stop").clicked {
+                                        self.prompt_privileged(
+                                            "service.stop",
+                                            svc.name.clone(),
+                                            format!("Stop service '{}'", svc.name),
+                                            None,
+                                        );
+                                    }
+                                    if ui.button("Restart").clicked {
+                                        self.prompt_privileged(
+                                            "service.restart",
+                                            svc.name.clone(),
+                                            format!("Restart service '{}'", svc.name),
+                                            None,
+                                        );
+                                    }
+                                });
                                 if ui.button_styled("Log", ButtonStyle::Flat).clicked {
                                     self.request_service_log(svc.name.clone());
                                 }
@@ -2531,10 +2676,17 @@ impl SettingsApp {
                 }
                 FileChooserResult::Selected(chosen) => {
                     self.modal = ActiveModal::None;
-                    self.appearance.wallpaper = chosen.clone();
-                    self.save_and_broadcast_appearance();
-                    self.request_wallpaper_preview(chosen);
-                    self.set_banner("Updated desktop wallpaper.", ToastKind::Ok);
+                    if !is_valid_wallpaper_value(&chosen) {
+                        self.set_banner(
+                            "Wallpaper path is too long or contains invalid control characters.",
+                            ToastKind::Danger,
+                        );
+                    } else {
+                        self.appearance.wallpaper = chosen.trim().to_string();
+                        self.save_and_broadcast_appearance();
+                        self.request_wallpaper_preview(self.appearance.wallpaper.clone());
+                        self.set_banner("Updated desktop wallpaper.", ToastKind::Ok);
+                    }
                 }
             }
             return;
@@ -2554,6 +2706,7 @@ impl SettingsApp {
                 pending,
                 password,
                 error,
+                focus_pending,
             } = &mut self.modal
             {
                 let desc = pending.description.clone();
@@ -2564,28 +2717,38 @@ impl SettingsApp {
                             "Enter your password to apply this system-wide change via sudo.",
                             LabelStyle::Secondary,
                         );
-                        ui.text_field_with(
+                        let pw_resp = ui.text_field_with(
                             "sudo_pw_field",
                             password,
                             &TextFieldOptions::default()
                                 .placeholder("Password")
                                 .password(true),
                         );
+                        if *focus_pending {
+                            ui.request_focus(pw_resp.id);
+                            *focus_pending = false;
+                        }
                         if let Some(err) = error.as_deref() {
                             ui.label_wrapped(err, LabelStyle::Danger);
                         }
                         ui.row_with(StackLayout::row(metrics.space_2), |ui| {
-                            if ui.primary_button("Authenticate").clicked
-                                || ui.key_pressed(KEY_ENTER)
-                                || ui.key_pressed(KEY_KPENTER)
-                            {
+                            let auth_resp = ui.primary_button("Authenticate");
+                            let cancel_resp = ui.button("Cancel");
+                            let enter_submit = (ui.key_pressed(KEY_ENTER)
+                                || ui.key_pressed(KEY_KPENTER))
+                                && ui.focused_id() != Some(cancel_resp.id);
+                            if auth_resp.clicked || enter_submit {
                                 if password.is_empty() {
                                     *error = Some(String::from("Please enter your password."));
+                                } else if !valid_secret_bytes(password.as_bytes()) {
+                                    *error = Some(String::from(
+                                        "Password cannot contain line breaks or NUL bytes.",
+                                    ));
                                 } else {
                                     action = Some(true);
                                 }
                             }
-                            if ui.button("Cancel").clicked || ui.key_pressed(KEY_ESC) {
+                            if cancel_resp.clicked || ui.key_pressed(KEY_ESC) {
                                 action = Some(false);
                             }
                         });
@@ -2594,16 +2757,21 @@ impl SettingsApp {
             }
             match action {
                 Some(true) => {
-                    let old = core::mem::replace(&mut self.modal, ActiveModal::None);
+                    let mut old = core::mem::replace(&mut self.modal, ActiveModal::None);
                     if let ActiveModal::SudoPrompt {
-                        pending,
-                        mut password,
-                        ..
-                    } = old
+                        pending, password, ..
+                    } = &mut old
                     {
+                        let taken = PendingPrivileged {
+                            key: core::mem::take(&mut pending.key),
+                            value: core::mem::take(&mut pending.value),
+                            description: core::mem::take(&mut pending.description),
+                            secret_stdin: pending.secret_stdin.take(),
+                        };
                         let pw_bytes = password.as_bytes().to_vec();
-                        clear_secret_string(&mut password);
-                        self.execute_privileged(pending, pw_bytes);
+                        zero_string(password);
+                        drop(old);
+                        self.execute_privileged(taken, pw_bytes);
                     }
                 }
                 Some(false) => {
@@ -2631,6 +2799,7 @@ impl SettingsApp {
                 new_pw,
                 confirm_pw,
                 error,
+                focus_pending,
             } = &mut self.modal
             {
                 let uname = username.clone();
@@ -2640,13 +2809,17 @@ impl SettingsApp {
                             &format!("Set a new password for '{uname}'."),
                             LabelStyle::Body,
                         );
-                        ui.text_field_with(
+                        let new_resp = ui.text_field_with(
                             "chg_new_pw",
                             new_pw,
                             &TextFieldOptions::default()
                                 .placeholder("New password (at least 4 characters)")
                                 .password(true),
                         );
+                        if *focus_pending {
+                            ui.request_focus(new_resp.id);
+                            *focus_pending = false;
+                        }
                         ui.text_field_with(
                             "chg_confirm_pw",
                             confirm_pw,
@@ -2658,10 +2831,19 @@ impl SettingsApp {
                             ui.label_wrapped(err, LabelStyle::Danger);
                         }
                         ui.row_with(StackLayout::row(metrics.space_2), |ui| {
-                            if ui.primary_button("Continue").clicked {
+                            let cont_resp = ui.primary_button("Continue");
+                            let cancel_resp = ui.button("Cancel");
+                            let enter_submit = (ui.key_pressed(KEY_ENTER)
+                                || ui.key_pressed(KEY_KPENTER))
+                                && ui.focused_id() != Some(cancel_resp.id);
+                            if cont_resp.clicked || enter_submit {
                                 if new_pw.len() < 4 {
                                     *error = Some(String::from(
                                         "Password must be at least 4 characters long.",
+                                    ));
+                                } else if !valid_secret_bytes(new_pw.as_bytes()) {
+                                    *error = Some(String::from(
+                                        "Password cannot contain line breaks or NUL bytes.",
                                     ));
                                 } else if *new_pw != *confirm_pw {
                                     *error = Some(String::from("Passwords do not match."));
@@ -2669,7 +2851,7 @@ impl SettingsApp {
                                     proceed = Some((uname.clone(), new_pw.as_bytes().to_vec()));
                                 }
                             }
-                            if ui.button("Cancel").clicked || ui.key_pressed(KEY_ESC) {
+                            if cancel_resp.clicked || ui.key_pressed(KEY_ESC) {
                                 cancel = true;
                             }
                         });
@@ -2693,7 +2875,8 @@ impl SettingsApp {
         }
 
         // Confirm remove user dialog.
-        if let ActiveModal::ConfirmRemoveUser { username } = self.modal.clone() {
+        if let ActiveModal::ConfirmRemoveUser { username } = &self.modal {
+            let username = username.clone();
             let mut confirmed = false;
             let mut cancel = false;
             let spec = DialogSpec {
@@ -2739,8 +2922,8 @@ impl SettingsApp {
 impl Drop for SettingsApp {
     fn drop(&mut self) {
         self.modal.zero_secrets();
-        clear_secret_string(&mut self.new_user_pw);
-        clear_secret_string(&mut self.new_user_pw_confirm);
+        zero_string(&mut self.new_user_pw);
+        zero_string(&mut self.new_user_pw_confirm);
         if self.pending_resize_save.is_some() {
             self.pending_resize_save = None;
             self.save_settings_config();
@@ -2792,8 +2975,8 @@ impl App for SettingsApp {
         if let Some(acc) = Accent::from_name(&appearance.accent) {
             self.appearance.accent = acc;
         }
-        if !appearance.wallpaper.is_empty() {
-            self.appearance.wallpaper = appearance.wallpaper.clone();
+        if is_valid_wallpaper_value(&appearance.wallpaper) {
+            self.appearance.wallpaper = appearance.wallpaper.trim().to_string();
         }
         let sc = appearance.scale();
         if (0.5..=3.0).contains(&sc) {
@@ -2803,6 +2986,7 @@ impl App for SettingsApp {
             self.appearance.font_size = appearance.font_size;
         }
         self.appearance.reduce_motion = appearance.reduce_motion;
+        self.appearance.clock_24h = appearance.clock_24h;
     }
 }
 
@@ -2877,14 +3061,4 @@ fn service_badge_tone(state: &str) -> BadgeTone {
         "starting" | "restarting" | "stopping" => BadgeTone::Warn,
         _ => BadgeTone::Neutral,
     }
-}
-
-fn clear_secret_string(s: &mut String) {
-    // Overwrite bytes in place before dropping so password data does not linger.
-    let len = s.len();
-    s.clear();
-    for _ in 0..len {
-        s.push('\0');
-    }
-    s.clear();
 }

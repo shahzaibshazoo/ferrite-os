@@ -4,12 +4,13 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use fe_abi::sys::text as abi_text;
 use fe_ssh::{AuthorizedKeys, PublicKey};
 use fe_ulib::Errno;
 use fe_ulib::fs::{self, Permissions};
-use fe_ulib::io::{Read, Write};
+use fe_ulib::io::{Read, Seek, SeekFrom, Write};
 use fe_ulib::net::LocalStream;
 use fe_ulib::path;
 use fe_ulib::poll;
@@ -175,18 +176,37 @@ impl Default for RemoteAccessSnapshot {
 }
 
 impl RemoteAccessSnapshot {
-    /// Exact SSH-tunneled VNC connection command for `remoted`.
-    pub fn vnc_connect_command(&self) -> String {
-        let display_num = self.remoted_port.saturating_sub(5900);
-        let ssh_part = if self.ssh_port == 22 || self.ssh_port == 0 {
-            format!("{}@{}", self.current_user, self.ssh_host)
-        } else {
-            format!("{}@{}:{}", self.current_user, self.ssh_host, self.ssh_port)
-        };
-        format!("vncviewer -via {ssh_part} localhost:{display_num}")
+    /// Returns true if `remoted` only listens on loopback and therefore requires an SSH tunnel.
+    pub fn remoted_is_loopback(&self) -> bool {
+        let l = self.remoted_listen.trim();
+        l.is_empty() || l == "127.0.0.1" || l == "localhost" || l == "::1"
     }
 
-    /// Explicit two-step SSH port-forward command for any VNC client.
+    /// Formats a standard VNC viewer `host:display` or `host::port` target.
+    fn format_vnc_target(host: &str, port: u16) -> String {
+        if (5900..=5999).contains(&port) {
+            format!("{host}:{}", port - 5900)
+        } else {
+            format!("{host}::{port}")
+        }
+    }
+
+    /// Exact VNC viewer command (via local tunnel when loopback-only, or direct host on LAN).
+    pub fn vnc_connect_command(&self) -> String {
+        if self.remoted_is_loopback() {
+            format!(
+                "vncviewer {}",
+                Self::format_vnc_target("127.0.0.1", self.remoted_port)
+            )
+        } else {
+            format!(
+                "vncviewer {}",
+                Self::format_vnc_target(&self.ssh_host, self.remoted_port)
+            )
+        }
+    }
+
+    /// Explicit SSH port-forward command for connecting securely to `remoted`.
     pub fn vnc_tunnel_command(&self) -> String {
         let port = self.remoted_port;
         if self.ssh_port == 22 || self.ssh_port == 0 {
@@ -1061,17 +1081,68 @@ pub fn load_network(env: &SystemEnv) -> NetworkConfigState {
     out
 }
 
+/// Reads a regular, non-symlink file into memory up to `limit` bytes.
+fn read_regular_text_bounded(file_path: &str, limit: usize) -> Result<Option<String>, String> {
+    let meta = match fs::symlink_metadata(file_path) {
+        Ok(m) => m,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(e) => return Err(format!("Could not inspect '{file_path}': {e}")),
+    };
+    if meta.is_symlink() {
+        return Err(format!("Refusing to read symbolic link '{file_path}'."));
+    }
+    if !meta.is_file() {
+        return Err(format!("'{file_path}' is not a regular file."));
+    }
+    if meta.len() > limit as u64 {
+        return Err(format!("'{file_path}' exceeds {} KiB limit.", limit / 1024));
+    }
+    let mut file =
+        fs::File::open(file_path).map_err(|e| format!("Could not open '{file_path}': {e}"))?;
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(limit));
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|e| format!("Could not read '{file_path}': {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if raw.len().saturating_add(n) > limit {
+            return Err(format!("'{file_path}' exceeds {} KiB limit.", limit / 1024));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    String::from_utf8(raw)
+        .map(Some)
+        .map_err(|_| format!("'{file_path}' is not valid UTF-8."))
+}
+
+/// Ensures `~/.ssh` is not a symbolic link or non-directory when present.
+fn check_ssh_dir_safe(ssh_dir: &str) -> Result<(), String> {
+    match fs::symlink_metadata(ssh_dir) {
+        Ok(meta) => {
+            if meta.is_symlink() {
+                return Err(format!("Refusing to use symbolic link '{ssh_dir}'."));
+            }
+            if !meta.is_dir() {
+                return Err(format!("'{ssh_dir}' is not a directory."));
+            }
+            Ok(())
+        }
+        Err(Errno::ENOENT) => Ok(()),
+        Err(e) => Err(format!("Could not inspect '{ssh_dir}': {e}")),
+    }
+}
+
 /// Reads `~/.ssh/authorized_keys` and extracts algorithm, comment and SHA-256 fingerprint.
 pub fn load_authorized_keys(home: &str) -> Result<Vec<AuthKeyEntry>, String> {
-    let auth_path = path::join(&path::join(home, ".ssh"), "authorized_keys");
-    let text = match fs::read_to_string(&auth_path) {
-        Ok(t) => t,
-        Err(Errno::ENOENT) => return Ok(Vec::new()),
-        Err(e) => return Err(format!("Could not read '{auth_path}': {e}")),
+    let ssh_dir = path::join(home, ".ssh");
+    check_ssh_dir_safe(&ssh_dir)?;
+    let auth_path = path::join(&ssh_dir, "authorized_keys");
+    let Some(text) = read_regular_text_bounded(&auth_path, MAX_AUTH_KEYS_BYTES)? else {
+        return Ok(Vec::new());
     };
-    if text.len() > MAX_AUTH_KEYS_BYTES {
-        return Err(String::from("authorized_keys file exceeds 256 KiB limit."));
-    }
     let parsed = AuthorizedKeys::parse(&text);
     let mut entries = Vec::new();
     for entry in parsed.entries() {
@@ -1126,10 +1197,20 @@ pub fn remove_authorized_key(home: &str, fingerprint: &str) -> Result<bool, Stri
 /// Atomically writes `~/.ssh/authorized_keys` with strict `0700` / `0600` permissions.
 pub fn save_authorized_keys(home: &str, entries: &[AuthKeyEntry]) -> Result<(), String> {
     let ssh_dir = path::join(home, ".ssh");
+    check_ssh_dir_safe(&ssh_dir)?;
     fs::create_dir_all(&ssh_dir).map_err(|e| format!("Could not create '{ssh_dir}': {e}"))?;
-    let _ = fs::set_permissions(&ssh_dir, Permissions::from_mode(0o700));
+    check_ssh_dir_safe(&ssh_dir)?;
+    fs::set_permissions(&ssh_dir, Permissions::from_mode(0o700))
+        .map_err(|e| format!("Could not set 0700 permissions on '{ssh_dir}': {e}"))?;
 
     let auth_path = path::join(&ssh_dir, "authorized_keys");
+    if let Ok(meta) = fs::symlink_metadata(&auth_path)
+        && (meta.is_symlink() || !meta.is_file())
+    {
+        return Err(format!(
+            "Refusing to overwrite non-regular file or symbolic link '{auth_path}'."
+        ));
+    }
     let mut body = String::new();
     for entry in entries {
         body.push_str(&entry.raw_line);
@@ -1290,6 +1371,15 @@ pub fn load_storage_mounts(env: &SystemEnv) -> Vec<StorageMount> {
 
 /// Scans top-level user/system folders with bounded depth and entry count to show what uses space.
 pub fn scan_storage_breakdown(env: &SystemEnv) -> Vec<StorageUsageItem> {
+    let never_cancel = AtomicBool::new(false);
+    scan_storage_breakdown_cancellable(env, &never_cancel)
+}
+
+/// Cancellable variant of [`scan_storage_breakdown`] used by the background worker on shutdown.
+pub fn scan_storage_breakdown_cancellable(
+    env: &SystemEnv,
+    cancel: &AtomicBool,
+) -> Vec<StorageUsageItem> {
     let targets = [
         ("Home folder", env.home.clone()),
         ("System files (/usr)", env.resolve("/usr")),
@@ -1299,12 +1389,16 @@ pub fn scan_storage_breakdown(env: &SystemEnv) -> Vec<StorageUsageItem> {
     ];
     let mut out = Vec::new();
     for (label, dir) in targets {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         if let Ok(meta) = fs::symlink_metadata(&dir)
+            && !meta.is_symlink()
             && meta.is_dir()
         {
             let mut visited = 0usize;
             let mut truncated = false;
-            let bytes = dir_size_bounded(&dir, 0, &mut visited, &mut truncated);
+            let bytes = dir_size_bounded(&dir, 0, &mut visited, &mut truncated, cancel);
             out.push(StorageUsageItem {
                 label: String::from(label),
                 path: dir,
@@ -1317,8 +1411,14 @@ pub fn scan_storage_breakdown(env: &SystemEnv) -> Vec<StorageUsageItem> {
     out
 }
 
-fn dir_size_bounded(dir: &str, depth: usize, visited: &mut usize, truncated: &mut bool) -> u64 {
-    if depth >= MAX_SCAN_DEPTH || *visited >= MAX_SCAN_ENTRIES {
+fn dir_size_bounded(
+    dir: &str,
+    depth: usize,
+    visited: &mut usize,
+    truncated: &mut bool,
+    cancel: &AtomicBool,
+) -> u64 {
+    if cancel.load(Ordering::Relaxed) || depth >= MAX_SCAN_DEPTH || *visited >= MAX_SCAN_ENTRIES {
         *truncated = true;
         return 0;
     }
@@ -1327,7 +1427,7 @@ fn dir_size_bounded(dir: &str, depth: usize, visited: &mut usize, truncated: &mu
     };
     let mut total = 0u64;
     for entry in entries {
-        if *visited >= MAX_SCAN_ENTRIES {
+        if cancel.load(Ordering::Relaxed) || *visited >= MAX_SCAN_ENTRIES {
             *truncated = true;
             break;
         }
@@ -1347,7 +1447,13 @@ fn dir_size_bounded(dir: &str, depth: usize, visited: &mut usize, truncated: &mu
             continue;
         }
         if meta.is_dir() {
-            total = total.saturating_add(dir_size_bounded(&child, depth + 1, visited, truncated));
+            total = total.saturating_add(dir_size_bounded(
+                &child,
+                depth + 1,
+                visited,
+                truncated,
+                cancel,
+            ));
         } else {
             total = total.saturating_add(meta.len());
         }
@@ -1374,10 +1480,18 @@ pub fn init_control_request(
     let settle = Duration::from_millis(80);
     loop {
         let finished = parse_init_outcome(&raw);
+        let now = Instant::now();
+        if now >= deadline {
+            if finished.is_some() {
+                break;
+            }
+            return Err(String::from("Timed out waiting for init response."));
+        }
+        let remaining = deadline.saturating_duration_since(now);
         let wait = if finished.is_some() {
-            settle
+            settle.min(remaining)
         } else {
-            deadline.saturating_duration_since(Instant::now())
+            remaining
         };
         let ready = match poll::wait_readable(&stream, Some(wait)) {
             Ok(r) => r,
@@ -1491,19 +1605,39 @@ pub fn load_service_log(env: &SystemEnv, service: &str) -> Result<String, String
         return Ok(lines.join("\n"));
     }
     let log_path = env.resolve(&format!("/var/log/{valid}.log"));
-    match fs::read(&log_path) {
-        Ok(bytes) => {
-            let start = bytes.len().saturating_sub(MAX_LOG_TAIL_BYTES);
-            let tail = String::from_utf8_lossy(&bytes[start..]).into_owned();
-            if tail.trim().is_empty() {
-                Ok(String::from("(Log file is empty.)"))
-            } else {
-                Ok(tail)
-            }
-        }
-        Err(_) => Err(format!(
+    let meta = fs::symlink_metadata(&log_path).map_err(|_| {
+        format!(
             "No log available for '{valid}' (init socket unreachable and '{log_path}' not found)."
-        )),
+        )
+    })?;
+    if meta.is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "Refusing to read non-regular log file '{log_path}'."
+        ));
+    }
+    let mut file =
+        fs::File::open(&log_path).map_err(|e| format!("Could not open log '{log_path}': {e}"))?;
+    let start_offset = meta.len().saturating_sub(MAX_LOG_TAIL_BYTES as u64);
+    if start_offset > 0 {
+        let _ = file.seek(SeekFrom::Start(start_offset));
+    }
+    let mut bytes =
+        Vec::with_capacity((meta.len() - start_offset).min(MAX_LOG_TAIL_BYTES as u64) as usize);
+    let mut chunk = [0u8; 4096];
+    while bytes.len() < MAX_LOG_TAIL_BYTES {
+        let want = (MAX_LOG_TAIL_BYTES - bytes.len()).min(chunk.len());
+        match file.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(format!("Could not read log '{log_path}': {e}")),
+        }
+    }
+    let tail = String::from_utf8_lossy(&bytes).into_owned();
+    if tail.trim().is_empty() {
+        Ok(String::from("(Log file is empty.)"))
+    } else {
+        Ok(tail)
     }
 }
 
@@ -1521,8 +1655,16 @@ pub fn load_about(env: &SystemEnv) -> AboutSnapshot {
         out.machine = u.machine;
         out.hostname = u.hostname;
     } else {
-        out.hostname = env.resolve("/etc/ferrite.conf");
-        out.hostname = String::from("ferrite");
+        out.hostname = fs::read_to_string(&env.resolve("/etc/ferrite.conf"))
+            .ok()
+            .and_then(|t| {
+                Config::parse(&t)
+                    .get("hostname")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            })
+            .unwrap_or_else(|| String::from("ferrite"));
     }
 
     match sys::info() {

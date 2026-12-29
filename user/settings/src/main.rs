@@ -9,13 +9,16 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use fe_abi::tty::ECHO;
 use fe_display::WindowKind;
 use fe_ui::{Size, WindowOptions, run_with_proxy};
 use fe_ulib::io::{Read, Write};
+use fe_ulib::term::{self, Termios};
 use fe_ulib::{env, eprintln, io, println};
 
 use settings::config::{
     LaunchArgs, MIN_WINDOW_H, MIN_WINDOW_W, SettingsConfig, SettingsPage, default_settings_path,
+    zero_bytes, zero_vec,
 };
 use settings::{ApplyRequest, SettingsApp, run_apply};
 
@@ -34,6 +37,11 @@ fn main() -> i32 {
         println!("settings 0.1.0 (Ferrite OS)");
         return 0;
     }
+    if let Some(ref err) = launch.cli_error {
+        eprintln!("settings: {err}");
+        print_usage();
+        return 2;
+    }
     if let Some(ref unknown) = launch.unknown_page {
         eprintln!("settings: unknown page '{unknown}'.");
         eprintln!(
@@ -43,7 +51,7 @@ fn main() -> i32 {
     }
 
     if let Some((key, value)) = launch.apply {
-        return run_privileged_helper(&key, &value, launch.root.as_deref());
+        return run_privileged_helper(&key, &value);
     }
 
     let cfg = default_settings_path()
@@ -77,9 +85,33 @@ fn main() -> i32 {
     }
 }
 
-fn run_privileged_helper(key: &str, value: &str, root: Option<&str>) -> i32 {
+/// Restores terminal attributes (including `ECHO`) when dropped.
+struct EchoGuard {
+    saved: Termios,
+}
+
+impl EchoGuard {
+    fn disable_on_stdin() -> Option<EchoGuard> {
+        let stdin = io::stdin();
+        let saved = term::attributes(&stdin).ok()?;
+        let mut no_echo = saved;
+        no_echo.lflag &= !ECHO;
+        term::set_attributes(&stdin, &no_echo).ok()?;
+        Some(EchoGuard { saved })
+    }
+}
+
+impl Drop for EchoGuard {
+    fn drop(&mut self) {
+        let stdin = io::stdin();
+        let _ = term::set_attributes(&stdin, &self.saved);
+    }
+}
+
+fn run_privileged_helper(key: &str, value: &str) -> i32 {
     let needs_secret = matches!(key, "user.add" | "user.passwd");
     let mut secret = if needs_secret {
+        let _echo_guard = EchoGuard::disable_on_stdin();
         let mut out = io::stdout();
         let _ = out.write_all(b"FERRITE_SECRET_PROMPT\n");
         let _ = out.flush();
@@ -95,15 +127,10 @@ fn run_privileged_helper(key: &str, value: &str, root: Option<&str>) -> i32 {
     };
 
     let mut req = ApplyRequest::new(key, value);
-    if let Some(r) = root {
-        req.root = String::from(r);
-    }
     req.secret = secret.take();
 
     let result = run_apply(&req);
-    if let Some(mut sec) = req.secret {
-        sec.fill(0);
-    }
+    drop(req);
     match result {
         Ok(msg) => {
             println!("{msg}");
@@ -118,7 +145,7 @@ fn run_privileged_helper(key: &str, value: &str, root: Option<&str>) -> i32 {
 
 fn read_secret_line() -> Result<Vec<u8>, &'static str> {
     let mut stdin = io::stdin();
-    let mut line = Vec::new();
+    let mut line = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     loop {
         match stdin.read(&mut byte) {
@@ -127,22 +154,34 @@ fn read_secret_line() -> Result<Vec<u8>, &'static str> {
                 if byte[0] == b'\n' {
                     break;
                 }
+                if byte[0] == 0 {
+                    zero_bytes(&mut byte);
+                    zero_vec(&mut line);
+                    return Err("Secret input cannot contain NUL bytes.");
+                }
                 if byte[0] != b'\r' {
                     if line.len() >= 1024 {
+                        zero_bytes(&mut byte);
+                        zero_vec(&mut line);
                         return Err("Secret input is too long.");
                     }
                     line.push(byte[0]);
                 }
             }
-            Err(_) => return Err("Could not read secret input from standard input."),
+            Err(_) => {
+                zero_bytes(&mut byte);
+                zero_vec(&mut line);
+                return Err("Could not read secret input from standard input.");
+            }
         }
     }
+    zero_bytes(&mut byte);
     Ok(line)
 }
 
 fn print_usage() {
     println!("Usage: settings [PAGE]");
-    println!("       settings --apply KEY VALUE [--root DIR]");
+    println!("       settings --apply KEY VALUE");
     println!();
     println!("Pages:");
     for page in SettingsPage::ALL {

@@ -7,6 +7,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use fe_display::{Appearance, Connection, Request};
 use fe_image::{Image, Limits};
@@ -20,17 +21,24 @@ use fe_ulib::term::Pty;
 use fe_ulib::thread::{self, JoinHandle};
 use fe_ulib::time::Instant;
 
+use crate::config::{valid_secret_bytes, zero_bytes, zero_vec};
 use crate::system::{
     AboutSnapshot, DateTimeSnapshot, NetworkConfigState, RemoteAccessSnapshot, ServiceEntry,
     StorageMount, StorageUsageItem, SystemEnv, UserEntry, load_about, load_datetime, load_network,
     load_remote_access, load_service_log, load_services, load_storage_mounts, load_users,
-    scan_storage_breakdown,
+    scan_storage_breakdown_cancellable,
 };
 
 /// Maximum file size (32 MiB) accepted when decoding a custom wallpaper thumbnail.
 const MAX_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
 /// Dedicated stack size for the worker thread (enough for image decoding and PTY I/O).
 const WORKER_STACK_BYTES: usize = 256 * 1024;
+/// Maximum bytes buffered from the privileged helper PTY (64 KiB).
+const MAX_HELPER_OUTPUT_BYTES: usize = 64 * 1024;
+/// Trusted installed path for the system `sudo` binary on Ferrite OS.
+const TRUSTED_SUDO_BIN: &str = "/bin/sudo";
+/// Trusted installed path for the system `settings` binary on Ferrite OS.
+const TRUSTED_SETTINGS_BIN: &str = "/bin/settings";
 
 /// Work submitted from the UI thread to the background worker.
 #[derive(Debug)]
@@ -66,16 +74,16 @@ impl WorkerTask {
             ..
         } = self
         {
-            sudo_password.fill(0);
+            zero_vec(sudo_password);
             if let Some(sec) = secret_stdin.as_mut() {
-                sec.fill(0);
+                zero_vec(sec);
             }
         }
     }
 
     fn unavailable_outcome(mut self) -> WorkerOutcome {
         self.zero_secrets();
-        match self {
+        match &self {
             WorkerTask::RefreshAll => WorkerOutcome::WorkerUnavailable(String::from(
                 "Background worker could not start; system refresh unavailable.",
             )),
@@ -83,15 +91,15 @@ impl WorkerTask {
                 "Background worker could not start; storage scan unavailable.",
             )),
             WorkerTask::LoadServiceLog(service) => WorkerOutcome::ServiceLog {
-                service,
+                service: service.clone(),
                 result: Err(String::from("Background worker thread is unavailable.")),
             },
             WorkerTask::LoadWallpaperPreview(path) => WorkerOutcome::WallpaperPreview {
-                path,
+                path: path.clone(),
                 result: Err(String::from("Background worker thread is unavailable.")),
             },
             WorkerTask::RunPrivileged { key, .. } => WorkerOutcome::PrivilegedDone {
-                key,
+                key: key.clone(),
                 result: Err(String::from(
                     "Background worker thread is unavailable; could not run administrator helper.",
                 )),
@@ -103,6 +111,12 @@ impl WorkerTask {
                 String::from("Background worker thread is unavailable."),
             )),
         }
+    }
+}
+
+impl Drop for WorkerTask {
+    fn drop(&mut self) {
+        self.zero_secrets();
     }
 }
 
@@ -151,6 +165,7 @@ struct SharedState {
 /// Non-blocking background worker owned by `SettingsApp`.
 pub struct SettingsWorker {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
+    cancel_scan: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     proxy: Option<Proxy>,
 }
@@ -167,21 +182,24 @@ impl SettingsWorker {
             }),
             Condvar::new(),
         ));
+        let cancel_scan = Arc::new(AtomicBool::new(false));
         let shared_bg = Arc::clone(&shared);
+        let cancel_bg = Arc::clone(&cancel_scan);
         let proxy_bg = proxy.clone();
         let handle = thread::Builder::new()
             .name(String::from("settings-worker"))
             .stack_size(WORKER_STACK_BYTES)
-            .spawn(move || worker_loop(env, proxy_bg, shared_bg))
+            .spawn(move || worker_loop(env, proxy_bg, shared_bg, cancel_bg))
             .ok();
         SettingsWorker {
             shared,
+            cancel_scan,
             handle,
             proxy,
         }
     }
 
-    /// Enqueues a background task without blocking.
+    /// Enqueues a background task without blocking, coalescing redundant queued tasks.
     ///
     /// If the worker thread failed to spawn, records an immediate failure outcome
     /// instead of leaving `is_busy()` permanently true.
@@ -198,6 +216,27 @@ impl SettingsWorker {
                 p.wake();
             }
             return;
+        }
+        match &task {
+            WorkerTask::RefreshAll => {
+                if g.tasks.iter().any(|t| matches!(t, WorkerTask::RefreshAll)) {
+                    return;
+                }
+            }
+            WorkerTask::ScanStorage => {
+                if g.tasks.iter().any(|t| matches!(t, WorkerTask::ScanStorage)) {
+                    return;
+                }
+            }
+            WorkerTask::BroadcastAppearance(_) => {
+                g.tasks
+                    .retain(|t| !matches!(t, WorkerTask::BroadcastAppearance(_)));
+            }
+            WorkerTask::BroadcastKeyboardLayout(_) => {
+                g.tasks
+                    .retain(|t| !matches!(t, WorkerTask::BroadcastKeyboardLayout(_)));
+            }
+            _ => {}
         }
         g.tasks.push_back(task);
         g.busy = true;
@@ -225,6 +264,7 @@ impl SettingsWorker {
 
 impl Drop for SettingsWorker {
     fn drop(&mut self) {
+        self.cancel_scan.store(true, Ordering::Relaxed);
         {
             let mut g = match self.shared.0.lock() {
                 Ok(g) => g,
@@ -242,7 +282,12 @@ impl Drop for SettingsWorker {
     }
 }
 
-fn worker_loop(env: SystemEnv, proxy: Option<Proxy>, shared: Arc<(Mutex<SharedState>, Condvar)>) {
+fn worker_loop(
+    env: SystemEnv,
+    proxy: Option<Proxy>,
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+    cancel_scan: Arc<AtomicBool>,
+) {
     loop {
         let task = {
             let mut g = match shared.0.lock() {
@@ -264,7 +309,7 @@ fn worker_loop(env: SystemEnv, proxy: Option<Proxy>, shared: Arc<(Mutex<SharedSt
             }
         };
 
-        let outcome = match task {
+        let outcome = match &task {
             WorkerTask::RefreshAll => {
                 let network = load_network(&env);
                 let (services, services_error) = load_services(&env);
@@ -284,35 +329,43 @@ fn worker_loop(env: SystemEnv, proxy: Option<Proxy>, shared: Arc<(Mutex<SharedSt
                     about,
                 }))
             }
-            WorkerTask::ScanStorage => WorkerOutcome::StorageScanned(scan_storage_breakdown(&env)),
+            WorkerTask::ScanStorage => WorkerOutcome::StorageScanned(
+                scan_storage_breakdown_cancellable(&env, &cancel_scan),
+            ),
             WorkerTask::LoadServiceLog(service) => {
-                let result = load_service_log(&env, &service);
-                WorkerOutcome::ServiceLog { service, result }
+                let result = load_service_log(&env, service);
+                WorkerOutcome::ServiceLog {
+                    service: service.clone(),
+                    result,
+                }
             }
             WorkerTask::LoadWallpaperPreview(path) => {
-                let result = decode_wallpaper_thumb(&path);
-                WorkerOutcome::WallpaperPreview { path, result }
+                let result = decode_wallpaper_thumb(path);
+                WorkerOutcome::WallpaperPreview {
+                    path: path.clone(),
+                    result,
+                }
             }
             WorkerTask::RunPrivileged {
                 key,
                 value,
-                mut sudo_password,
-                mut secret_stdin,
+                sudo_password,
+                secret_stdin,
             } => {
-                let result = run_sudo_apply(&key, &value, &sudo_password, secret_stdin.as_deref());
-                sudo_password.fill(0);
-                if let Some(sec) = &mut secret_stdin {
-                    sec.fill(0);
+                let result = run_sudo_apply(key, value, sudo_password, secret_stdin.as_deref());
+                WorkerOutcome::PrivilegedDone {
+                    key: key.clone(),
+                    result,
                 }
-                WorkerOutcome::PrivilegedDone { key, result }
             }
-            WorkerTask::BroadcastAppearance(app) => {
-                WorkerOutcome::AppearanceSent(send_display_request(Request::SetAppearance(app)))
-            }
+            WorkerTask::BroadcastAppearance(app) => WorkerOutcome::AppearanceSent(
+                send_display_request(Request::SetAppearance(app.clone())),
+            ),
             WorkerTask::BroadcastKeyboardLayout(name) => WorkerOutcome::KeyboardLayoutSent(
-                send_display_request(Request::SetKeyboardLayout { name }),
+                send_display_request(Request::SetKeyboardLayout { name: name.clone() }),
             ),
         };
+        drop(task);
 
         {
             let mut g = match shared.0.lock() {
@@ -405,18 +458,26 @@ fn scale_nearest(src: &Image, dst_w: u32, dst_h: u32) -> Result<Image, String> {
     Ok(dst)
 }
 
-/// Runs `sudo settings --apply KEY VALUE` inside a PTY so `sudo` can read the password
-/// safely without printing it to logs or passing it on the command line.
+/// Runs `/bin/sudo -k -- /bin/settings --apply KEY VALUE` inside a PTY so `sudo`
+/// reads the password safely without printing it to logs or passing it on the command line.
 fn run_sudo_apply(
     key: &str,
     value: &str,
     sudo_password: &[u8],
     secret_stdin: Option<&[u8]>,
 ) -> Result<String, String> {
-    let self_bin = fe_ulib::env::args()
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| String::from("/usr/bin/settings"));
+    if sudo_password.is_empty() || !valid_secret_bytes(sudo_password) {
+        return Err(String::from(
+            "Administrator password is empty or contains invalid control bytes.",
+        ));
+    }
+    if let Some(sec) = secret_stdin
+        && !valid_secret_bytes(sec)
+    {
+        return Err(String::from(
+            "Password cannot contain line breaks or NUL bytes.",
+        ));
+    }
 
     let mut pty = Pty::open()
         .map_err(|e| format!("Could not open terminal for administrator helper ({e})."))?;
@@ -430,9 +491,10 @@ fn run_sudo_apply(
         .map_err(|e| format!("Could not clone helper terminal stdout ({e})."))?;
     let slave_err = pty.slave;
 
-    let mut cmd = Command::new("sudo");
-    cmd.arg("--")
-        .arg(&self_bin)
+    let mut cmd = Command::new(TRUSTED_SUDO_BIN);
+    cmd.arg("-k")
+        .arg("--")
+        .arg(TRUSTED_SETTINGS_BIN)
         .arg("--apply")
         .arg(key)
         .arg(value)
@@ -452,51 +514,97 @@ fn run_sudo_apply(
     let mut sent_sudo_pw = false;
     let mut sent_secret = secret_stdin.is_none();
 
-    loop {
+    let result = loop {
         if let Ok(Some(status)) = child.try_wait() {
-            while let Ok(true) = poll::wait_readable(&pty.master, Some(Duration::from_millis(20))) {
+            while output.len() < MAX_HELPER_OUTPUT_BYTES
+                && let Ok(true) = poll::wait_readable(&pty.master, Some(Duration::from_millis(20)))
+            {
                 match pty.master.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => output.extend_from_slice(&buf[..n]),
+                    Ok(n) => {
+                        let keep = n.min(MAX_HELPER_OUTPUT_BYTES - output.len());
+                        output.extend_from_slice(&buf[..keep]);
+                    }
                 }
             }
-            let text = String::from_utf8_lossy(&output).trim().to_string();
+            let text = String::from_utf8_lossy(&output);
             if status.success() {
-                let last_line = text.lines().last().unwrap_or("Setting updated.").trim();
-                return Ok(last_line.to_string());
+                let last_line = text
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty() && !l.contains("FERRITE_SECRET_PROMPT"))
+                    .unwrap_or("Setting updated.")
+                    .trim();
+                break Ok(last_line.to_string());
             }
             let err_line = text
                 .lines()
                 .rev()
-                .find(|l| !l.trim().is_empty() && !l.contains("[sudo] password"))
+                .find(|l| {
+                    let t = l.trim();
+                    !t.is_empty()
+                        && !t.contains("[sudo] password")
+                        && !t.contains("FERRITE_SECRET_PROMPT")
+                })
                 .unwrap_or("Administrator authentication failed or helper rejected the value.");
-            return Err(err_line.trim().to_string());
+            break Err(err_line.trim().to_string());
         }
 
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(String::from("Timed out waiting for administrator helper."));
+            break Err(String::from("Timed out waiting for administrator helper."));
         }
 
         if let Ok(true) = poll::wait_readable(&pty.master, Some(Duration::from_millis(50)))
             && let Ok(n) = pty.master.read(&mut buf)
             && n > 0
         {
-            output.extend_from_slice(&buf[..n]);
+            if output.len() < MAX_HELPER_OUTPUT_BYTES {
+                let keep = n.min(MAX_HELPER_OUTPUT_BYTES - output.len());
+                output.extend_from_slice(&buf[..keep]);
+            }
             let text = String::from_utf8_lossy(&output);
-            if !sent_sudo_pw && text.contains("password for") {
-                let _ = pty.master.write_all(sudo_password);
-                let _ = pty.master.write_all(b"\n");
+            let lower = text.to_ascii_lowercase();
+            if sent_sudo_pw
+                && (lower.contains("sorry, try again")
+                    || lower.contains("incorrect password")
+                    || lower.contains("authentication failure")
+                    || lower.contains("is not in the sudoers")
+                    || lower.contains("not allowed"))
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(String::from("Administrator password was rejected by sudo."));
+            }
+            if !sent_sudo_pw && lower.contains("password") {
+                if pty.master.write_all(sudo_password).is_err()
+                    || pty.master.write_all(b"\n").is_err()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(String::from(
+                        "Failed to deliver administrator password to sudo.",
+                    ));
+                }
                 sent_sudo_pw = true;
             } else if !sent_secret
                 && text.contains("FERRITE_SECRET_PROMPT")
                 && let Some(sec) = secret_stdin
             {
-                let _ = pty.master.write_all(sec);
-                let _ = pty.master.write_all(b"\n");
+                if pty.master.write_all(sec).is_err() || pty.master.write_all(b"\n").is_err() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(String::from(
+                        "Failed to deliver secret input to settings helper.",
+                    ));
+                }
                 sent_secret = true;
             }
         }
-    }
+    };
+
+    zero_bytes(&mut buf);
+    zero_vec(&mut output);
+    result
 }
