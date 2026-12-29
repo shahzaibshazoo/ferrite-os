@@ -674,6 +674,49 @@ pub fn fb_mode_busy() -> Check {
 
     // Unmapping the final mapping allows mode change.
     ok!(call(nr::MUNMAP, [addr2, map_len, 0, 0, 0, 0]));
+
+    // Unwritable FbInfo output pointers must fail with EFAULT before changing the mode.
+    let r_null = call(nr::FB_SETMODE, [alt_w as usize, alt_h as usize, 0, 0, 0, 0]);
+    check!(
+        r_null == Err(Errno::EFAULT),
+        "FB_SETMODE with null out pointer returned {r_null:?}, expected EFAULT"
+    );
+    let ro_page = ok!(call(nr::MMAP, [4096, PROT_READ as usize, 0, 0, 0, 0]));
+    let r_ro = call(
+        nr::FB_SETMODE,
+        [alt_w as usize, alt_h as usize, ro_page, 0, 0, 0],
+    );
+    ok!(call(nr::MUNMAP, [ro_page, 4096, 0, 0, 0, 0]));
+    check!(
+        r_ro == Err(Errno::EFAULT),
+        "FB_SETMODE with read-only out pointer returned {r_ro:?}, expected EFAULT"
+    );
+    let straddle = ok!(call(
+        nr::MMAP,
+        [8192, (PROT_READ | PROT_WRITE) as usize, 0, 0, 0, 0]
+    ));
+    ok!(call(
+        nr::MPROTECT,
+        [straddle + 4096, 4096, PROT_READ as usize, 0, 0, 0]
+    ));
+    let r_straddle = call(
+        nr::FB_SETMODE,
+        [alt_w as usize, alt_h as usize, straddle + 4096 - 8, 0, 0, 0],
+    );
+    ok!(call(nr::MUNMAP, [straddle, 8192, 0, 0, 0, 0]));
+    check!(
+        r_straddle == Err(Errno::EFAULT),
+        "FB_SETMODE straddling into read-only page returned {r_straddle:?}, expected EFAULT"
+    );
+    let mut after_fault = FbInfo::default();
+    ok!(call(
+        nr::FB_INFO,
+        [&mut after_fault as *mut FbInfo as usize, 0, 0, 0, 0, 0]
+    ));
+    check!(
+        after_fault.width == orig.width && after_fault.height == orig.height,
+        "FB_SETMODE with unwritable out pointer mutated mode to {after_fault:?}"
+    );
     ok!(call(
         nr::FB_SETMODE,
         [

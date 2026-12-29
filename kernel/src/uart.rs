@@ -74,17 +74,26 @@ fn try_send_unlocked<M: Mmio>(r: &M, byte: u8) -> bool {
         return false;
     }
     r.write32(DR, byte as u32);
+    crate::arch::dsb_st();
     true
 }
 
-fn try_send_mmio<M: Mmio>(r: &M, byte: u8) -> bool {
+fn try_send_mmio<M: Mmio>(r: &M, byte: u8, readback: bool) -> bool {
     let _tx = TX.lock();
-    try_send_unlocked(r, byte)
+    if !try_send_unlocked(r, byte) {
+        return false;
+    }
+    if readback {
+        // Under Device-nGnRE (early write acknowledgement), a same-peripheral read forces the
+        // posted DR write to reach the PL011 before releasing TX to another core.
+        let _ = r.read32(FR);
+    }
+    true
 }
 
 /// Sends a byte when there is room for it.
 pub fn try_send(byte: u8) -> bool {
-    try_send_mmio(&regs(), byte)
+    try_send_mmio(&regs(), byte, true)
 }
 
 /// Sends everything and waits as long as it takes. For early boot and panics.
@@ -101,7 +110,7 @@ fn send_one(byte: u8) {
     if BROKEN.load(Ordering::Relaxed) {
         return;
     }
-    let panicking = crate::panic::is_panicking();
+    let panicking = crate::panic::is_current_cpu_panicking();
     let start = now_ns();
     loop {
         let sent = if panicking {
@@ -261,7 +270,7 @@ pub(crate) fn selftest_tx_lock() {
             crate::sched::spawn("[uart-tx]", crate::sched::Class::Fair, move || {
                 let mut sent = 0usize;
                 while sent < 500 {
-                    if try_send_mmio(&*m, b'A' + id) {
+                    if try_send_mmio(&*m, b'A' + id, false) {
                         sent += 1;
                     } else {
                         core::hint::spin_loop();
@@ -278,13 +287,22 @@ pub(crate) fn selftest_tx_lock() {
         crate::sched::sleep_ns(1_000_000);
     }
     stop.store(true, Ordering::Release);
-    while !drainer.is_dead() && now_ns() < deadline {
+    let join_deadline = now_ns() + 5_000_000_000;
+    while !drainer.is_dead() && now_ns() < join_deadline {
         crate::sched::sleep_ns(1_000_000);
     }
+    assert!(
+        drainer.is_dead(),
+        "uart-drain thread did not exit before deadline"
+    );
     for w in writers {
-        while !w.is_dead() && now_ns() < deadline {
+        while !w.is_dead() && now_ns() < join_deadline {
             crate::sched::sleep_ns(1_000_000);
         }
+        assert!(
+            w.is_dead(),
+            "uart-tx writer thread did not exit before deadline"
+        );
     }
 
     assert_eq!(remaining.load(Ordering::Acquire), 0, "writers timed out");
@@ -300,4 +318,40 @@ pub(crate) fn selftest_tx_lock() {
         "lost {drops} characters due to concurrent TX FIFO overflow ({accepted} accepted)"
     );
     assert_eq!(accepted, 2000);
+
+    // Verify Device-nGnRE readback issues FR -> DR -> FR on send and only FR when full.
+    struct RecordingPl011 {
+        full: bool,
+        ops: SpinLock<alloc::vec::Vec<(bool, usize, u32)>>,
+    }
+    impl Mmio for RecordingPl011 {
+        fn read32(&self, offset: usize) -> u32 {
+            self.ops.lock().push((false, offset, 0));
+            if offset == FR && self.full {
+                FR_TX_FULL
+            } else {
+                0
+            }
+        }
+        fn write32(&self, offset: usize, value: u32) {
+            self.ops.lock().push((true, offset, value));
+        }
+    }
+    let ready = RecordingPl011 {
+        full: false,
+        ops: SpinLock::new(alloc::vec::Vec::new()),
+    };
+    assert!(try_send_mmio(&ready, b'Z', true));
+    assert_eq!(
+        *ready.ops.lock(),
+        alloc::vec![(false, FR, 0), (true, DR, b'Z' as u32), (false, FR, 0)]
+    );
+    let full = RecordingPl011 {
+        full: true,
+        ops: SpinLock::new(alloc::vec::Vec::new()),
+    };
+    assert!(!try_send_mmio(&full, b'Z', true));
+    assert_eq!(*full.ops.lock(), alloc::vec![(false, FR, 0)]);
+
+    crate::panic::selftest_panic_owner();
 }

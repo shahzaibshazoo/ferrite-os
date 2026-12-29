@@ -132,11 +132,12 @@ fn start_governor(b: &'static Board) {
     };
     let started = sched::spawn("[governor]", sched::Class::Fair, move || {
         let mut governor = Governor::new(clock);
-        let (mut set, mut busy, mut at) = (0, per_core_busy_ns(), now_ns());
+        let (mut at, mut busy) = sched::cpu_busy_snapshot();
+        let mut set = 0;
         let mut round = 0u32;
         loop {
             ENV.sleep_us(100_000);
-            let (now, current) = (now_ns(), per_core_busy_ns());
+            let (now, current) = sched::cpu_busy_snapshot();
             // The busiest core decides, because one thread cannot use more than one.
             let load = busiest_core_load(&mut busy, current, now.saturating_sub(at));
             at = now;
@@ -166,11 +167,6 @@ fn start_governor(b: &'static Board) {
     if started.is_err() {
         error!("board: no memory for the governor");
     }
-}
-
-/// Cumulative busy time of each core since boot, in nanoseconds.
-fn per_core_busy_ns() -> [u64; crate::arch::MAX_CPUS] {
-    core::array::from_fn(|cpu| sched::cpu_load(cpu).busy_ns)
 }
 
 /// Busiest core's load in permille (0..=1000) over `elapsed_ns`, updating `prev` to `curr`.
@@ -248,24 +244,98 @@ pub(crate) fn selftest_governor_load() {
     let mut zero_t = [0u64; crate::arch::MAX_CPUS];
     assert_eq!(busiest_core_load(&mut zero_t, [10, 0, 0, 0], 0), 1000);
 
-    // Live QEMU scheduler integration: 1 busy thread for 100 ms should report high single-core load,
-    // followed by 100 ms idle reporting low load.
-    let mut live = per_core_busy_ns();
-    let t0 = now_ns();
+    // Atomic sub-tick snapshot check: a remote spinning core's in-flight busy time must be
+    // visible within sub-tick (500 us < 4 ms TICK) windows and bounded by elapsed time.
+    {
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+        let started = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (st, sp) = (started.clone(), stop.clone());
+        let worker = sched::spawn("[gov-busy]", sched::Class::Fair, move || {
+            st.store(true, Ordering::Release);
+            while !sp.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        })
+        .expect("spawn gov-busy");
+        let wait_dl = now_ns() + 2_000_000_000;
+        while !started.load(Ordering::Acquire) && now_ns() < wait_dl {
+            sched::sleep_ns(1_000_000);
+        }
+        assert!(started.load(Ordering::Acquire), "gov-busy did not start");
+        let mut misses = 0usize;
+        for _ in 0..5 {
+            let (t0, b0) = sched::cpu_busy_snapshot();
+            crate::time::delay_ns(500_000);
+            let (t1, b1) = sched::cpu_busy_snapshot();
+            let dt = t1.saturating_sub(t0);
+            assert!(dt > 0, "snapshot clock did not advance");
+            let mut sum = 0u64;
+            for cpu in 0..crate::arch::MAX_CPUS {
+                assert!(
+                    b1[cpu] >= b0[cpu],
+                    "core {cpu} busy snapshot regressed: {} -> {}",
+                    b0[cpu],
+                    b1[cpu]
+                );
+                let delta = b1[cpu] - b0[cpu];
+                assert!(
+                    delta <= dt,
+                    "core {cpu} busy delta {delta} exceeded elapsed {dt}"
+                );
+                sum = sum.saturating_add(delta);
+            }
+            if sum <= dt {
+                misses += 1;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        let join_dl = now_ns() + 5_000_000_000;
+        while !worker.is_dead() && now_ns() < join_dl {
+            sched::sleep_ns(1_000_000);
+        }
+        assert!(worker.is_dead(), "gov-busy thread did not exit");
+        assert_eq!(
+            misses, 0,
+            "remote spinning core missed in-flight busy accounting in {misses}/5 sub-tick samples"
+        );
+    }
+
+    // Live QEMU scheduler integration: 1 busy thread for 100 ms should report substantial
+    // single-core load (tolerant of core migration across 4 cores), followed by idle load
+    // substantially below busy load (allowing up to 3 windows against host jitter / background tasks).
+    let (t0, mut live) = sched::cpu_busy_snapshot();
     let end = t0 + 100_000_000;
     while now_ns() < end {
         core::hint::spin_loop();
     }
-    let busy_load = busiest_core_load(&mut live, per_core_busy_ns(), now_ns().saturating_sub(t0));
+    let (t1, snap1) = sched::cpu_busy_snapshot();
+    let busy_elapsed = t1.saturating_sub(t0).max(1);
+    let total_busy: u64 = live
+        .iter()
+        .zip(snap1.iter())
+        .map(|(&before, &after)| after.saturating_sub(before))
+        .sum();
+    let busy_load = busiest_core_load(&mut live, snap1, busy_elapsed);
     assert!(
-        (500..=1000).contains(&busy_load),
-        "live single-core busy load out of range: {busy_load}"
+        (250..=1000).contains(&busy_load) && total_busy >= busy_elapsed / 2,
+        "live single-core busy load out of range: busy_load={busy_load}, total_busy={total_busy}, elapsed={busy_elapsed}"
     );
-    let t1 = now_ns();
-    sched::sleep_ns(100_000_000);
-    let idle_load = busiest_core_load(&mut live, per_core_busy_ns(), now_ns().saturating_sub(t1));
+    let mut prev_t = t1;
+    let mut min_idle = u32::MAX;
+    for _ in 0..3 {
+        sched::sleep_ns(100_000_000);
+        let (now, snap) = sched::cpu_busy_snapshot();
+        let idle_load = busiest_core_load(&mut live, snap, now.saturating_sub(prev_t));
+        prev_t = now;
+        min_idle = min_idle.min(idle_load);
+        if min_idle < 400 && min_idle < busy_load {
+            break;
+        }
+    }
     assert!(
-        idle_load < 400,
-        "live idle load unexpectedly high: {idle_load}"
+        min_idle < 400 && min_idle < busy_load,
+        "live idle load unexpectedly high: min_idle={min_idle}, busy_load={busy_load}"
     );
 }

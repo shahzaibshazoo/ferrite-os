@@ -1331,6 +1331,10 @@ fn entropy_hashes_outside_lock() {
     while !reader.is_dead() && now_ns() < deadline {
         sched::sleep_ns(5 * MS);
     }
+    assert!(
+        reader.is_dead(),
+        "rng-fill reader thread did not exit before deadline"
+    );
 
     let got_fills = fills.load(Ordering::Relaxed);
     let worst = max_wait.load(Ordering::Relaxed);

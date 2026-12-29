@@ -616,6 +616,11 @@ impl AddressSpace {
         })
     }
 
+    /// Checks that `[va, va + len)` is mapped and writable without modifying its contents.
+    pub fn check_write(&self, va: usize, len: usize) -> Result<()> {
+        self.pieces(va, len, Access::Write, |_, _, _| {})
+    }
+
     /// Copies to the program.
     pub fn write(&self, va: usize, data: &[u8]) -> Result<()> {
         self.pieces(va, data.len(), Access::Write, |p, at, n| {
