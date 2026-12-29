@@ -896,7 +896,7 @@ impl TerminalApp {
             let tab_hit_rect = RectF::new(
                 tab_rect.x,
                 tab_rect.y,
-                (close_rect.x - tab_rect.x - 2.0).max(16.0),
+                (close_rect.x - tab_rect.x - 2.0).max(0.0),
                 tab_rect.h,
             );
             let close_resp = ui.interact(close_id, close_rect, true);
@@ -2193,7 +2193,7 @@ impl TerminalApp {
                     2 => CursorShape::Bar,
                     _ => CursorShape::Block,
                 };
-                // Apply immediately via DECSCUSR to active tabs.
+                // Apply immediately via cursor_shape_override on open tabs without injecting PTY bytes.
                 for tab in &mut self.tabs {
                     tab.cursor_shape_override = Some(self.config.cursor_shape);
                 }

@@ -12,7 +12,7 @@ use fe_term::{Config as TermConfig, Event as TermEvent, Terminal};
 use fe_ui::Proxy;
 use fe_ulib::fs::File;
 use fe_ulib::io::{Read, Write};
-use fe_ulib::poll::{AsFd, POLLIN, POLLOUT, poll, pollfd, set_nonblocking};
+use fe_ulib::poll::{AsFd, POLLERR, POLLHUP, POLLIN, POLLOUT, poll, pollfd, set_nonblocking};
 use fe_ulib::process::{Child, Command, ExitStatus, Stdio};
 use fe_ulib::sync::Mutex;
 use fe_ulib::term::{Pty, WinSize, foreground, set_size};
@@ -577,7 +577,7 @@ fn pty_reader_loop(
             }
         }
 
-        if has_pending_writes && (fds[2].revents & POLLOUT != 0) {
+        if has_pending_writes && (fds[2].revents & (POLLOUT | POLLERR | POLLHUP) != 0) {
             flush_write_queue(&mut bg_write, &write_queue);
         }
 
@@ -649,7 +649,7 @@ fn pty_reader_loop(
                         dirty_since_wake = true;
                     }
                 }
-                Err(fe_ulib::Errno::EINTR) => continue,
+                Err(fe_ulib::Errno::EINTR | fe_ulib::Errno::EAGAIN) => continue,
                 Err(fe_ulib::Errno::EIO) => {
                     // Linux and Ferrite PTYs return EIO when the slave closes.
                     if let Ok(mut g) = shared.lock() {
