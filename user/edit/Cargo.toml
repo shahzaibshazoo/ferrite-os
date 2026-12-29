@@ -8,3 +8,6 @@ description = "Text editor for the terminal"
 [dependencies]
 fe-util = { workspace = true }
 fe-ulib = { workspace = true }
+
+[dev-dependencies]
+fe-term = { workspace = true }

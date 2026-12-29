@@ -1,9 +1,9 @@
-//! Text editor for the terminal
-#![cfg_attr(target_os = "none", no_std, no_main)]
-#[cfg(target_os = "none")]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {}
+//! Text editor for the terminal.
+#![no_std]
+#![cfg_attr(not(test), no_main)]
+
+fe_ulib::entry!(main);
+
+fn main() -> i32 {
+    edit::app::run(fe_ulib::env::args().collect())
 }
-#[cfg(not(target_os = "none"))]
-fn main() {}
