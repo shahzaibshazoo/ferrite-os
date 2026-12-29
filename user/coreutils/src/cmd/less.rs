@@ -6,8 +6,8 @@ use alloc::collections::VecDeque;
 use fe_ulib::Errno;
 use fe_ulib::abi::process::SIGWINCH;
 use fe_ulib::fs::{self, File};
-use fe_ulib::io::{stdin, stdout};
-use fe_ulib::poll::{POLLIN, PollFd, poll, pollfd};
+use fe_ulib::io::{Stdin, stdin, stdout};
+use fe_ulib::poll::{AsFd, POLLIN, PollFd, RawFd, poll, pollfd, wait_readable};
 use fe_ulib::prelude::*;
 use fe_ulib::signal;
 use fe_ulib::term::{self, RawMode};
@@ -26,6 +26,12 @@ const MAX_CACHED_CHUNKS: usize = 8;
 const CHECKPOINT_STRIDE: u64 = 1024;
 /// Cap a single displayed line slice so a 1 GB file with zero newlines never OOMs.
 const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Incremental read chunk size for non-seekable stdin/pipe sources (8 KiB).
+const STREAM_READ_CHUNK: usize = 8 * 1024;
+/// Bounded sliding-window RAM cap for non-seekable streams (2 MiB).
+const STREAM_MAX_BUFFER: usize = 2 * 1024 * 1024;
+/// Bytes trimmed from the front of the stream buffer when exceeding `STREAM_MAX_BUFFER`.
+const STREAM_TRIM_STEP: usize = 512 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CaseMode {
@@ -47,20 +53,55 @@ struct LessOpts {
     start_search: Option<usize>,
 }
 
-/// A line source that never loads large regular files into memory.
+enum StreamReader {
+    Stdin(Stdin),
+    File(File),
+}
+
+impl StreamReader {
+    fn read_chunk(&mut self, buf: &mut [u8]) -> fe_ulib::Result<usize> {
+        match self {
+            Self::Stdin(s) => s.read(buf),
+            Self::File(f) => f.read(buf),
+        }
+    }
+}
+
+impl AsFd for StreamReader {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Stdin(s) => s.as_raw_fd(),
+            Self::File(f) => f.as_raw_fd(),
+        }
+    }
+}
+
+/// A line source that never loads large regular files or unbounded pipes into memory.
 enum PagerSource {
     /// Regular seekable file read on demand via `read_at` with sparse line index
     /// and an 8-block (512 KiB) LRU chunk cache.
     File {
         name: String,
         file: File,
+        dev: u32,
+        ino: u64,
         len: u64,
         /// Sorted `(0-based line_index, byte_offset)` checkpoints at multiples of `CHECKPOINT_STRIDE`.
         checkpoints: Vec<(u64, u64)>,
         /// Bounded LRU cache of `(aligned_chunk_offset, bytes)`.
         cache: VecDeque<(u64, Vec<u8>)>,
     },
-    /// In-memory buffer for stdin or non-seekable streams (and unit tests).
+    /// Incrementally read non-seekable stdin/pipe with a bounded sliding-window buffer.
+    Stream {
+        name: String,
+        reader: StreamReader,
+        data: Vec<u8>,
+        base_offset: u64,
+        base_line: u64,
+        eof: bool,
+    },
+    /// In-memory buffer for unit tests.
+    #[cfg(test)]
     Memory {
         name: String,
         data: Vec<u8>,
@@ -71,16 +112,30 @@ enum PagerSource {
 
 impl PagerSource {
     fn from_file(name: String, file: File) -> fe_ulib::Result<Self> {
-        let len = file.metadata()?.len();
+        let meta = file.metadata()?;
         Ok(Self::File {
             name,
             file,
-            len,
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
             checkpoints: vec![(0, 0)],
             cache: VecDeque::with_capacity(MAX_CACHED_CHUNKS),
         })
     }
 
+    fn from_stream(name: String, reader: StreamReader) -> Self {
+        Self::Stream {
+            name,
+            reader,
+            data: Vec::new(),
+            base_offset: 0,
+            base_line: 0,
+            eof: false,
+        }
+    }
+
+    #[cfg(test)]
     fn from_memory(name: String, data: Vec<u8>) -> Self {
         let mut line_starts = vec![0usize];
         for (i, &b) in data.iter().enumerate() {
@@ -97,48 +152,227 @@ impl PagerSource {
 
     fn name(&self) -> &str {
         match self {
-            Self::File { name, .. } | Self::Memory { name, .. } => name,
+            Self::File { name, .. } | Self::Stream { name, .. } => name,
+            #[cfg(test)]
+            Self::Memory { name, .. } => name,
         }
     }
 
     fn len_bytes(&self) -> u64 {
         match self {
             Self::File { len, .. } => *len,
+            Self::Stream {
+                base_offset, data, ..
+            } => base_offset.saturating_add(data.len() as u64),
+            #[cfg(test)]
             Self::Memory { data, .. } => data.len() as u64,
         }
     }
 
-    /// Refresh file length for follow mode. Returns `true` if file grew or shrank.
-    fn refresh(&mut self) -> bool {
-        let Self::File {
-            file,
-            len,
-            checkpoints,
-            cache,
+    fn min_offset(&self) -> u64 {
+        match self {
+            Self::Stream { base_offset, .. } => *base_offset,
+            _ => 0,
+        }
+    }
+
+    fn is_stream_open(&self) -> bool {
+        matches!(self, Self::Stream { eof: false, .. })
+    }
+
+    fn stream_fd(&self) -> Option<RawFd> {
+        match self {
+            Self::Stream {
+                reader, eof: false, ..
+            } => Some(reader.as_raw_fd()),
+            _ => None,
+        }
+    }
+
+    fn is_at_eof(&self, offset: u64) -> bool {
+        match self {
+            Self::File { len, .. } => offset >= *len,
+            Self::Stream {
+                base_offset,
+                data,
+                eof,
+                ..
+            } => *eof && offset >= base_offset.saturating_add(data.len() as u64),
+            #[cfg(test)]
+            Self::Memory { data, .. } => offset >= data.len() as u64,
+        }
+    }
+
+    /// Trim the oldest bytes of a `Stream` source when exceeding `STREAM_MAX_BUFFER`.
+    fn trim_stream_if_needed(data: &mut Vec<u8>, base_offset: &mut u64, base_line: &mut u64) {
+        if data.len() <= STREAM_MAX_BUFFER {
+            return;
+        }
+        let target_drop = (data.len() - STREAM_MAX_BUFFER).max(STREAM_TRIM_STEP);
+        let drop_len = if target_drop < data.len() {
+            if let Some(rel) = data[target_drop..].iter().position(|&b| b == b'\n') {
+                (target_drop + rel + 1).min(data.len())
+            } else {
+                target_drop
+            }
+        } else {
+            data.len()
+        };
+        let dropped_lines = data[..drop_len].iter().filter(|&&b| b == b'\n').count() as u64;
+        data.drain(..drop_len);
+        *base_offset = base_offset.saturating_add(drop_len as u64);
+        *base_line = base_line.saturating_add(dropped_lines);
+    }
+
+    /// Read at most one chunk from a `Stream` source if ready within `timeout`.
+    /// Returns `true` if any new bytes were appended.
+    fn stream_poll_read(&mut self, timeout: Option<Duration>) -> bool {
+        let Self::Stream {
+            reader,
+            data,
+            base_offset,
+            base_line,
+            eof,
             ..
         } = self
         else {
             return false;
         };
-        let Ok(meta) = file.metadata() else {
-            return false;
-        };
-        let new_len = meta.len();
-        if new_len == *len {
+        if *eof {
             return false;
         }
-        if new_len < *len {
-            // File truncated: discard stale checkpoints beyond new EOF.
-            checkpoints.retain(|&(_, off)| off <= new_len);
-            if checkpoints.is_empty() {
-                checkpoints.push((0, 0));
+        match wait_readable(reader, timeout) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(Errno::EINTR) => return false,
+            Err(_) => {
+                *eof = true;
+                return false;
             }
         }
-        // Invalidate the last chunk (and any chunk beyond new_len) so new bytes appear.
-        let old_tail_chunk = (*len / CACHE_CHUNK) * CACHE_CHUNK;
-        cache.retain(|(off, _)| *off < old_tail_chunk && *off < new_len);
-        *len = new_len;
-        true
+        let mut chunk = [0u8; STREAM_READ_CHUNK];
+        match reader.read_chunk(&mut chunk) {
+            Ok(0) => {
+                *eof = true;
+                false
+            }
+            Ok(n) => {
+                data.extend_from_slice(&chunk[..n]);
+                Self::trim_stream_if_needed(data, base_offset, base_line);
+                true
+            }
+            Err(Errno::EINTR | Errno::EAGAIN) => false,
+            Err(_) => {
+                *eof = true;
+                false
+            }
+        }
+    }
+
+    /// Ensure enough data is buffered from a `Stream` source to render `rows_needed` lines
+    /// starting at `top_offset`, without blocking on an open pipe once data has started arriving.
+    fn prefetch_screen(&mut self, top_offset: u64, rows_needed: usize) {
+        if !matches!(self, Self::Stream { eof: false, .. }) {
+            return;
+        }
+        let want_lines = rows_needed.saturating_add(2);
+        let max_ahead = (want_lines * 128).max(STREAM_READ_CHUNK);
+        let mut did_read = false;
+        for _ in 0..8 {
+            let (buffered_lines, buffered_ahead, is_eof) = match self {
+                Self::Stream {
+                    data,
+                    base_offset,
+                    eof,
+                    ..
+                } => {
+                    let rel = top_offset.saturating_sub(*base_offset) as usize;
+                    let slice = if rel < data.len() { &data[rel..] } else { &[] };
+                    let lines = slice.iter().filter(|&&b| b == b'\n').count();
+                    (lines, slice.len(), *eof)
+                }
+                _ => return,
+            };
+            if is_eof || buffered_lines >= want_lines || buffered_ahead >= max_ahead {
+                break;
+            }
+            // Wait briefly only when we have zero bytes after `top_offset` and haven't read yet.
+            let timeout = if !did_read && buffered_ahead == 0 {
+                Some(Duration::from_millis(50))
+            } else {
+                Some(Duration::from_millis(0))
+            };
+            if !self.stream_poll_read(timeout) {
+                break;
+            }
+            did_read = true;
+        }
+    }
+
+    /// Refresh file length/inode or pull new pipe bytes for follow mode.
+    /// Returns `true` if new data arrived, the file shrank, or the inode changed.
+    fn refresh(&mut self) -> bool {
+        match self {
+            Self::Stream { .. } => {
+                let mut got_any = false;
+                for _ in 0..8 {
+                    if self.stream_poll_read(Some(Duration::from_millis(0))) {
+                        got_any = true;
+                    } else {
+                        break;
+                    }
+                }
+                got_any
+            }
+            Self::File {
+                name,
+                file,
+                dev,
+                ino,
+                len,
+                checkpoints,
+                cache,
+            } => {
+                // Detect inode replacement (log rotation): reopen and invalidate all state.
+                if let Ok(path_meta) = fs::metadata(name)
+                    && (path_meta.dev(), path_meta.ino()) != (*dev, *ino)
+                    && let Ok(new_file) = File::open(name)
+                    && let Ok(new_meta) = new_file.metadata()
+                {
+                    *file = new_file;
+                    *dev = new_meta.dev();
+                    *ino = new_meta.ino();
+                    *len = new_meta.len();
+                    cache.clear();
+                    checkpoints.clear();
+                    checkpoints.push((0, 0));
+                    return true;
+                }
+
+                let Ok(meta) = file.metadata() else {
+                    return false;
+                };
+                let new_len = meta.len();
+                if new_len == *len {
+                    return false;
+                }
+                if new_len < *len {
+                    // File truncated: clear the entire LRU cache and reset checkpoints so stale
+                    // chunks below `old_tail_chunk` are never served.
+                    cache.clear();
+                    checkpoints.clear();
+                    checkpoints.push((0, 0));
+                } else {
+                    // File grew: invalidate only the old tail chunk so newly appended bytes appear.
+                    let old_tail_chunk = (*len / CACHE_CHUNK) * CACHE_CHUNK;
+                    cache.retain(|(off, _)| *off < old_tail_chunk);
+                }
+                *len = new_len;
+                true
+            }
+            #[cfg(test)]
+            Self::Memory { .. } => false,
+        }
     }
 
     /// Read a cached 64 KiB chunk starting at `chunk_off` (aligned to `CACHE_CHUNK`).
@@ -181,6 +415,68 @@ impl PagerSource {
     /// Returns `(line_bytes_without_newline, next_offset, reached_eof)`.
     fn read_line_at(&mut self, offset: u64) -> fe_ulib::Result<(Vec<u8>, u64, bool)> {
         match self {
+            Self::Stream { .. } => {
+                // Pull incrementally if we don't yet have a newline after `offset`.
+                loop {
+                    let need_more = match self {
+                        Self::Stream {
+                            data,
+                            base_offset,
+                            eof,
+                            ..
+                        } => {
+                            if *eof {
+                                false
+                            } else {
+                                let eff = offset.max(*base_offset);
+                                let start = (eff - *base_offset) as usize;
+                                if start >= data.len() {
+                                    true
+                                } else {
+                                    let max_end = (start + MAX_LINE_BYTES).min(data.len());
+                                    max_end - start < MAX_LINE_BYTES
+                                        && !data[start..max_end].contains(&b'\n')
+                                }
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !need_more || !self.stream_poll_read(Some(Duration::from_millis(0))) {
+                        break;
+                    }
+                }
+                let Self::Stream {
+                    data,
+                    base_offset,
+                    eof,
+                    ..
+                } = self
+                else {
+                    return Ok((Vec::new(), offset, true));
+                };
+                let eff = offset.max(*base_offset);
+                let start = usize::try_from(eff - *base_offset)
+                    .unwrap_or(data.len())
+                    .min(data.len());
+                let total_end = base_offset.saturating_add(data.len() as u64);
+                if start >= data.len() {
+                    return Ok((Vec::new(), total_end, *eof));
+                }
+                let max_end = (start + MAX_LINE_BYTES).min(data.len());
+                if let Some(rel) = data[start..max_end].iter().position(|&b| b == b'\n') {
+                    let end = start + rel;
+                    let next = base_offset.saturating_add((end + 1) as u64);
+                    Ok((data[start..end].to_vec(), next, *eof && next >= total_end))
+                } else {
+                    let next = base_offset.saturating_add(max_end as u64);
+                    Ok((
+                        data[start..max_end].to_vec(),
+                        next,
+                        *eof && next >= total_end,
+                    ))
+                }
+            }
+            #[cfg(test)]
             Self::Memory { data, .. } => {
                 let start = usize::try_from(offset)
                     .unwrap_or(data.len())
@@ -237,6 +533,27 @@ impl PagerSource {
             return Ok(0);
         }
         match self {
+            Self::Stream {
+                data, base_offset, ..
+            } => {
+                if offset <= *base_offset {
+                    return Ok(*base_offset);
+                }
+                let end = usize::try_from(offset - *base_offset)
+                    .unwrap_or(data.len())
+                    .min(data.len());
+                let mut search_end = end;
+                if search_end > 0 && data[search_end - 1] == b'\n' {
+                    search_end -= 1;
+                }
+                let floor = search_end.saturating_sub(MAX_LINE_BYTES);
+                if let Some(rel) = data[floor..search_end].iter().rposition(|&b| b == b'\n') {
+                    Ok(base_offset.saturating_add((floor + rel + 1) as u64))
+                } else {
+                    Ok(base_offset.saturating_add(floor as u64))
+                }
+            }
+            #[cfg(test)]
             Self::Memory { data, .. } => {
                 let end = usize::try_from(offset)
                     .unwrap_or(data.len())
@@ -280,6 +597,37 @@ impl PagerSource {
     /// Returns `(offset, actual_line_index)`.
     fn offset_of_line(&mut self, target_line: u64) -> fe_ulib::Result<(u64, u64)> {
         match self {
+            Self::Stream { .. } => loop {
+                let (cur_line, cur_off, is_eof) = match self {
+                    Self::Stream {
+                        data,
+                        base_offset,
+                        base_line,
+                        eof,
+                        ..
+                    } => {
+                        if target_line <= *base_line {
+                            return Ok((*base_offset, *base_line));
+                        }
+                        let mut line = *base_line;
+                        for (i, &b) in data.iter().enumerate() {
+                            if b == b'\n' {
+                                line += 1;
+                                if line == target_line {
+                                    let next_off = base_offset.saturating_add((i + 1) as u64);
+                                    return Ok((next_off, line));
+                                }
+                            }
+                        }
+                        (line, base_offset.saturating_add(data.len() as u64), *eof)
+                    }
+                    _ => return Ok((0, 0)),
+                };
+                if is_eof || !self.stream_poll_read(Some(Duration::from_millis(0))) {
+                    return Ok((cur_off, cur_line));
+                }
+            },
+            #[cfg(test)]
             Self::Memory {
                 data, line_starts, ..
             } => {
@@ -350,6 +698,14 @@ impl PagerSource {
     /// Find the starting offset for the last `screen_lines` lines in O(screen_lines)
     /// time without scanning from byte 0, enabling instant `G` on 1 GB+ files.
     fn offset_near_end(&mut self, screen_lines: usize) -> fe_ulib::Result<u64> {
+        if matches!(self, Self::Stream { eof: false, .. }) {
+            // Pull currently ready chunks (bounded by STREAM_MAX_BUFFER) without hanging on infinite pipes.
+            for _ in 0..64 {
+                if !self.stream_poll_read(Some(Duration::from_millis(0))) {
+                    break;
+                }
+            }
+        }
         let mut off = self.len_bytes();
         if off == 0 {
             return Ok(0);
@@ -367,6 +723,22 @@ impl PagerSource {
     /// Determine the 1-based line number of `target_offset` when line numbers are enabled.
     fn line_number_at_offset(&mut self, target_offset: u64) -> fe_ulib::Result<u64> {
         match self {
+            Self::Stream {
+                data,
+                base_offset,
+                base_line,
+                ..
+            } => {
+                if target_offset <= *base_offset {
+                    return Ok(base_line.saturating_add(1));
+                }
+                let rel = usize::try_from(target_offset - *base_offset)
+                    .unwrap_or(data.len())
+                    .min(data.len());
+                let nl = data[..rel].iter().filter(|&&b| b == b'\n').count() as u64;
+                Ok(base_line.saturating_add(nl).saturating_add(1))
+            }
+            #[cfg(test)]
             Self::Memory { line_starts, .. } => {
                 let off = usize::try_from(target_offset).unwrap_or(usize::MAX);
                 let idx = line_starts.partition_point(|&s| s <= off).saturating_sub(1);
@@ -426,9 +798,17 @@ impl PagerSource {
         start_offset: u64,
         matcher: &Matcher,
     ) -> fe_ulib::Result<Option<u64>> {
-        let total = self.len_bytes();
-        let mut off = start_offset;
-        while off < total {
+        let mut off = start_offset.max(self.min_offset());
+        loop {
+            if off >= self.len_bytes() {
+                if !self.stream_poll_read(Some(Duration::from_millis(0))) {
+                    break;
+                }
+                off = off.max(self.min_offset());
+                if off >= self.len_bytes() {
+                    break;
+                }
+            }
             let (line, next, eof) = self.read_line_at(off)?;
             let plain = strip_ansi_sgr(&line);
             let hay = Hay::new(&plain);
@@ -449,8 +829,9 @@ impl PagerSource {
         before_offset: u64,
         matcher: &Matcher,
     ) -> fe_ulib::Result<Option<u64>> {
+        let min_off = self.min_offset();
         let mut cur = before_offset;
-        while cur > 0 {
+        while cur > min_off {
             let prev = self.prev_line_offset(cur)?;
             let (line, _, _) = self.read_line_at(prev)?;
             let plain = strip_ansi_sgr(&line);
@@ -761,6 +1142,86 @@ struct ScreenView {
     h_scroll: usize,
 }
 
+/// Truncate `s` on a UTF-8 character boundary so its display width is at most `max_cols`.
+fn truncate_to_display_width(s: &str, max_cols: usize) -> &str {
+    let mut width = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let w = char_width(ch);
+        if width + w > max_cols {
+            return &s[..idx];
+        }
+        width += w;
+    }
+    s
+}
+
+/// RAII guard that enters the terminal alternate screen buffer and always leaves it on drop.
+struct AltScreenGuard {
+    tty_out: File,
+    active: bool,
+}
+
+impl AltScreenGuard {
+    fn enter(mut tty_out: File, enabled: bool) -> Self {
+        if enabled {
+            let _ = tty_out.write_all(b"\x1b[?1049h");
+        }
+        Self {
+            tty_out,
+            active: enabled,
+        }
+    }
+
+    fn out_mut(&mut self) -> &mut File {
+        &mut self.tty_out
+    }
+}
+
+impl Drop for AltScreenGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.tty_out.write_all(b"\x1b[?1049l");
+        }
+    }
+}
+
+/// Compute the byte offset after advancing one visible page from `view.top_offset`.
+fn page_bottom_offset(
+    source: &mut PagerSource,
+    view: ScreenView,
+    opts: LessOpts,
+) -> fe_ulib::Result<(u64, bool)> {
+    let body_rows = view.rows.saturating_sub(1).max(1);
+    let mut cur_off = view.top_offset.max(source.min_offset());
+    source.prefetch_screen(cur_off, body_rows);
+    let mut next_line_no = if opts.line_numbers {
+        source.line_number_at_offset(cur_off)?
+    } else {
+        1
+    };
+    let mut rendered_rows = 0usize;
+    let mut at_eof = source.is_at_eof(cur_off);
+
+    while rendered_rows < body_rows && cur_off < source.len_bytes() {
+        let (raw_line, next_off, line_eof) = source.read_line_at(cur_off)?;
+        let gutter_len = if opts.line_numbers {
+            format!("{next_line_no:>6} ").len()
+        } else {
+            0
+        };
+        let avail_cols = view.cols.saturating_sub(gutter_len).max(1);
+        let visual = format_visual_rows(&raw_line, avail_cols, opts.chop_long_lines, view.h_scroll);
+        rendered_rows = rendered_rows.saturating_add(visual.len());
+        next_line_no += 1;
+        cur_off = next_off;
+        if line_eof {
+            at_eof = true;
+            break;
+        }
+    }
+    Ok((cur_off, at_eof || source.is_at_eof(cur_off)))
+}
+
 fn build_screen(
     source: &mut PagerSource,
     view: ScreenView,
@@ -769,17 +1230,19 @@ fn build_screen(
     status: &str,
 ) -> fe_ulib::Result<(Vec<u8>, u64, bool)> {
     let body_rows = view.rows.saturating_sub(1).max(1);
+    let mut cur_off = view.top_offset.max(source.min_offset());
+    source.prefetch_screen(cur_off, body_rows);
+
     let mut frame = Vec::with_capacity(view.rows * view.cols + 256);
     frame.extend_from_slice(b"\x1b[H\x1b[2J");
 
-    let mut cur_off = view.top_offset;
     let mut next_line_no = if opts.line_numbers {
-        source.line_number_at_offset(view.top_offset)?
+        source.line_number_at_offset(cur_off)?
     } else {
         1
     };
     let mut rendered_rows = 0usize;
-    let mut at_eof = source.len_bytes() == 0 || view.top_offset >= source.len_bytes();
+    let mut at_eof = source.is_at_eof(cur_off);
 
     while rendered_rows < body_rows && cur_off < source.len_bytes() {
         let (raw_line, next_off, line_eof) = source.read_line_at(cur_off)?;
@@ -819,31 +1282,36 @@ fn build_screen(
         rendered_rows += 1;
     }
 
-    // Bottom status bar in reverse video.
+    // Bottom status bar in reverse video, clipped on a UTF-8 display-width boundary.
     frame.extend_from_slice(b"\x1b[7m");
-    let mut bar = String::from(status);
-    if bar.len() > view.cols {
-        bar.truncate(view.cols);
-    }
+    let bar = truncate_to_display_width(status, view.cols);
     frame.extend_from_slice(bar.as_bytes());
     frame.extend_from_slice(b"\x1b[0m\x1b[K");
 
-    Ok((frame, cur_off, at_eof))
+    Ok((frame, cur_off, at_eof || source.is_at_eof(cur_off)))
 }
 
 fn read_prompt_line(tty: &mut File, out: &mut File, prefix: char, rows: usize) -> Option<String> {
-    let mut buf = String::new();
+    let mut raw: Vec<u8> = Vec::new();
     loop {
-        let prompt = format!("\x1b[{rows};1H\x1b[0m{prefix}{buf}\x1b[K");
+        let display = String::from_utf8_lossy(&raw);
+        let prompt = format!("\x1b[{rows};1H\x1b[0m{prefix}{display}\x1b[K");
         let _ = out.write_all(prompt.as_bytes());
         match read_key(tty) {
-            Key::Enter => return Some(buf),
+            Key::Enter => return Some(String::from_utf8_lossy(&raw).into_owned()),
             Key::Esc | Key::CtrlC | Key::Eof => return None,
             Key::Backspace => {
-                buf.pop()?;
+                if raw.is_empty() {
+                    return None;
+                }
+                while let Some(b) = raw.pop() {
+                    if (b & 0xC0) != 0x80 {
+                        break;
+                    }
+                }
             }
             Key::Char(b) if b >= 32 => {
-                buf.push(b as char);
+                raw.push(b);
             }
             _ => {}
         }
@@ -896,11 +1364,9 @@ fn passthrough_files(files: &[String]) -> i32 {
 
 fn open_pager_source(path: &str) -> fe_ulib::Result<PagerSource> {
     if path == "-" {
-        let mut data = Vec::new();
-        stdin().read_to_end(&mut data)?;
-        return Ok(PagerSource::from_memory(
+        return Ok(PagerSource::from_stream(
             String::from("(standard input)"),
-            data,
+            StreamReader::Stdin(stdin()),
         ));
     }
     let file = File::open(path)?;
@@ -909,10 +1375,10 @@ fn open_pager_source(path: &str) -> fe_ulib::Result<PagerSource> {
     {
         return PagerSource::from_file(String::from(path), file);
     }
-    let mut f = file;
-    let mut data = Vec::new();
-    f.read_to_end(&mut data)?;
-    Ok(PagerSource::from_memory(String::from(path), data))
+    Ok(PagerSource::from_stream(
+        String::from(path),
+        StreamReader::File(file),
+    ))
 }
 
 fn terminal_dims(fd: &File) -> (usize, usize) {
@@ -1034,11 +1500,13 @@ pub fn less(args: &[String]) -> i32 {
     };
 
     let mut sources: Vec<PagerSource> = Vec::new();
+    let mut had_error = false;
     for path in &files {
         match open_pager_source(path) {
             Ok(s) => sources.push(s),
             Err(e) => {
                 warn!("less", "{}: {e}", display_name(path));
+                had_error = true;
             }
         }
     }
@@ -1051,7 +1519,7 @@ pub fn less(args: &[String]) -> i32 {
         Ok(f) => f,
         Err(_) => return passthrough_files(&files),
     };
-    let mut tty_out = match fs::OpenOptions::new().write(true).open("/dev/tty") {
+    let tty_out = match fs::OpenOptions::new().write(true).open("/dev/tty") {
         Ok(f) => f,
         Err(_) => return passthrough_files(&files),
     };
@@ -1126,7 +1594,7 @@ pub fn less(args: &[String]) -> i32 {
                 break;
             }
         }
-        return 0;
+        return i32::from(had_error);
     }
 
     let _raw_guard = match RawMode::enable(&tty_in) {
@@ -1134,15 +1602,13 @@ pub fn less(args: &[String]) -> i32 {
         Err(_) => return passthrough_files(&files),
     };
     let _ = signal::notify(SIGWINCH);
-    if !opts.no_init {
-        let _ = tty_out.write_all(b"\x1b[?1049h");
-    }
+    let mut screen_guard = AltScreenGuard::enter(tty_out, !opts.no_init);
 
     let mut num_prefix: Option<u64> = None;
 
     loop {
         if signal::take() == Some(SIGWINCH) {
-            (rows, cols) = terminal_dims(&tty_out);
+            (rows, cols) = terminal_dims(screen_guard.out_mut());
         }
 
         let body_rows = rows.saturating_sub(1).max(1);
@@ -1152,11 +1618,14 @@ pub fn less(args: &[String]) -> i32 {
                 top_offset = end_off;
             }
         }
+        top_offset = top_offset.max(sources[file_idx].min_offset());
 
         let status_text = if following {
             format!("{} (following, Ctrl-C to stop)", sources[file_idx].name())
         } else if let Some(ref msg) = message {
             msg.clone()
+        } else if sources[file_idx].is_stream_open() {
+            format!("{} byte {}", sources[file_idx].name(), top_offset)
         } else {
             let total = sources[file_idx].len_bytes();
             let pct = (top_offset.saturating_mul(100))
@@ -1184,7 +1653,7 @@ pub fn less(args: &[String]) -> i32 {
             Ok(v) => v,
             Err(_) => break,
         };
-        let _ = tty_out.write_all(&frame);
+        let _ = screen_guard.out_mut().write_all(&frame);
         message = None;
 
         if opts.quit_at_eof && at_eof && !following {
@@ -1192,19 +1661,50 @@ pub fn less(args: &[String]) -> i32 {
         }
 
         if following {
-            let mut pfds: [PollFd; 1] = [pollfd(&tty_in, POLLIN)];
-            match poll(&mut pfds, Some(Duration::from_millis(200))) {
-                Ok(n) if n > 0 => match read_key(&mut tty_in) {
-                    Key::CtrlC | Key::Esc => {
-                        following = false;
-                        message = Some(String::from("Follow mode stopped"));
+            if let Some(sfd) = sources[file_idx].stream_fd() {
+                let mut pfds: [PollFd; 2] = [pollfd(&tty_in, POLLIN), pollfd(&sfd, POLLIN)];
+                if let Ok(n) = poll(&mut pfds, Some(Duration::from_millis(200)))
+                    && n > 0
+                    && pfds[0].revents != 0
+                {
+                    match read_key(&mut tty_in) {
+                        Key::CtrlC | Key::Esc => {
+                            following = false;
+                            message = Some(String::from("Follow mode stopped"));
+                        }
+                        Key::Char(b'q') | Key::Char(b'Q') | Key::Eof => break,
+                        _ => {}
                     }
-                    Key::Char(b'q') | Key::Char(b'Q') | Key::Eof => break,
+                }
+            } else {
+                let mut pfds: [PollFd; 1] = [pollfd(&tty_in, POLLIN)];
+                match poll(&mut pfds, Some(Duration::from_millis(200))) {
+                    Ok(n) if n > 0 => match read_key(&mut tty_in) {
+                        Key::CtrlC | Key::Esc => {
+                            following = false;
+                            message = Some(String::from("Follow mode stopped"));
+                        }
+                        Key::Char(b'q') | Key::Char(b'Q') | Key::Eof => break,
+                        _ => {}
+                    },
                     _ => {}
-                },
-                _ => {}
+                }
             }
             continue;
+        }
+
+        // If viewing a live pipe that hasn't produced any bytes yet, wake on either pipe data or key.
+        if sources[file_idx].len_bytes() == 0
+            && let Some(sfd) = sources[file_idx].stream_fd()
+        {
+            let mut pfds: [PollFd; 2] = [pollfd(&tty_in, POLLIN), pollfd(&sfd, POLLIN)];
+            if let Ok(n) = poll(&mut pfds, Some(Duration::from_millis(200))) {
+                if n == 0 || (pfds[0].revents == 0 && pfds[1].revents != 0) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
         }
 
         let key = read_key(&mut tty_in);
@@ -1245,11 +1745,33 @@ pub fn less(args: &[String]) -> i32 {
             }
             Key::Char(b' ') | Key::Char(b'f') | Key::PageDown => {
                 let pages = count.unwrap_or(1);
-                for _ in 0..pages {
-                    if bottom_off < sources[file_idx].len_bytes() {
-                        top_offset = bottom_off;
+                let mut step_bottom = bottom_off;
+                let mut step_eof = at_eof;
+                for step in 0..pages {
+                    if step > 0 {
+                        match page_bottom_offset(
+                            &mut sources[file_idx],
+                            ScreenView {
+                                top_offset,
+                                rows,
+                                cols,
+                                h_scroll,
+                            },
+                            opts,
+                        ) {
+                            Ok((next_bottom, next_eof)) => {
+                                step_bottom = next_bottom;
+                                step_eof = next_eof;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if !step_eof && step_bottom > top_offset {
+                        top_offset = step_bottom;
                     } else if let Ok(end_off) = sources[file_idx].offset_near_end(body_rows) {
                         top_offset = end_off;
+                        break;
+                    } else {
                         break;
                     }
                 }
@@ -1317,7 +1839,7 @@ pub fn less(args: &[String]) -> i32 {
                 }
             }
             Key::Char(b'/') => {
-                if let Some(pat) = read_prompt_line(&mut tty_in, &mut tty_out, '/', rows)
+                if let Some(pat) = read_prompt_line(&mut tty_in, screen_guard.out_mut(), '/', rows)
                     && !pat.is_empty()
                 {
                     match compile_search(&pat, opts.case_mode) {
@@ -1339,7 +1861,7 @@ pub fn less(args: &[String]) -> i32 {
                 }
             }
             Key::Char(b'?') => {
-                if let Some(pat) = read_prompt_line(&mut tty_in, &mut tty_out, '?', rows)
+                if let Some(pat) = read_prompt_line(&mut tty_in, screen_guard.out_mut(), '?', rows)
                     && !pat.is_empty()
                 {
                     match compile_search(&pat, opts.case_mode) {
@@ -1431,17 +1953,15 @@ pub fn less(args: &[String]) -> i32 {
                 _ => {}
             },
             Key::Char(b'h') | Key::Char(b'H') => {
-                show_help(&mut tty_in, &mut tty_out, rows);
+                show_help(&mut tty_in, screen_guard.out_mut(), rows);
             }
             _ => {}
         }
     }
 
-    if !opts.no_init {
-        let _ = tty_out.write_all(b"\x1b[?1049l");
-    }
+    drop(screen_guard);
     let _ = opts.start_search;
-    0
+    i32::from(had_error)
 }
 
 #[cfg(test)]
@@ -1484,5 +2004,46 @@ mod tests {
         let chopped = format_visual_rows(raw, 4, true, 2);
         assert_eq!(chopped.len(), 1);
         assert_eq!(strip_ansi_sgr(&chopped[0]), b"cdef");
+    }
+
+    #[test]
+    fn status_bar_truncates_on_utf8_display_width_boundary() {
+        let name = "日本語.txt";
+        assert_eq!(truncate_to_display_width(name, 0), "");
+        assert_eq!(truncate_to_display_width(name, 1), "");
+        assert_eq!(truncate_to_display_width(name, 2), "日");
+        assert_eq!(truncate_to_display_width(name, 3), "日");
+        assert_eq!(truncate_to_display_width(name, 4), "日本");
+        assert_eq!(truncate_to_display_width(name, 6), "日本語");
+        assert_eq!(truncate_to_display_width(name, 10), "日本語.txt");
+
+        let mut src = PagerSource::from_memory(String::from(name), b"hello\n".to_vec());
+        let opts = LessOpts {
+            line_numbers: false,
+            chop_long_lines: false,
+            quit_if_one_screen: false,
+            no_init: true,
+            quit_at_eof: false,
+            case_mode: CaseMode::Sensitive,
+            start_follow: false,
+            start_line: None,
+            start_search: None,
+        };
+        for cols in 1..=12 {
+            let (frame, _, _) = build_screen(
+                &mut src,
+                ScreenView {
+                    top_offset: 0,
+                    rows: 4,
+                    cols,
+                    h_scroll: 0,
+                },
+                opts,
+                None,
+                "日本語.txt byte 0/6 (0%)",
+            )
+            .unwrap();
+            assert!(!frame.is_empty());
+        }
     }
 }

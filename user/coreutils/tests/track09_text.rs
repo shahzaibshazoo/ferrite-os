@@ -1801,3 +1801,251 @@ fn review_batch3_diff_blank_lines_newlines_cycles_and_context() {
         "diff -rN right one-sided dir missing: {txt_clean}"
     );
 }
+
+#[test]
+fn review_batch4_less_utf8_follow_streaming_and_nav() {
+    let tmp = TempDir::new("less_review_b4");
+
+    // Finding #1: multibyte filename on narrow terminal must not panic when truncating status bar,
+    // and alternate screen escape sequences (\x1b[?1049h .. \x1b[?1049l) must be emitted cleanly.
+    let jp_path = tmp.write("日本語ファイル.txt", b"hello_jp_body\nsecond_line\n");
+    {
+        let pty = Pty::open().expect("open pty narrow");
+        let jp_str = jp_path.to_str().unwrap();
+        let jp_prefix_cols = jp_str.find('日').unwrap_or(5) + 1;
+        let _ = fe_ulib::term::set_size(
+            &pty.master,
+            fe_ulib::term::WinSize {
+                rows: 8,
+                cols: u16::try_from(jp_prefix_cols).unwrap_or(10),
+                xpixel: 0,
+                ypixel: 0,
+            },
+        );
+        let mut child = spawn_on_pty(&pty, &["less", jp_str]);
+        let mut screen = Vec::new();
+        let ok = read_pty_until(&pty, "hello_jp", Duration::from_secs(4), &mut screen);
+        if !ok {
+            let _ = child.kill();
+        }
+        assert!(
+            ok,
+            "narrow multibyte filename less failed/panicked: {}",
+            String::from_utf8_lossy(&screen)
+        );
+        (&pty.master).write_all(b"q").unwrap();
+        let status = child.wait().expect("wait narrow less");
+        drain_pty(&pty, Duration::from_millis(150), &mut screen);
+        assert!(status.success(), "narrow multibyte less status: {status:?}");
+        let full = String::from_utf8_lossy(&screen);
+        assert!(full.contains("\x1b[?1049h"), "missing alt-screen enter");
+        assert!(full.contains("\x1b[?1049l"), "missing alt-screen exit");
+    }
+
+    // Finding #2: follow mode (+F) must clear entire LRU cache on truncation AND inode rotation.
+    {
+        let mut big = Vec::new();
+        // > 64 KiB so chunk 0 (offset 0) and chunk 1 (offset 65536) are distinct chunks.
+        for i in 1..=2500u32 {
+            big.extend_from_slice(
+                format!("old_chunk_line_{i:05}_padding_text_012345\n").as_bytes(),
+            );
+        }
+        big.extend_from_slice(b"initial_big_tail_marker\n");
+        let flog = tmp.write("rotate_follow.log", &big);
+
+        let pty = Pty::open().expect("open pty follow b4");
+        let _ = fe_ulib::term::set_size(
+            &pty.master,
+            fe_ulib::term::WinSize {
+                rows: 12,
+                cols: 80,
+                xpixel: 0,
+                ypixel: 0,
+            },
+        );
+        // Open at chunk 0 first so chunk 0 is populated in the LRU cache, then enter follow mode (`F`).
+        let mut child = spawn_on_pty(&pty, &["less", "-X", flog.to_str().unwrap()]);
+        let mut screen = Vec::new();
+        assert!(
+            read_pty_until(
+                &pty,
+                "old_chunk_line_00001",
+                Duration::from_secs(5),
+                &mut screen
+            ),
+            "initial chunk 0 missing: {}",
+            String::from_utf8_lossy(&screen)
+        );
+        screen.clear();
+        (&pty.master).write_all(b"F").unwrap();
+        assert!(
+            read_pty_until(
+                &pty,
+                "initial_big_tail_marker",
+                Duration::from_secs(5),
+                &mut screen
+            ),
+            "initial follow tail missing: {}",
+            String::from_utf8_lossy(&screen)
+        );
+
+        // Truncate in place to a short file (< 64 KiB) with completely different chunk-0 bytes.
+        screen.clear();
+        fs::write(&flog, b"after_truncate_fresh_chunk0\n").unwrap();
+        let ok_trunc = read_pty_until(
+            &pty,
+            "after_truncate_fresh_chunk0",
+            Duration::from_secs(4),
+            &mut screen,
+        );
+        if !ok_trunc {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "less +F showed stale chunk after truncation: {}",
+                String::from_utf8_lossy(&screen)
+            );
+        }
+
+        // Rotate inode: rename old file away and create new file at same path.
+        screen.clear();
+        let rotated = tmp.path("rotate_follow.log.1");
+        fs::rename(&flog, &rotated).unwrap();
+        fs::write(&flog, b"after_inode_rotation_marker\n").unwrap();
+        let ok_rot = read_pty_until(
+            &pty,
+            "after_inode_rotation_marker",
+            Duration::from_secs(4),
+            &mut screen,
+        );
+        (&pty.master).write_all(b"\x03").unwrap();
+        thread::sleep(Duration::from_millis(80));
+        (&pty.master).write_all(b"q").unwrap();
+        if !ok_rot {
+            let _ = child.kill();
+        }
+        let status = child.wait().expect("wait follow rotate");
+        assert!(
+            ok_rot,
+            "less +F did not pick up rotated inode: {}",
+            String::from_utf8_lossy(&screen)
+        );
+        assert!(status.success(), "less +F rotate exit status: {status:?}");
+    }
+
+    // Finding #3: non-seekable piped stdin must render first screen incrementally WITHOUT EOF.
+    {
+        let pty = Pty::open().expect("open pty pipe");
+        let _ = fe_ulib::term::set_size(
+            &pty.master,
+            fe_ulib::term::WinSize {
+                rows: 10,
+                cols: 60,
+                xpixel: 0,
+                ypixel: 0,
+            },
+        );
+        let mut cmd = UCommand::new(bin());
+        cmd.args(["less", "-X"]);
+        cmd.stdin(UStdio::Piped)
+            .stdout(UStdio::Fd(pty.slave.as_raw_fd()))
+            .stderr(UStdio::Fd(pty.slave.as_raw_fd()))
+            .controlling_terminal(1);
+        let mut child = cmd.spawn().expect("spawn less piped stdin");
+        let mut pipe_in = child.stdin.take().expect("take child stdin");
+        for i in 1..=40u32 {
+            let line = format!("stream_line_{i:03}\n");
+            pipe_in.write_all(line.as_bytes()).unwrap();
+        }
+        // Intentionally keep `pipe_in` open (no EOF, simulating `yes | coreutils less`).
+        let mut screen = Vec::new();
+        let ok = read_pty_until(&pty, "stream_line_001", Duration::from_secs(3), &mut screen);
+        if !ok {
+            let _ = child.kill();
+            drop(pipe_in);
+            let _ = child.wait();
+            panic!(
+                "less blocked on open piped stdin instead of rendering first frame: {}",
+                String::from_utf8_lossy(&screen)
+            );
+        }
+        (&pty.master).write_all(b"q").unwrap();
+        drop(pipe_in);
+        let status = child.wait().expect("wait piped less");
+        assert!(status.success(), "piped less exit status: {status:?}");
+    }
+
+    // Finding #14: numeric multi-page scroll (`2 `), UTF-8 search (`/café`), and multi-file error exit 1.
+    {
+        let mut data = String::new();
+        for i in 1..=40u32 {
+            if i == 25 {
+                data.push_str("pg_25_match_café_target\n");
+            } else {
+                data.push_str(&format!("pg_{i:02}_ordinary_line\n"));
+            }
+        }
+        let nav_file = tmp.write("nav.txt", data.as_bytes());
+        let missing = tmp.path("does_not_exist_b4.txt");
+
+        let pty = Pty::open().expect("open pty nav");
+        let _ = fe_ulib::term::set_size(
+            &pty.master,
+            fe_ulib::term::WinSize {
+                rows: 6,
+                cols: 60,
+                xpixel: 0,
+                ypixel: 0,
+            },
+        );
+        let mut child = spawn_on_pty(
+            &pty,
+            &[
+                "less",
+                "-X",
+                missing.to_str().unwrap(),
+                nav_file.to_str().unwrap(),
+            ],
+        );
+        let mut screen = Vec::new();
+        assert!(
+            read_pty_until(&pty, "pg_01_ordinary", Duration::from_secs(4), &mut screen),
+            "initial nav screen missing: {}",
+            String::from_utf8_lossy(&screen)
+        );
+
+        // `2 ` on a 6-row screen (5 body rows) must jump 2 pages from line 1 to line 11.
+        screen.clear();
+        (&pty.master).write_all(b"2 ").unwrap();
+        let ok_2p = read_pty_until(&pty, "pg_11_ordinary", Duration::from_secs(4), &mut screen);
+        if !ok_2p {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "less `2 ` did not advance 2 pages to pg_11: {}",
+                String::from_utf8_lossy(&screen)
+            );
+        }
+
+        // UTF-8 search `/café\r` must jump to line 25.
+        screen.clear();
+        (&pty.master).write_all("/café\r".as_bytes()).unwrap();
+        let ok_utf8 = read_pty_until(&pty, "pg_25_match_", Duration::from_secs(4), &mut screen);
+        (&pty.master).write_all(b"q").unwrap();
+        if !ok_utf8 {
+            let _ = child.kill();
+        }
+        let status = child.wait().expect("wait nav less");
+        assert!(
+            ok_utf8,
+            "less `/café` UTF-8 search failed: {}",
+            String::from_utf8_lossy(&screen)
+        );
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "less must return 1 when one of multiple files failed to open"
+        );
+    }
+}
