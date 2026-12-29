@@ -7,6 +7,7 @@ extern crate alloc;
 #[macro_use]
 mod log;
 mod arch;
+mod board;
 mod boot;
 mod dev;
 mod env;
@@ -39,9 +40,10 @@ extern "C" fn kmain(device_tree: u64) -> ! {
     sched::adopt_boot_thread(0);
     arch::timer::init();
     arch::trap::init();
-    uart::init();
     BOOT.set(boot::read_device_tree(device_tree));
     let boot = boot_info();
+    let desc = board::select(boot);
+    uart::init();
     // Nothing is written to memory before it is clear that nobody else's data lies there.
     if let Some(r) = boot.initrd
         && !mm::is_outside_kernel(r)
@@ -53,7 +55,12 @@ extern "C" fn kmain(device_tree: u64) -> ! {
     }
     log::init();
     info!("Ferrite {}", env!("CARGO_PKG_VERSION"));
-    info!("board: {}", boot.model.as_str());
+    info!(
+        "board: {} ({}, {})",
+        boot.model.as_str(),
+        desc.name,
+        desc.soc
+    );
     info!("command line: {}", boot.args.as_str());
     for r in boot.memory() {
         debug!("memory: {:09x} to {:09x}", r.start, r.end);

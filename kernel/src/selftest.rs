@@ -17,7 +17,7 @@ const MS: u64 = 1_000_000;
 
 pub fn run() {
     crate::panic::set_wait(0);
-    let tests: [(&str, fn()); 31] = [
+    let tests: [(&str, fn()); 32] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),
         ("device memory is aligned and uncached", device_memory),
@@ -87,6 +87,10 @@ pub fn run() {
         (
             "hdmi console renders glyphs into pixel buffer",
             hdmi_console_render,
+        ),
+        (
+            "board descriptor covers all peripherals and regions",
+            board_desc,
         ),
     ];
     let mut n = 0;
@@ -1552,4 +1556,8 @@ fn hdmi_console_render() {
     };
     assert!(has_fg_in_band(0, 8), "row 0 should contain glyph pixels");
     assert!(has_fg_in_band(8, 16), "row 1 should contain glyph pixels");
+}
+
+fn board_desc() {
+    crate::board::selftest_board_desc();
 }

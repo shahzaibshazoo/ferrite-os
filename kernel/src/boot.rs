@@ -31,6 +31,28 @@ impl<const N: usize> Text<N> {
         t
     }
 
+    /// Joins a NUL-separated devicetree string list (such as `compatible`) with spaces.
+    fn from_list(value: &[u8]) -> Text<N> {
+        let mut t = Self::EMPTY;
+        let mut i = 0;
+        while i < value.len() && t.len < N {
+            if value[i] == 0 {
+                if t.len > 0 && t.bytes[t.len - 1] != b' ' && i + 1 < value.len() {
+                    t.bytes[t.len] = b' ';
+                    t.len += 1;
+                }
+            } else {
+                t.bytes[t.len] = value[i];
+                t.len += 1;
+            }
+            i += 1;
+        }
+        while t.len > 0 && t.bytes[t.len - 1] == b' ' {
+            t.len -= 1;
+        }
+        t
+    }
+
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
@@ -44,6 +66,7 @@ pub struct BootInfo {
     pub initrd: Option<Region>,
     pub args: Text<1024>,
     pub model: Text<64>,
+    pub compatible: Text<128>,
     pub serial: Text<32>,
     pub mac: Option<[u8; 6]>,
 }
@@ -57,6 +80,7 @@ impl BootInfo {
         initrd: None,
         args: Text::EMPTY,
         model: Text::EMPTY,
+        compatible: Text::EMPTY,
         serial: Text::EMPTY,
         mac: None,
     };
@@ -268,6 +292,7 @@ fn read_nodes(d: &[u8], info: &mut BootInfo) -> Option<()> {
                         }
                     }
                     "model" if level == 0 => info.model = Text::from(value),
+                    "compatible" if level == 0 => info.compatible = Text::from_list(value),
                     "serial-number" if level == 0 => info.serial = Text::from(value),
                     "bootargs" if node.name == "chosen" => info.args = Text::from(value),
                     "linux,initrd-start" => initrd_start = cells(value, 0, len as u32 / 4),

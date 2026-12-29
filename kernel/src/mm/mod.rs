@@ -220,20 +220,9 @@ pub fn init(boot: &BootInfo) {
             paging::KERNEL_UNCACHED,
         );
     }
-    map.add(
-        Region {
-            start: 0xFC00_0000,
-            end: 0x1_0000_0000,
-        },
-        paging::KERNEL_DEVICE,
-    );
-    map.add(
-        Region {
-            start: 0x6_0000_0000,
-            end: 0x6_4000_0000,
-        },
-        paging::KERNEL_DEVICE,
-    );
+    for &r in crate::board::current().device_regions {
+        map.add(r, paging::KERNEL_DEVICE);
+    }
     map.activate();
 
     // SAFETY: the region was reserved for this and is mapped now.
