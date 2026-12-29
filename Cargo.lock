@@ -417,6 +417,7 @@ dependencies = [
 name = "edit"
 version = "0.1.0"
 dependencies = [
+ "fe-term",
  "fe-ulib",
  "fe-util",
 ]
