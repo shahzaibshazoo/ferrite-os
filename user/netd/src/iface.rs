@@ -602,29 +602,30 @@ mod tests {
     fn tracks_link_up_down_address_change_and_atomic_resolv_writes() {
         let cfg = NetdConfig::default();
         let mut mgr = IfaceManager::new(cfg.network);
-        let mut sys = MockSystem::default();
-
         // Loopback + eth0 initially down without IP.
-        sys.ifaces = vec![
-            MockSystem::make_iface(
-                "lo",
-                [0; 6],
-                Ipv4Addr::LOCALHOST,
-                8,
-                Ipv4Addr::UNSPECIFIED,
-                [[0; 4]; 2],
-                NETIF_UP | NETIF_LINK | NETIF_LOOPBACK,
-            ),
-            MockSystem::make_iface(
-                "eth0",
-                [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
-                Ipv4Addr::UNSPECIFIED,
-                0,
-                Ipv4Addr::UNSPECIFIED,
-                [[0; 4]; 2],
-                NETIF_UP,
-            ),
-        ];
+        let mut sys = MockSystem {
+            ifaces: vec![
+                MockSystem::make_iface(
+                    "lo",
+                    [0; 6],
+                    Ipv4Addr::LOCALHOST,
+                    8,
+                    Ipv4Addr::UNSPECIFIED,
+                    [[0; 4]; 2],
+                    NETIF_UP | NETIF_LINK | NETIF_LOOPBACK,
+                ),
+                MockSystem::make_iface(
+                    "eth0",
+                    [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+                    Ipv4Addr::UNSPECIFIED,
+                    0,
+                    Ipv4Addr::UNSPECIFIED,
+                    [[0; 4]; 2],
+                    NETIF_UP,
+                ),
+            ],
+            ..Default::default()
+        };
 
         let ev = mgr.poll(&mut sys).unwrap();
         assert!(ev.is_empty());

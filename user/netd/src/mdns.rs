@@ -16,8 +16,6 @@ use crate::sys_if::NetSystem;
 
 /// Standard IPv4 mDNS multicast group address (RFC 6762).
 pub const MDNS_MULTICAST_IP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
-/// Standard mDNS UDP port (RFC 6762).
-pub const MDNS_PORT: u16 = 5353;
 /// Required IP TTL for outgoing mDNS packets (RFC 6762 section 11).
 pub const MDNS_TTL: u32 = 255;
 
@@ -556,6 +554,7 @@ impl MdnsResponder {
     }
 
     /// Current responder state.
+    #[cfg(test)]
     pub fn state(&self) -> MdnsState {
         self.state
     }
@@ -1194,6 +1193,19 @@ fn is_known_answer(ours: &DnsRecord, known: &[DnsRecord]) -> bool {
             && k.rdata == ours.rdata
             && k.ttl >= ours.ttl / 2
     })
+}
+
+/// Test helper building a single-question A query packet.
+#[cfg(test)]
+pub fn build_test_query_a(id: u16, wire: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for w in [id, 0, 1, 0, 0, 0] {
+        out.extend_from_slice(&w.to_be_bytes());
+    }
+    out.extend_from_slice(wire);
+    out.extend_from_slice(&TYPE_A.to_be_bytes());
+    out.extend_from_slice(&(CLASS_IN | TOP_BIT).to_be_bytes());
+    out
 }
 
 #[cfg(test)]

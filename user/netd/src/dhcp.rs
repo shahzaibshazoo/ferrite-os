@@ -216,16 +216,16 @@ impl DhcpReply {
                     if len == 0 || len % 4 != 0 {
                         return Err(DhcpParseError::MalformedOptions);
                     }
-                    for chunk in data.chunks_exact(4) {
-                        routers.push(Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]));
+                    for chunk in data.as_chunks::<4>().0 {
+                        routers.push(Ipv4Addr::from(*chunk));
                     }
                 }
                 OPT_DNS => {
                     if len == 0 || len % 4 != 0 {
                         return Err(DhcpParseError::MalformedOptions);
                     }
-                    for chunk in data.chunks_exact(4) {
-                        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+                    for chunk in data.as_chunks::<4>().0 {
+                        let ip = Ipv4Addr::from(*chunk);
                         if is_valid_dns_ip(ip) && !dns.contains(&ip) && dns.len() < MAX_DNS_SERVERS
                         {
                             dns.push(ip);
@@ -236,8 +236,8 @@ impl DhcpReply {
                     if len == 0 || len % 4 != 0 {
                         return Err(DhcpParseError::MalformedOptions);
                     }
-                    for chunk in data.chunks_exact(4) {
-                        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+                    for chunk in data.as_chunks::<4>().0 {
+                        let ip = Ipv4Addr::from(*chunk);
                         if is_usable_unicast(ip)
                             && !ntp_servers.contains(&ip)
                             && ntp_servers.len() < 4
@@ -325,55 +325,67 @@ impl DhcpReply {
     }
 }
 
+/// Parameters used to encode a DHCPv4 client packet.
+#[derive(Debug, Clone, Copy)]
+pub struct ClientPacketParams<'a> {
+    /// DHCP message type (`Discover`, `Request`, or `Release`).
+    pub msg_type: MessageType,
+    /// Transaction identifier.
+    pub xid: u32,
+    /// Client Ethernet MAC address.
+    pub mac: [u8; 6],
+    /// Current client IPv4 address (`ciaddr`).
+    pub ciaddr: Ipv4Addr,
+    /// Optional requested IPv4 address (option 50).
+    pub requested_ip: Option<Ipv4Addr>,
+    /// Optional server identifier (option 54).
+    pub server_id: Option<Ipv4Addr>,
+    /// Optional client hostname (option 12).
+    pub hostname: Option<&'a str>,
+    /// Whether to set the BOOTP broadcast flag.
+    pub broadcast: bool,
+}
+
 /// Build a DHCPv4 client packet (`DISCOVER`, `REQUEST` or `RELEASE`).
-pub fn encode_client_packet(
-    msg_type: MessageType,
-    xid: u32,
-    mac: [u8; 6],
-    ciaddr: Ipv4Addr,
-    requested_ip: Option<Ipv4Addr>,
-    server_id: Option<Ipv4Addr>,
-    hostname: Option<&str>,
-    broadcast: bool,
-) -> Vec<u8> {
+pub fn encode_client_packet(p: &ClientPacketParams<'_>) -> Vec<u8> {
     let mut pkt = vec![0u8; 240];
     pkt[0] = BOOTREQUEST;
     pkt[1] = HTYPE_ETHERNET;
     pkt[2] = HLEN_ETHERNET;
-    pkt[4..8].copy_from_slice(&xid.to_be_bytes());
-    if broadcast {
+    pkt[4..8].copy_from_slice(&p.xid.to_be_bytes());
+    if p.broadcast {
         pkt[10..12].copy_from_slice(&FLAG_BROADCAST.to_be_bytes());
     }
-    pkt[12..16].copy_from_slice(&ciaddr.octets());
-    pkt[28..34].copy_from_slice(&mac);
+    pkt[12..16].copy_from_slice(&p.ciaddr.octets());
+    pkt[28..34].copy_from_slice(&p.mac);
     pkt[236..240].copy_from_slice(&MAGIC_COOKIE);
 
     // Option 53: DHCP Message Type.
-    pkt.extend_from_slice(&[OPT_MSG_TYPE, 1, msg_type as u8]);
+    pkt.extend_from_slice(&[OPT_MSG_TYPE, 1, p.msg_type as u8]);
 
     // Option 57: Max DHCP Message Size (1472 bytes).
-    if matches!(msg_type, MessageType::Discover | MessageType::Request) {
+    if matches!(p.msg_type, MessageType::Discover | MessageType::Request) {
         pkt.extend_from_slice(&[OPT_MAX_MSG_SIZE, 2, 0x05, 0xC0]);
     }
 
-    if let Some(req) = requested_ip {
+    if let Some(req) = p.requested_ip {
         pkt.push(OPT_REQUESTED_IP);
         pkt.push(4);
         pkt.extend_from_slice(&req.octets());
     }
-    if let Some(sid) = server_id {
+    if let Some(sid) = p.server_id {
         pkt.push(OPT_SERVER_ID);
         pkt.push(4);
         pkt.extend_from_slice(&sid.octets());
     }
-    if let Some(host) = hostname.filter(|h| !h.is_empty() && h.len() <= 63)
-        && matches!(msg_type, MessageType::Discover | MessageType::Request)
+    if let Some(host) = p.hostname.filter(|h| !h.is_empty() && h.len() <= 63)
+        && matches!(p.msg_type, MessageType::Discover | MessageType::Request)
     {
         pkt.push(OPT_HOSTNAME);
         pkt.push(host.len() as u8);
         pkt.extend_from_slice(host.as_bytes());
     }
-    if matches!(msg_type, MessageType::Discover | MessageType::Request) {
+    if matches!(p.msg_type, MessageType::Discover | MessageType::Request) {
         let params = [
             OPT_SUBNET_MASK,
             OPT_ROUTER,
@@ -606,16 +618,16 @@ impl DhcpClient {
         let xid = next_xid(rand_u64, self.xid);
         self.xid = xid;
         self.state = DhcpState::Init;
-        let pkt = encode_client_packet(
-            MessageType::Release,
+        let pkt = encode_client_packet(&ClientPacketParams {
+            msg_type: MessageType::Release,
             xid,
-            self.mac,
-            lease.ip,
-            None,
-            Some(lease.server_id),
-            None,
-            false,
-        );
+            mac: self.mac,
+            ciaddr: lease.ip,
+            requested_ip: None,
+            server_id: Some(lease.server_id),
+            hostname: None,
+            broadcast: false,
+        });
         Some((SocketAddrV4::new(lease.server_id, DHCP_SERVER_PORT), pkt))
     }
 
@@ -635,16 +647,16 @@ impl DhcpClient {
                 self.offered_server = None;
                 self.backoff_secs = INITIAL_BACKOFF_SECS;
                 self.request_retries = 0;
-                let pkt = encode_client_packet(
-                    MessageType::Discover,
-                    self.xid,
-                    self.mac,
-                    Ipv4Addr::UNSPECIFIED,
-                    None,
-                    None,
-                    Some(&self.hostname),
-                    true,
-                );
+                let pkt = encode_client_packet(&ClientPacketParams {
+                    msg_type: MessageType::Discover,
+                    xid: self.xid,
+                    mac: self.mac,
+                    ciaddr: Ipv4Addr::UNSPECIFIED,
+                    requested_ip: None,
+                    server_id: None,
+                    hostname: Some(&self.hostname),
+                    broadcast: true,
+                });
                 self.state = DhcpState::Selecting;
                 self.next_action_ns = Some(add_backoff(now_ns, self.backoff_secs, rand_u64));
                 self.backoff_secs = (self.backoff_secs * 2).min(MAX_BACKOFF_SECS);
@@ -657,16 +669,16 @@ impl DhcpClient {
                 if self.next_action_ns.is_some_and(|t| now_ns < t) {
                     return actions;
                 }
-                let pkt = encode_client_packet(
-                    MessageType::Discover,
-                    self.xid,
-                    self.mac,
-                    Ipv4Addr::UNSPECIFIED,
-                    None,
-                    None,
-                    Some(&self.hostname),
-                    true,
-                );
+                let pkt = encode_client_packet(&ClientPacketParams {
+                    msg_type: MessageType::Discover,
+                    xid: self.xid,
+                    mac: self.mac,
+                    ciaddr: Ipv4Addr::UNSPECIFIED,
+                    requested_ip: None,
+                    server_id: None,
+                    hostname: Some(&self.hostname),
+                    broadcast: true,
+                });
                 self.next_action_ns = Some(add_backoff(now_ns, self.backoff_secs, rand_u64));
                 self.backoff_secs = (self.backoff_secs * 2).min(MAX_BACKOFF_SECS);
                 actions.push(DhcpAction::SendPacket {
@@ -688,16 +700,16 @@ impl DhcpClient {
                 }
                 if let (Some(req_ip), Some(sid)) = (self.offered_ip, self.offered_server) {
                     self.request_retries += 1;
-                    let pkt = encode_client_packet(
-                        MessageType::Request,
-                        self.xid,
-                        self.mac,
-                        Ipv4Addr::UNSPECIFIED,
-                        Some(req_ip),
-                        Some(sid),
-                        Some(&self.hostname),
-                        true,
-                    );
+                    let pkt = encode_client_packet(&ClientPacketParams {
+                        msg_type: MessageType::Request,
+                        xid: self.xid,
+                        mac: self.mac,
+                        ciaddr: Ipv4Addr::UNSPECIFIED,
+                        requested_ip: Some(req_ip),
+                        server_id: Some(sid),
+                        hostname: Some(&self.hostname),
+                        broadcast: true,
+                    });
                     self.next_action_ns = Some(add_backoff(now_ns, self.backoff_secs, rand_u64));
                     self.backoff_secs = (self.backoff_secs * 2).min(MAX_BACKOFF_SECS);
                     actions.push(DhcpAction::SendPacket {
@@ -727,16 +739,16 @@ impl DhcpClient {
                 } else if now_ns >= lease.t1_ns {
                     self.xid = next_xid(rand_u64, self.xid);
                     self.state = DhcpState::Renewing;
-                    let pkt = encode_client_packet(
-                        MessageType::Request,
-                        self.xid,
-                        self.mac,
-                        lease.ip,
-                        None,
-                        None,
-                        Some(&self.hostname),
-                        false,
-                    );
+                    let pkt = encode_client_packet(&ClientPacketParams {
+                        msg_type: MessageType::Request,
+                        xid: self.xid,
+                        mac: self.mac,
+                        ciaddr: lease.ip,
+                        requested_ip: None,
+                        server_id: None,
+                        hostname: Some(&self.hostname),
+                        broadcast: false,
+                    });
                     self.next_action_ns = Some(half_remaining_deadline(now_ns, lease.t2_ns));
                     actions.push(DhcpAction::SendPacket {
                         dest: SocketAddrV4::new(lease.server_id, DHCP_SERVER_PORT),
@@ -758,16 +770,16 @@ impl DhcpClient {
                 } else if now_ns >= lease.t2_ns {
                     self.enter_rebinding(now_ns, rand_u64, &lease, &mut actions);
                 } else if self.next_action_ns.is_none_or(|t| now_ns >= t) {
-                    let pkt = encode_client_packet(
-                        MessageType::Request,
-                        self.xid,
-                        self.mac,
-                        lease.ip,
-                        None,
-                        None,
-                        Some(&self.hostname),
-                        false,
-                    );
+                    let pkt = encode_client_packet(&ClientPacketParams {
+                        msg_type: MessageType::Request,
+                        xid: self.xid,
+                        mac: self.mac,
+                        ciaddr: lease.ip,
+                        requested_ip: None,
+                        server_id: None,
+                        hostname: Some(&self.hostname),
+                        broadcast: false,
+                    });
                     self.next_action_ns = Some(half_remaining_deadline(now_ns, lease.t2_ns));
                     actions.push(DhcpAction::SendPacket {
                         dest: SocketAddrV4::new(lease.server_id, DHCP_SERVER_PORT),
@@ -788,16 +800,16 @@ impl DhcpClient {
                     self.next_action_ns = Some(now_ns);
                     actions.push(DhcpAction::ClearLease);
                 } else if self.next_action_ns.is_none_or(|t| now_ns >= t) {
-                    let pkt = encode_client_packet(
-                        MessageType::Request,
-                        self.xid,
-                        self.mac,
-                        lease.ip,
-                        None,
-                        None,
-                        Some(&self.hostname),
-                        true,
-                    );
+                    let pkt = encode_client_packet(&ClientPacketParams {
+                        msg_type: MessageType::Request,
+                        xid: self.xid,
+                        mac: self.mac,
+                        ciaddr: lease.ip,
+                        requested_ip: None,
+                        server_id: None,
+                        hostname: Some(&self.hostname),
+                        broadcast: true,
+                    });
                     self.next_action_ns = Some(half_remaining_deadline(now_ns, lease.expires_ns));
                     actions.push(DhcpAction::SendPacket {
                         dest: broadcast,
@@ -818,16 +830,16 @@ impl DhcpClient {
     ) {
         self.xid = next_xid(rand_u64, self.xid);
         self.state = DhcpState::Rebinding;
-        let pkt = encode_client_packet(
-            MessageType::Request,
-            self.xid,
-            self.mac,
-            lease.ip,
-            None,
-            None,
-            Some(&self.hostname),
-            true,
-        );
+        let pkt = encode_client_packet(&ClientPacketParams {
+            msg_type: MessageType::Request,
+            xid: self.xid,
+            mac: self.mac,
+            ciaddr: lease.ip,
+            requested_ip: None,
+            server_id: None,
+            hostname: Some(&self.hostname),
+            broadcast: true,
+        });
         self.next_action_ns = Some(half_remaining_deadline(now_ns, lease.expires_ns));
         actions.push(DhcpAction::SendPacket {
             dest: SocketAddrV4::new(Ipv4Addr::BROADCAST, DHCP_SERVER_PORT),
@@ -858,16 +870,16 @@ impl DhcpClient {
                 self.state = DhcpState::Requesting;
                 self.backoff_secs = INITIAL_BACKOFF_SECS;
                 self.request_retries = 1;
-                let pkt = encode_client_packet(
-                    MessageType::Request,
-                    self.xid,
-                    self.mac,
-                    Ipv4Addr::UNSPECIFIED,
-                    Some(reply.yiaddr),
-                    Some(reply.server_id),
-                    Some(&self.hostname),
-                    true,
-                );
+                let pkt = encode_client_packet(&ClientPacketParams {
+                    msg_type: MessageType::Request,
+                    xid: self.xid,
+                    mac: self.mac,
+                    ciaddr: Ipv4Addr::UNSPECIFIED,
+                    requested_ip: Some(reply.yiaddr),
+                    server_id: Some(reply.server_id),
+                    hostname: Some(&self.hostname),
+                    broadcast: true,
+                });
                 self.next_action_ns = Some(add_backoff(now_ns, self.backoff_secs, rand_u64));
                 self.backoff_secs = (self.backoff_secs * 2).min(MAX_BACKOFF_SECS);
                 actions.push(DhcpAction::SendPacket {
@@ -946,6 +958,7 @@ mod tests {
     const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
     const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 40);
 
+    #[allow(clippy::too_many_arguments)]
     fn make_server_reply(
         xid: u32,
         mac: [u8; 6],

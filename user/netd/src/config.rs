@@ -755,10 +755,8 @@ pub fn sanitize_mdns_label(raw: &str) -> String {
     let mut out = String::new();
     for b in first.bytes() {
         let c = b.to_ascii_lowercase();
-        if c.is_ascii_alphanumeric() || (c == b'-' && !out.is_empty()) {
-            if out.len() < 63 {
-                out.push(c as char);
-            }
+        if (c.is_ascii_alphanumeric() || (c == b'-' && !out.is_empty())) && out.len() < 63 {
+            out.push(c as char);
         }
     }
     while out.ends_with('-') {

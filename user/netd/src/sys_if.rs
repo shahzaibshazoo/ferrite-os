@@ -84,10 +84,10 @@ pub fn uid_is_admin_in_files(uid: u32, passwd: &str, group: &str) -> bool {
         else {
             continue;
         };
-        if gname == "admin" || gid_str.parse::<u32>().ok() == Some(GID_ADMIN) {
-            if members.split(',').any(|m| m.trim() == user) {
-                return true;
-            }
+        if (gname == "admin" || gid_str.parse::<u32>().ok() == Some(GID_ADMIN))
+            && members.split(',').any(|m| m.trim() == user)
+        {
+            return true;
         }
     }
     false

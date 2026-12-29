@@ -62,6 +62,7 @@ pub fn ntp_to_unix_ns(ntp: u64) -> i128 {
 }
 
 /// Convert signed Unix nanoseconds into a 64-bit NTP fixed-point timestamp.
+#[cfg(test)]
 pub fn unix_ns_to_ntp(unix_ns: i128) -> u64 {
     let unix_secs = unix_ns.div_euclid(NS_PER_SEC);
     let subsec_ns = unix_ns.rem_euclid(NS_PER_SEC);
@@ -166,8 +167,7 @@ impl NtpReply {
         let root_disp_raw = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
         let root_delay_ns = ntp_short_to_ns_signed(root_delay_raw);
         let root_dispersion_ns = ntp_short_to_ns_unsigned(root_disp_raw);
-        if root_delay_ns < 0
-            || root_delay_ns > MAX_ROOT_DELAY_NS
+        if !(0..=MAX_ROOT_DELAY_NS).contains(&root_delay_ns)
             || root_dispersion_ns > MAX_ROOT_DISPERSION_NS
         {
             return Err(NtpParseError::ExcessiveRootDistance);
