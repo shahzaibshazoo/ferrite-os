@@ -122,7 +122,10 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
             // abort when the upper half is written.
             if self.regs.read32(op + CRCR) & CRCR_CRR != 0 {
                 let base = st.commands.dequeue_value();
-                self.regs.write32(op + CRCR, CRCR_CA);
+                // Keep the 64-byte-aligned ring pointer and cycle bit alongside CRCR_CA
+                // so a concurrent CRR clear cannot zero the CRCR low bits.
+                let low = ((base as u32) & !0x3E) | CRCR_CA;
+                self.regs.write32(op + CRCR, low);
                 self.regs.write32(op + CRCR + 4, (base >> 32) as u32);
             }
         }

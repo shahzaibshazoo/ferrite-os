@@ -704,6 +704,9 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
                     return;
                 }
             } else if last || short {
+                // Controllers such as qemu-xhci emit only one event on a non-control
+                // short packet; any late second event from VL805 is filtered out by
+                // td.done.is_some() and TRB address matching.
                 td.done = Some((result, bytes));
             }
         } else {

@@ -63,7 +63,7 @@ fn rects() -> Vec<Rect> {
         },
         Rect {
             x: i32::MIN,
-            y: i32::MAX,
+            y: i32::MAX - 1,
             w: i32::MAX,
             h: 1,
         },
@@ -546,6 +546,51 @@ fn limits_hold_on_both_sides() {
                 w: -1,
                 h: 1,
             }],
+        },
+        Request::Commit {
+            window: 1,
+            serial: 1,
+            damage: vec![Rect {
+                x: i32::MAX,
+                y: 0,
+                w: 1,
+                h: 1,
+            }],
+        },
+        Request::Commit {
+            window: 1,
+            serial: 1,
+            damage: vec![Rect {
+                x: 0,
+                y: i32::MAX,
+                w: 1,
+                h: 1,
+            }],
+        },
+        Request::CreateWindow {
+            window: 1,
+            spec: WindowSpec {
+                min_size: Size::new(400, 100),
+                max_size: Size::new(200, 300),
+                ..WindowSpec::new(WindowKind::Normal, 300, 200, "bad bounds")
+            },
+        },
+        Request::CreateWindow {
+            window: 7,
+            spec: WindowSpec::new(WindowKind::Dialog { parent: 7 }, 200, 100, "self"),
+        },
+        Request::CreateWindow {
+            window: 8,
+            spec: WindowSpec::new(
+                WindowKind::Popup {
+                    parent: 8,
+                    x: 0,
+                    y: 0,
+                },
+                100,
+                50,
+                "self popup",
+            ),
         },
         Request::SetAppearance(Appearance {
             scale_percent: 201,

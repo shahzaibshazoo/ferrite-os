@@ -298,17 +298,25 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
         }
         drop(old);
         if running {
+            let mut aborted_by_stop = false;
             {
                 let mut st = self.state.lock();
-                st.dead = false;
-                for p in st.ports.iter_mut() {
-                    *p = Default::default();
-                    p.changed = true;
+                if st.stopped {
+                    let _ = init::reset(self.env, &self.regs, &self.hw);
+                    aborted_by_stop = true;
+                } else {
+                    st.dead = false;
+                    for p in st.ports.iter_mut() {
+                        *p = Default::default();
+                        p.changed = true;
+                    }
+                    st.event_count += 1;
+                    init::enable_interrupts(&self.regs, &self.hw);
                 }
-                st.event_count += 1;
-                init::enable_interrupts(&self.regs, &self.hw);
             }
-            self.power_ports();
+            if !aborted_by_stop {
+                self.power_ports();
+            }
         } else {
             self.env.log(
                 Level::Error,

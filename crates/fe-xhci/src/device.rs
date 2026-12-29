@@ -282,6 +282,22 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
             last = last.max(dci);
         }
 
+        // Wait for any in-flight non-control endpoint claims to finish before
+        // stopping or replacing their rings.
+        self.wait_for(4 * CMD_TIMEOUT_US, |st| {
+            if st.dead {
+                return Some(Err(UsbError::Gone));
+            }
+            let Some(slot) = st.slot(dev).filter(|s| !s.closing) else {
+                return Some(Err(UsbError::Gone));
+            };
+            let any_busy = slot.eps[1..]
+                .iter()
+                .any(|e| e.as_ref().is_some_and(|ep| ep.busy));
+            (!any_busy).then_some(Ok(()))
+        })
+        .unwrap_or(Err(UsbError::Timeout))?;
+
         // Endpoints that are polled or busy have to stop before they are dropped.
         let mut drop_flags = 0;
         {
@@ -293,12 +309,17 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
                 }
             }
         }
+        let mut stopped_flags = 0u32;
         for dci in 2..=31u8 {
             if drop_flags & (1 << dci) != 0 {
                 let stop =
                     trb::kind(trb::STOP_ENDPOINT) | trb::slot_field(dev) | trb::endpoint_field(dci);
                 // A context state error only says that it had stopped already.
-                self.command(0, stop)?;
+                if let Err(e) = self.command(0, stop) {
+                    self.clear_stopped_polls(dev, stopped_flags);
+                    return Err(e);
+                }
+                stopped_flags |= 1 << dci;
             }
         }
 
@@ -337,7 +358,10 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
             }
         }
         let configure = trb::kind(trb::CONFIGURE_ENDPOINT) | trb::slot_field(dev);
-        self.context_command(input, configure)?;
+        if let Err(e) = self.context_command(input, configure) {
+            self.clear_stopped_polls(dev, stopped_flags);
+            return Err(e);
+        }
 
         // The controller has taken the new list, the old rings can go.
         {
@@ -349,6 +373,24 @@ impl<M: Mmio, L: RawMutex + Send + Sync> Xhci<M, L> {
         }
         drop(new);
         Ok(())
+    }
+
+    fn clear_stopped_polls(&self, dev: DeviceId, stopped_flags: u32) {
+        if stopped_flags == 0 {
+            return;
+        }
+        let mut st = self.state.lock();
+        if let Some(slot) = st.slot(dev) {
+            for dci in 2..=31u8 {
+                if stopped_flags & (1 << dci) != 0
+                    && let Some(ep) = slot.eps[dci as usize - 1].as_deref_mut()
+                {
+                    ep.poll = None;
+                }
+            }
+            st.wake_event = true;
+        }
+        self.unlock_and_notify(st);
     }
 
     pub(crate) fn detach_device(&self, dev: DeviceId) {

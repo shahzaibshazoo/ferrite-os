@@ -379,6 +379,14 @@ pub enum WindowKind {
 }
 
 impl WindowKind {
+    /// Parent window for dialogs and popups.
+    pub(crate) fn parent(self) -> Option<WindowId> {
+        match self {
+            WindowKind::Dialog { parent } | WindowKind::Popup { parent, .. } => Some(parent),
+            _ => None,
+        }
+    }
+
     /// Whether only the session user and root may create such a window.
     pub fn needs_rights(self) -> bool {
         matches!(
@@ -478,7 +486,15 @@ impl WindowSpec {
         }
     }
 
+    fn valid_bounds(&self) -> bool {
+        (self.max_size.width == 0 || self.min_size.width <= self.max_size.width)
+            && (self.max_size.height == 0 || self.min_size.height <= self.max_size.height)
+    }
+
     pub(crate) fn put(&self, w: &mut Writer<'_>) -> Result<()> {
+        if !self.valid_bounds() {
+            return Err(Errno::EINVAL);
+        }
         self.size.put(w, 1)?;
         self.min_size.put(w, 0)?;
         self.max_size.put(w, 0)?;
@@ -488,14 +504,18 @@ impl WindowSpec {
     }
 
     pub(crate) fn get(r: &mut Reader<'_>) -> Result<WindowSpec> {
-        Ok(WindowSpec {
+        let spec = WindowSpec {
             size: Size::get(r, 1)?,
             min_size: Size::get(r, 0)?,
             max_size: Size::get(r, 0)?,
             title: r.string(MAX_TITLE)?,
             icon: r.string(MAX_ICON)?,
             kind: WindowKind::get(r)?,
-        })
+        };
+        if !spec.valid_bounds() {
+            return Err(Errno::EPROTO);
+        }
+        Ok(spec)
     }
 }
 
