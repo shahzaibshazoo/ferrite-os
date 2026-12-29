@@ -168,6 +168,7 @@ fn dispatch(number: usize, c: &Call) -> Result<usize> {
         nr::SIGACTION => signal::set_action(c),
         nr::SIGTAKE => signal::take(c),
         nr::SETPRIORITY => set_priority(c),
+        nr::SET_SCHED => set_sched(c),
 
         nr::MMAP => memory::map(c),
         nr::MUNMAP => memory::unmap(c),
@@ -310,4 +311,61 @@ fn set_priority(c: &Call) -> Result<usize> {
     }
     target.set_nice(nice);
     Ok(0)
+}
+
+fn set_sched(c: &Call) -> Result<usize> {
+    use fe_abi::process::{
+        RT_MAX_BANDWIDTH_PCT, RT_MAX_BUDGET_US, RT_MAX_PERIOD_US, RT_MIN_BUDGET_US,
+        RT_MIN_PERIOD_US, SCHED_FAIR, SCHED_REALTIME,
+    };
+    use fe_abi::sys::GID_GPIO;
+
+    let tid = c.int(0);
+    let class = c.args[1] as u32;
+    let budget_us = c.args[2] as u32;
+    let period_us = c.args[3] as u32;
+
+    let target = if tid == 0 || tid == c.thread.id() {
+        None
+    } else {
+        let mut found = None;
+        c.process.with_threads(|t| {
+            if t.id() == tid {
+                found = Some(t.clone());
+            }
+        });
+        Some(found.ok_or(Errno::ESRCH)?)
+    };
+    let thread_ref: &crate::sched::Thread = match &target {
+        Some(t) => t,
+        None => c.thread,
+    };
+
+    match class {
+        SCHED_FAIR => {
+            crate::sched::set_user_sched(thread_ref, false, 0, 0);
+            Ok(0)
+        }
+        SCHED_REALTIME => {
+            let me = c.process.identity();
+            if !me.is_root() && !me.cred.in_group(GID_GPIO) {
+                return Err(Errno::EPERM);
+            }
+            if !(RT_MIN_BUDGET_US..=RT_MAX_BUDGET_US).contains(&budget_us)
+                || !(RT_MIN_PERIOD_US..=RT_MAX_PERIOD_US).contains(&period_us)
+                || u64::from(budget_us) * 100
+                    > u64::from(period_us) * u64::from(RT_MAX_BANDWIDTH_PCT)
+            {
+                return Err(Errno::EINVAL);
+            }
+            crate::sched::set_user_sched(
+                thread_ref,
+                true,
+                u64::from(budget_us) * 1000,
+                u64::from(period_us) * 1000,
+            );
+            Ok(0)
+        }
+        _ => Err(Errno::EINVAL),
+    }
 }

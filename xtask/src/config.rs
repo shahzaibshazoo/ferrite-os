@@ -53,7 +53,7 @@ pub const VALID_THEMES: &[&str] = &[
 /// These names cannot be used for the initial administrator account because
 /// `Database::add_user` creates a primary group matching the username and
 /// fails with `Exists` on any pre-existing system user or group.
-pub const RESERVED_USERNAMES: &[&str] = &["root", "admin", "video"];
+pub const RESERVED_USERNAMES: &[&str] = &["root", "admin", "video", "gpio"];
 
 /// Recognized keys in `/boot/setup.conf`.
 pub const SETUP_CONF_KEYS: &[&str] = &[

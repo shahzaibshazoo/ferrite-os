@@ -103,6 +103,7 @@ fn main_thread() {
 fn start_programs() -> fe_abi::Result<()> {
     dev::init()?;
     dev::board::init();
+    dev::pins::init()?;
     dev::block::init();
     dev::sd::init();
     dev::usb::init();

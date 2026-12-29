@@ -13,7 +13,11 @@ const GPLEV0: usize = 0x34;
 const GPEDS0: usize = 0x40;
 /// Detect enable registers: rising, falling, high, low, async rising, async
 /// falling. Each is a pair.
-const DETECT: [usize; 6] = [0x4C, 0x58, 0x64, 0x70, 0x7C, 0x88];
+const GPREN0: usize = 0x4C;
+const GPFEN0: usize = 0x58;
+/// Detect enable registers: rising, falling, high, low, async rising, async
+/// falling. Each is a pair.
+const DETECT: [usize; 6] = [GPREN0, GPFEN0, 0x64, 0x70, 0x7C, 0x88];
 const PULL0: usize = 0xE4;
 
 /// GPIO 0 to 57.
@@ -46,6 +50,16 @@ pub enum Pull {
     None = 0,
     Up = 1,
     Down = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+/// Edge interrupt trigger selection for a GPIO pin.
+pub enum Edge {
+    None = 0,
+    Rising = 1,
+    Falling = 2,
+    Both = 3,
 }
 
 fn check(pin: u32) -> Result<(), Error> {
@@ -173,6 +187,42 @@ impl<M: Mmio, L: RawMutex> Gpio<M, L> {
         }
         self.regs.write32(GPEDS0 + offset, bit);
         Ok(())
+    }
+
+    /// Configures synchronous rising/falling edge detection on `pin` and clears any stale latch.
+    pub fn set_edge_detect(&self, pin: u32, edge: Edge) -> Result<(), Error> {
+        check(pin)?;
+        let (offset, bit) = bank(pin);
+        let _guard = self.lock.lock();
+        for reg in DETECT {
+            self.regs.modify32(reg + offset, bit, 0);
+        }
+        self.regs.write32(GPEDS0 + offset, bit);
+        match edge {
+            Edge::None => {}
+            Edge::Rising => self.regs.modify32(GPREN0 + offset, bit, bit),
+            Edge::Falling => self.regs.modify32(GPFEN0 + offset, bit, bit),
+            Edge::Both => {
+                self.regs.modify32(GPREN0 + offset, bit, bit);
+                self.regs.modify32(GPFEN0 + offset, bit, bit);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the raw level bitmask for GPIO 0..=31 (`GPLEV0`).
+    pub fn read_bank0(&self) -> u32 {
+        self.regs.read32(GPLEV0)
+    }
+
+    /// Reads and acknowledges pending event status bits in `GPEDS0` (GPIO 0..=31)
+    /// masked by `mask`, returning the bits that were set.
+    pub fn take_events_bank0(&self, mask: u32) -> u32 {
+        let pending = self.regs.read32(GPEDS0) & mask;
+        if pending != 0 {
+            self.regs.write32(GPEDS0, pending);
+        }
+        pending
     }
 }
 

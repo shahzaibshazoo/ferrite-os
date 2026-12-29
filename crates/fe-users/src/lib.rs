@@ -53,7 +53,7 @@ pub use record::{Group, User};
 pub use session::{DEFAULT_PATH, DEFAULT_SHELL, Session};
 pub use throttle::Throttle;
 
-pub use fe_abi::sys::{GID_ADMIN, GID_VIDEO};
+pub use fe_abi::sys::{GID_ADMIN, GID_GPIO, GID_VIDEO};
 /// A buffer that is wiped when dropped, for passwords.
 pub use zeroize::Zeroizing;
 

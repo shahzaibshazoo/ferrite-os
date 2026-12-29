@@ -65,6 +65,16 @@ pub(super) struct SchedData {
     /// Index in the sorted queue that the thread is in.
     pub place: usize,
     pub deadline: u64,
+    /// Per-period realtime CPU budget in ns (0 = kernel realtime thread, unbounded).
+    pub rt_budget_ns: u64,
+    /// Replenishment period in ns for bounded user realtime threads.
+    pub rt_period_ns: u64,
+    /// Nanoseconds consumed in the current replenishment window.
+    pub rt_used_ns: u64,
+    /// Start timestamp (`now_ns`) of the current replenishment window.
+    pub rt_window_start: u64,
+    /// True once the thread exhausted its budget in the current period.
+    pub rt_throttled: bool,
 }
 
 /// What a thread of a program has in addition.
@@ -134,6 +144,11 @@ impl Thread {
                 on_timer: false,
                 place: 0,
                 deadline: u64::MAX,
+                rt_budget_ns: 0,
+                rt_period_ns: 0,
+                rt_used_ns: 0,
+                rt_window_start: 0,
+                rt_throttled: false,
             }),
             start: UnsafeCell::new(Start::Nothing),
             name: SpinLock::new(String::new()),

@@ -19,26 +19,34 @@ extern crate alloc;
 use core::fmt;
 use fe_abi::Errno;
 
+pub mod aux_uart;
 pub mod board;
 pub mod cpu;
 pub mod display;
 pub mod edid;
 pub mod firmware;
 pub mod gpio;
+pub mod i2c;
 pub mod mailbox;
 pub mod pm;
+pub mod pwm;
 pub mod rng;
+pub mod spi;
 pub mod thermal;
 
+pub use aux_uart::MiniUart;
 pub use board::BoardRevision;
 pub use cpu::{CpuClock, Governor};
 pub use display::{ChannelOrder, Display, FrameBuffer, ModeRequest, Size};
 pub use edid::{Edid, EdidError, Mode, Timing};
 pub use firmware::{ClockId, Firmware, FwGpio, GpioConfig, PowerDevice, Throttled, VoltageId};
-pub use gpio::{ActivityLed, Function, Gpio, Pull};
+pub use gpio::{ActivityLed, Edge, Function, Gpio, Pull};
+pub use i2c::BscI2c;
 pub use mailbox::{Mailbox, Spin, Tag};
 pub use pm::{ResetCause, ResetReason, Watchdog};
+pub use pwm::{Pwm0, PwmChannelState};
 pub use rng::Rng;
+pub use spi::{Spi0, Spi0Config};
 pub use thermal::Thermal;
 
 /// Why an operation of this crate failed.

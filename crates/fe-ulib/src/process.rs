@@ -780,6 +780,22 @@ pub fn set_priority(pid: i32, nice: i32) -> Result<()> {
     back::set_priority(pid, nice)
 }
 
+/// Set the scheduling class for `tid` (0 for calling thread).
+///
+/// `SCHED_REALTIME` requires root or membership in group `gpio` and enforces
+/// bounded bandwidth (`budget_us` / `period_us` <= 80%).
+pub fn set_sched(tid: i32, class: u32, budget_us: u32, period_us: u32) -> Result<()> {
+    back::set_sched(tid, class, budget_us, period_us)
+}
+
+/// Issue a raw `IOCTL` on a file descriptor.
+///
+/// # Safety
+/// `arg` must satisfy the ABI contract of `request` for the target device.
+pub unsafe fn ioctl_raw(fd: RawFd, request: usize, arg: usize) -> Result<usize> {
+    back::ioctl_raw(fd, request, arg)
+}
+
 /// Make descriptor `new` a copy of `old`, closing what `new` was.
 pub fn dup2(old: &impl AsFd, new: RawFd) -> Result<()> {
     back::dup2(old.as_raw_fd(), new)

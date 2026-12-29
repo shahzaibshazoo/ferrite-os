@@ -163,6 +163,18 @@ impl Sched {
                 (*t).cpu_ns.fetch_add(ran, Ordering::Relaxed);
                 let d = data(&t);
                 d.vruntime += weighted(ran, d.nice);
+                if d.class == Class::Realtime && d.rt_budget_ns > 0 {
+                    if now >= d.rt_window_start.saturating_add(d.rt_period_ns) {
+                        d.rt_window_start = now;
+                        d.rt_used_ns = 0;
+                        d.rt_throttled = false;
+                    }
+                    d.rt_used_ns = d.rt_used_ns.saturating_add(ran);
+                    if d.rt_used_ns >= d.rt_budget_ns && !d.rt_throttled {
+                        d.rt_throttled = true;
+                        WANTED[cpu].store(true, Ordering::Release);
+                    }
+                }
             }
         }
     }
@@ -191,8 +203,16 @@ impl Sched {
         unsafe {
             let d = data(&t);
             d.queued = true;
+            if d.class == Class::Realtime && d.rt_budget_ns > 0 {
+                let now = now_ns();
+                if now >= d.rt_window_start.saturating_add(d.rt_period_ns) {
+                    d.rt_window_start = now;
+                    d.rt_used_ns = 0;
+                    d.rt_throttled = false;
+                }
+            }
             match d.class {
-                Class::Realtime => self.realtime.push(t),
+                Class::Realtime if !d.rt_throttled => self.realtime.push(t),
                 _ => {
                     d.vruntime = d.vruntime.min(self.floor + MAX_LEAD);
                     self.fair.push(t, d.vruntime);
@@ -247,7 +267,8 @@ impl Sched {
             } else {
                 // All cores are busy. Look for the one with the least important thread.
                 let d = data(&t);
-                let (class, mine) = (d.class, d.vruntime);
+                let effective_rt = d.class == Class::Realtime && !d.rt_throttled;
+                let mine = d.vruntime;
                 let mut worst = None;
                 let mut highest = 0;
                 for (i, c) in self.cpus.iter().enumerate() {
@@ -261,7 +282,7 @@ impl Sched {
                     }
                 }
                 match worst {
-                    Some(i) if class == Class::Realtime || mine + WAKE_MARGIN < highest => i,
+                    Some(i) if effective_rt || mine + WAKE_MARGIN < highest => i,
                     _ => return,
                 }
             };
@@ -544,6 +565,47 @@ pub fn set_nice(t: &Thread, nice: i32) {
     let _s = SCHED.lock();
     // SAFETY: lock held, thread alive.
     unsafe { (*t.sched.get()).nice = nice.clamp(-10, 10) }
+}
+
+/// Switches a thread between fair and bounded user realtime scheduling.
+/// Passing `realtime = false` returns it to `Class::Fair` with no budget.
+pub fn set_user_sched(t: &Thread, realtime: bool, budget_ns: u64, period_ns: u64) {
+    let _s = SCHED.lock();
+    let now = now_ns();
+    // SAFETY: SCHED lock is held and `t` is alive.
+    unsafe {
+        let d = &mut *t.sched.get();
+        if realtime {
+            d.class = Class::Realtime;
+            d.rt_budget_ns = budget_ns;
+            d.rt_period_ns = period_ns;
+            d.rt_used_ns = 0;
+            d.rt_window_start = now;
+            d.rt_throttled = false;
+        } else {
+            d.class = Class::Fair;
+            d.rt_budget_ns = 0;
+            d.rt_period_ns = 0;
+            d.rt_used_ns = 0;
+            d.rt_window_start = 0;
+            d.rt_throttled = false;
+        }
+    }
+}
+
+/// Returns `(is_realtime, is_throttled, used_ns, budget_ns)` for a thread.
+pub fn user_sched_state(t: &Thread) -> (bool, bool, u64, u64) {
+    let _s = SCHED.lock();
+    // SAFETY: SCHED lock is held and `t` is alive.
+    unsafe {
+        let d = &*t.sched.get();
+        (
+            d.class == Class::Realtime,
+            d.rt_throttled,
+            d.rt_used_ns,
+            d.rt_budget_ns,
+        )
+    }
 }
 
 /// Ends the current kernel thread, or a thread of a program after its process has let go of it.

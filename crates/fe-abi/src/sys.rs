@@ -16,6 +16,8 @@ pub const POWER_HALT: usize = 2;
 pub const GID_VIDEO: u32 = 44;
 /// Members may become root with `sudo`.
 pub const GID_ADMIN: u32 = 27;
+/// Members may open the header pin and bus devices and request bounded realtime scheduling.
+pub const GID_GPIO: u32 = 45;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]

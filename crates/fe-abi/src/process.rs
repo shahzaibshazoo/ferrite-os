@@ -217,3 +217,18 @@ pub struct ProcInfo {
     /// Program name, padded with zeros. Kernel threads have pid 0 as parent and a name in brackets.
     pub name: [u8; 32],
 }
+
+/// Standard fair-share scheduling class for user threads.
+pub const SCHED_FAIR: u32 = 0;
+/// Bounded realtime scheduling class for user threads (requires root or `GID_GPIO`).
+pub const SCHED_REALTIME: u32 = 1;
+/// Minimum realtime budget in microseconds per period.
+pub const RT_MIN_BUDGET_US: u32 = 100;
+/// Maximum realtime budget in microseconds per period (50 ms).
+pub const RT_MAX_BUDGET_US: u32 = 50_000;
+/// Minimum realtime period in microseconds (1 ms).
+pub const RT_MIN_PERIOD_US: u32 = 1_000;
+/// Maximum realtime period in microseconds (1 s).
+pub const RT_MAX_PERIOD_US: u32 = 1_000_000;
+/// Maximum percentage of CPU time a realtime user thread may reserve (`budget / period`).
+pub const RT_MAX_BANDWIDTH_PCT: u32 = 80;

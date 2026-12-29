@@ -51,7 +51,7 @@ pub const SETUP_CONF_KEYS: &[&str] = &[
 const SSH_KEY_TYPES: &[&str] = &["ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp256"];
 
 /// Reserved system account and group names refused in `/boot/setup.conf`.
-pub const RESERVED_USERNAMES: &[&str] = &["root", "admin", "video"];
+pub const RESERVED_USERNAMES: &[&str] = &["root", "admin", "video", "gpio"];
 
 const MIN_PASSWORD_CHARS: usize = 8;
 const MAX_PASSWORD_BYTES: usize = 512;
@@ -720,7 +720,7 @@ fn provision_admin_user(
         .map_err(|e| format!("Failed reading account '{}': {e}", conf.user))?;
 
     if let Some(existing_user) = existing {
-        let add_admin = ["admin"];
+        let add_admin = ["admin", "gpio"];
         db.update_user(
             &conf.user,
             &UserChange {

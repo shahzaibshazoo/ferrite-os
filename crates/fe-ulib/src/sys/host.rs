@@ -878,6 +878,29 @@ pub(crate) fn set_priority(pid: i32, nice: i32) -> Result<()> {
     check(unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) }).map(drop)
 }
 
+pub(crate) fn set_sched(_tid: i32, class: u32, budget_us: u32, period_us: u32) -> Result<()> {
+    match class {
+        fe_abi::process::SCHED_FAIR => Ok(()),
+        fe_abi::process::SCHED_REALTIME => {
+            if !(fe_abi::process::RT_MIN_BUDGET_US..=fe_abi::process::RT_MAX_BUDGET_US)
+                .contains(&budget_us)
+                || !(fe_abi::process::RT_MIN_PERIOD_US..=fe_abi::process::RT_MAX_PERIOD_US)
+                    .contains(&period_us)
+                || u64::from(budget_us) * 100
+                    > u64::from(period_us) * u64::from(fe_abi::process::RT_MAX_BANDWIDTH_PCT)
+            {
+                return Err(fe_abi::Errno::EINVAL);
+            }
+            Ok(())
+        }
+        _ => Err(fe_abi::Errno::EINVAL),
+    }
+}
+
+pub(crate) fn ioctl_raw(_fd: i32, _request: usize, _arg: usize) -> Result<usize> {
+    Err(fe_abi::Errno::ENOSYS)
+}
+
 // Threads
 
 pub(crate) fn spawn_thread(
