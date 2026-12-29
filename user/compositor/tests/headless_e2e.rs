@@ -408,3 +408,27 @@ fn headless_compositor_clients_uictl_and_crash_recovery() {
     comp_guard.kill_now();
     let _ = fs::remove_dir_all(&runtime);
 }
+
+#[test]
+fn uictl_validates_pure_arguments_before_connecting() {
+    let fake_dir = std::env::temp_dir().join("ferrite-uictl-nosock");
+    let _ = fs::create_dir_all(&fake_dir);
+    let bad_invocations: &[&[&str]] = &[
+        &["move", "abc", "10"],
+        &["click", "bogus"],
+        &["drag", "1", "2", "3", "4", "999"],
+        &["key", "NotARealKey+ZZZ"],
+        &["wheel", "nan"],
+        &["wait-window", "App", "-5"],
+        &["theme", "no-such-theme"],
+    ];
+    for args in bad_invocations {
+        let out = run_uictl(&fake_dir, args);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected usage exit 2 without server for {args:?}, got {out:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&fake_dir);
+}

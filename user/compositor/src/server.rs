@@ -2,7 +2,9 @@
 //! `/dev/input` hardware devices, POSIX signals and [`Compositor`].
 
 use fe_abi::input::InputEvent;
-use fe_display::{ClientConn, ErrorCode, Listener, Request, STALL_LIMIT};
+use fe_display::{
+    ClientConn, ErrorCode, Listener, MAX_QUEUED_BYTES, MAX_QUEUED_MESSAGES, Request, STALL_LIMIT,
+};
 use fe_ulib::display::InputDevice;
 use fe_ulib::poll::{self, AsFd, POLLERR, POLLHUP, POLLIN, POLLOUT, PollFd};
 use fe_ulib::prelude::*;
@@ -13,10 +15,20 @@ use fe_ulib::{Errno, Result};
 use crate::compositor::{Compositor, req_kind};
 use crate::config::CompositorConfig;
 
+/// Maximum time a newly accepted socket may wait before completing `Hello`.
+const PRE_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum protocol requests processed from one peer per event-loop turn.
+const MAX_REQUESTS_PER_TURN: usize = 64;
+/// Connection slots reserved for session-owner and root clients.
+const RESERVED_PRIVILEGED_SLOTS: usize = 4;
+
 /// Connected socket paired with its optional compositor client id (assigned after `Hello`).
 struct Peer {
     conn: ClientConn,
     client_id: Option<u32>,
+    accepted_at: Instant,
+    /// Approximate queued event count since the write queue was last empty.
+    queued_msgs_since_empty: usize,
 }
 
 /// Runs the display server until `SIGINT`, `SIGTERM` or a privileged `Quit` request.
@@ -40,6 +52,8 @@ pub fn run_server(config: CompositorConfig) -> Result<()> {
 
     let session_uid = config.session_uid;
     let max_clients = config.limits.max_clients;
+    let max_clients_per_uid = config.limits.max_clients_per_uid;
+    let max_unpriv_total = max_clients.saturating_sub(RESERVED_PRIVILEGED_SLOTS).max(1);
     let mut comp = Compositor::new(config)?;
     let mut peers: Vec<Peer> = Vec::new();
     let mut raw_events = [InputEvent::default(); 64];
@@ -56,20 +70,22 @@ pub fn run_server(config: CompositorConfig) -> Result<()> {
         comp.tick(now);
 
         // Drain events produced by timers or previous work into peer write queues.
-        drain_outboxes(&mut comp, &mut peers, now);
+        drain_outboxes(&mut comp, &mut peers, session_uid, now);
 
         // Render if damaged and frame pacing allows.
         let _ = comp.render_if_due(now, false);
-        drain_outboxes(&mut comp, &mut peers, now);
+        drain_outboxes(&mut comp, &mut peers, session_uid, now);
 
         if comp.should_quit() {
             break;
         }
 
-        // Drop clients that have been stalled for longer than STALL_LIMIT.
+        // Drop clients that stalled past STALL_LIMIT or never completed Hello within 5 s.
         let mut idx = 0;
         while idx < peers.len() {
-            if peers[idx].conn.stalled_for() > STALL_LIMIT {
+            let pre_hello_expired = peers[idx].client_id.is_none()
+                && now.saturating_duration_since(peers[idx].accepted_at) >= PRE_HELLO_TIMEOUT;
+            if pre_hello_expired || peers[idx].conn.stalled_for() > STALL_LIMIT {
                 drop_peer(&mut comp, &mut peers, idx, now);
             } else {
                 idx += 1;
@@ -87,14 +103,38 @@ pub fn run_server(config: CompositorConfig) -> Result<()> {
             None
         };
         let peer_base = fds.len();
+        let mut any_buffered_request = false;
         for peer in &peers {
+            if peer.conn.has_request() {
+                any_buffered_request = true;
+            }
             fds.push(poll::pollfd(&peer.conn, peer.conn.poll_events()));
         }
 
-        // Sleep with zero work when completely idle (timeout = None).
-        let timeout = comp
-            .next_wake(Instant::now())
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        // Sleep with zero work when completely idle (timeout = None), unless
+        // a peer still has buffered requests or an active pre-Hello / stall deadline.
+        let timeout = if any_buffered_request {
+            Some(Duration::ZERO)
+        } else {
+            let poll_now = Instant::now();
+            let mut deadline = comp.next_wake(poll_now);
+            let mut consider = |t: Instant| {
+                deadline = Some(match deadline {
+                    Some(cur) => cur.min(t),
+                    None => t,
+                });
+            };
+            for peer in &peers {
+                if peer.client_id.is_none() {
+                    consider(peer.accepted_at + PRE_HELLO_TIMEOUT);
+                }
+                if peer.conn.queued_bytes() > 0 {
+                    let rem = STALL_LIMIT.saturating_sub(peer.conn.stalled_for());
+                    consider(poll_now + rem);
+                }
+            }
+            deadline.map(|d| d.saturating_duration_since(poll_now))
+        };
 
         match poll::poll(&mut fds, timeout) {
             Ok(_) => {}
@@ -109,7 +149,21 @@ pub fn run_server(config: CompositorConfig) -> Result<()> {
             loop {
                 match listener.accept() {
                     Ok(Some(mut conn)) => {
-                        if peers.len() >= max_clients {
+                        let privileged = conn.may_manage(session_uid);
+                        let uid = conn.peer_uid();
+                        let over_global = peers.len() >= max_clients;
+                        let over_unpriv = if !privileged {
+                            let unpriv_total = peers
+                                .iter()
+                                .filter(|p| !p.conn.may_manage(session_uid))
+                                .count();
+                            let uid_count =
+                                peers.iter().filter(|p| p.conn.peer_uid() == uid).count();
+                            unpriv_total >= max_unpriv_total || uid_count >= max_clients_per_uid
+                        } else {
+                            false
+                        };
+                        if over_global || over_unpriv {
                             let _ = conn.send_error(
                                 None,
                                 ErrorCode::Limit,
@@ -122,6 +176,8 @@ pub fn run_server(config: CompositorConfig) -> Result<()> {
                         peers.push(Peer {
                             conn,
                             client_id: None,
+                            accepted_at: now,
+                            queued_msgs_since_empty: 0,
                         });
                     }
                     Ok(None) => break,
@@ -159,17 +215,24 @@ pub fn run_server(config: CompositorConfig) -> Result<()> {
             let revents = fds[peer_base + i].revents;
             let mut failed = false;
 
-            if revents & POLLOUT != 0 && peers[i].conn.flush().is_err() {
-                failed = true;
+            if revents & POLLOUT != 0 {
+                if peers[i].conn.flush().is_err() {
+                    failed = true;
+                } else if peers[i].conn.queued_bytes() == 0 {
+                    peers[i].queued_msgs_since_empty = 0;
+                }
             }
 
-            if !failed && (revents & (POLLIN | POLLHUP | POLLERR) != 0) {
-                if peers[i].conn.read().is_err() {
+            let can_read = revents & (POLLIN | POLLHUP | POLLERR) != 0;
+            if !failed && (can_read || peers[i].conn.has_request()) {
+                if can_read && peers[i].conn.read().is_err() {
                     failed = true;
                 } else {
-                    loop {
+                    let mut processed = 0;
+                    while processed < MAX_REQUESTS_PER_TURN {
                         match peers[i].conn.next_request(session_uid) {
                             Ok(Some(Request::Hello { app_id, .. })) => {
+                                processed += 1;
                                 let uid = peers[i].conn.peer_uid();
                                 match comp.add_client(uid, &app_id) {
                                     Ok(cid) => {
@@ -189,6 +252,7 @@ pub fn run_server(config: CompositorConfig) -> Result<()> {
                                 }
                             }
                             Ok(Some(req)) => {
+                                processed += 1;
                                 if let Some(cid) = peers[i].client_id {
                                     comp.handle_request(cid, req, now);
                                 }
@@ -208,24 +272,57 @@ pub fn run_server(config: CompositorConfig) -> Result<()> {
             }
         }
 
-        drain_outboxes(&mut comp, &mut peers, now);
+        drain_outboxes(&mut comp, &mut peers, session_uid, now);
     }
 
     Ok(())
 }
 
-fn drain_outboxes(comp: &mut Compositor, peers: &mut Vec<Peer>, now: Instant) {
+fn drain_outboxes(comp: &mut Compositor, peers: &mut Vec<Peer>, session_uid: u32, now: Instant) {
+    let priv_byte_cap = MAX_QUEUED_BYTES / 2;
+    let priv_msg_cap = MAX_QUEUED_MESSAGES / 2;
     let mut i = 0;
     while i < peers.len() {
         let Some(cid) = peers[i].client_id else {
             i += 1;
             continue;
         };
+        if peers[i].conn.queued_bytes() == 0 {
+            peers[i].queued_msgs_since_empty = 0;
+        }
+        let privileged = peers[i].conn.may_manage(session_uid);
         let events = comp.take_events(cid);
         let mut failed = false;
-        for ev in events {
-            match peers[i].conn.send(&ev) {
-                Ok(()) => {}
+        let mut deferred = Vec::new();
+
+        for (ev_idx, ev) in events.iter().enumerate() {
+            if privileged
+                && (peers[i].conn.queued_bytes() >= priv_byte_cap
+                    || peers[i].queued_msgs_since_empty >= priv_msg_cap)
+            {
+                if peers[i].conn.flush().is_err() {
+                    failed = true;
+                    break;
+                }
+                if peers[i].conn.queued_bytes() == 0 {
+                    peers[i].queued_msgs_since_empty = 0;
+                }
+                if peers[i].conn.queued_bytes() >= priv_byte_cap
+                    || peers[i].queued_msgs_since_empty >= priv_msg_cap
+                {
+                    deferred.extend_from_slice(&events[ev_idx..]);
+                    break;
+                }
+            }
+            match peers[i].conn.send(ev) {
+                Ok(()) => {
+                    if peers[i].conn.queued_bytes() == 0 {
+                        peers[i].queued_msgs_since_empty = 0;
+                    } else {
+                        peers[i].queued_msgs_since_empty =
+                            peers[i].queued_msgs_since_empty.saturating_add(1);
+                    }
+                }
                 Err(Errno::EMSGSIZE | Errno::EINVAL) => {}
                 Err(_) => {
                     failed = true;
@@ -233,8 +330,16 @@ fn drain_outboxes(comp: &mut Compositor, peers: &mut Vec<Peer>, now: Instant) {
                 }
             }
         }
-        if !failed && peers[i].conn.queued_bytes() > 0 && peers[i].conn.flush().is_err() {
-            failed = true;
+
+        if !deferred.is_empty() && !failed {
+            comp.requeue_events(cid, deferred);
+        }
+        if !failed && peers[i].conn.queued_bytes() > 0 {
+            if peers[i].conn.flush().is_err() {
+                failed = true;
+            } else if peers[i].conn.queued_bytes() == 0 {
+                peers[i].queued_msgs_since_empty = 0;
+            }
         }
         if failed {
             drop_peer(comp, peers, i, now);

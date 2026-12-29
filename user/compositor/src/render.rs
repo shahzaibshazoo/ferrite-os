@@ -79,7 +79,7 @@ pub struct Renderer {
     metrics: FrameMetrics,
     wallpaper_name: String,
     wallpaper: Option<Surface<'static>>,
-    pointers: Vec<(ThemePointer, Pointer)>,
+    pointers: [Option<Pointer>; 11],
 }
 
 impl Renderer {
@@ -99,7 +99,7 @@ impl Renderer {
             metrics,
             wallpaper_name: appearance.wallpaper.clone(),
             wallpaper: None,
-            pointers: Vec::new(),
+            pointers: core::array::from_fn(|_| None),
         };
         renderer.rebuild_wallpaper(screen);
         renderer
@@ -134,7 +134,7 @@ impl Renderer {
         self.wallpaper_name = appearance.wallpaper.clone();
 
         if scale_changed {
-            self.pointers.clear();
+            self.pointers = core::array::from_fn(|_| None);
             self.shadows.clear();
             self.glyphs.clear();
         } else if theme_changed {
@@ -169,12 +169,8 @@ impl Renderer {
     }
 
     fn ensure_pointer(&mut self, shape: ThemePointer) -> &Pointer {
-        if let Some(pos) = self.pointers.iter().position(|(s, _)| *s == shape) {
-            return &self.pointers[pos].1;
-        }
-        let ptr = render_pointer(shape, self.scale, 0.0);
-        self.pointers.push((shape, ptr));
-        &self.pointers.last().expect("just pushed").1
+        let slot = pointer_slot(shape);
+        self.pointers[slot].get_or_insert_with(|| render_pointer(shape, self.scale, 0.0))
     }
 
     /// Computes the screen bounding rectangle (including shadow) of the Alt+Tab switcher.
@@ -318,7 +314,7 @@ impl Renderer {
 
             // 5. Paint software pointer sprite on top of everything.
             if let Some(theme_shape) = ptr_theme_shape
-                && let Some((_, ptr)) = self.pointers.iter().find(|(s, _)| *s == theme_shape)
+                && let Some(ptr) = self.pointers[pointer_slot(theme_shape)].as_ref()
             {
                 let px = overlay.pointer_pos.0 - ptr.hot_x;
                 let py = overlay.pointer_pos.1 - ptr.hot_y;
@@ -576,8 +572,13 @@ impl Renderer {
                     let mut opaque_screen: Vec<Rect> =
                         Vec::with_capacity(window.opaque_rects.len());
                     for &r in &window.opaque_rects {
-                        let sr = Rect::new(content.x + r.x, content.y + r.y, r.w, r.h)
-                            .intersect(buf_rect);
+                        let sr = Rect::new(
+                            content.x.saturating_add(r.x),
+                            content.y.saturating_add(r.y),
+                            r.w,
+                            r.h,
+                        )
+                        .intersect(buf_rect);
                         if !sr.is_empty() {
                             opaque_screen.push(sr);
                         }
@@ -858,6 +859,22 @@ pub fn map_pointer_shape(shape: ProtoPointer) -> Option<ThemePointer> {
         ProtoPointer::ResizeNeSw => Some(ThemePointer::ResizeNesw),
         ProtoPointer::NotAllowed => Some(ThemePointer::NotAllowed),
         ProtoPointer::Hidden => None,
+    }
+}
+
+fn pointer_slot(shape: ThemePointer) -> usize {
+    match shape {
+        ThemePointer::Arrow => 0,
+        ThemePointer::Text => 1,
+        ThemePointer::Hand => 2,
+        ThemePointer::Wait => 3,
+        ThemePointer::Crosshair => 4,
+        ThemePointer::Move => 5,
+        ThemePointer::ResizeHorizontal => 6,
+        ThemePointer::ResizeVertical => 7,
+        ThemePointer::ResizeNwse => 8,
+        ThemePointer::ResizeNesw => 9,
+        ThemePointer::NotAllowed => 10,
     }
 }
 

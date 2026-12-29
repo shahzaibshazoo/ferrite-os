@@ -4,18 +4,20 @@
 use fe_abi::input::*;
 use fe_display::keyboard::Layout;
 use fe_display::{
-    Appearance, BufferSpec, ClientBuffer, ErrorCode, Event, Input, KeyAction, Modifiers,
+    Appearance, BufferSpec, ClientBuffer, ErrorCode, Event, Input, KeyAction, MAX_SIDE, Modifiers,
     Notification, PROTOCOL_VERSION, PointerShape, Request, ResizeEdge, Size, StateRequest, Welcome,
     WindowHandle, WindowId, WindowInfo, WindowKind, WindowSpec, WindowState,
 };
 use fe_gfx::{Rect, Region, Surface};
 use fe_image::{Image as PngImage, PngCompression, encode_png};
+use fe_ulib::abi::PAGE_SIZE;
 use fe_ulib::abi::sys::Rect as AbiRect;
 use fe_ulib::prelude::*;
+use fe_ulib::shm::SharedMemory;
 use fe_ulib::time::{Instant, SystemTime};
 use fe_ulib::{Errno, Result, env, fs};
 
-use crate::config::{CompositorConfig, FRAME_INTERVAL};
+use crate::config::{CompositorConfig, DEFAULT_MAX_OUTBOX_EVENTS, FRAME_INTERVAL};
 use crate::input::InputState;
 use crate::output::{FrameStats, Output};
 use crate::render::{Renderer, SceneOverlay, SwitcherItem, SwitcherView};
@@ -107,6 +109,7 @@ enum Grab {
 #[derive(Clone, Debug)]
 struct ActiveNotification {
     id: u32,
+    client_id: u32,
     app_id: String,
     notification: Notification,
 }
@@ -312,6 +315,17 @@ impl Compositor {
         }
     }
 
+    /// Re-queues unsent events into `client_id`'s bounded, coalescing outbox
+    /// when a privileged socket write buffer is temporarily saturated.
+    pub fn requeue_events(&mut self, client_id: u32, events: Vec<Event>) {
+        if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
+            let tail = core::mem::take(&mut c.outbox);
+            for ev in events.into_iter().chain(tail) {
+                enqueue_event(&mut c.outbox, ev);
+            }
+        }
+    }
+
     /// Removes a disconnected or stalled client and cleans up all of its windows.
     pub fn remove_client(&mut self, client_id: u32, now: Instant) {
         let handles: Vec<WindowHandle> = self
@@ -423,13 +437,15 @@ impl Compositor {
             let Some(anim) = w.anim else {
                 continue;
             };
-            let prev_bounds = w.visual_bounds(&m, now);
+            if let Some(last_drawn) = w.last_drawn_bounds {
+                anim_damage.push(last_drawn);
+            }
+            let cur_bounds = w.visual_bounds(&m, now);
             let (_, _, done) = anim.sample(now);
-            anim_damage.push(prev_bounds);
-            anim_damage.push(w.visual_bounds_for(anim.from, &m));
-            anim_damage.push(w.visual_bounds_for(anim.to, &m));
+            anim_damage.push(cur_bounds);
             if done {
                 w.anim = None;
+                anim_damage.push(w.visual_bounds(&m, now));
                 if anim.kind == AnimKind::Close || w.closing {
                     finished_close.push(w.handle);
                 }
@@ -544,6 +560,14 @@ impl Compositor {
             .collect();
         self.renderer
             .compose(&mut self.back, &visible, damage, &overlay, use_occlusion);
+        let m = self.renderer.metrics();
+        for w in &mut self.windows {
+            if w.is_visible(self.locked) {
+                w.last_drawn_bounds = Some(w.visual_bounds(&m, now));
+            } else {
+                w.last_drawn_bounds = None;
+            }
+        }
     }
 
     /// Renders a full unculled reference surface of the current scene (for testing).
@@ -663,7 +687,7 @@ impl Compositor {
                 self.req_set_reserved(client_id, window, edge, size, may_manage, now);
             }
             Request::Bell { window } => {
-                self.req_bell(client_id, window, now);
+                self.req_bell(client_id, window, may_manage, now);
             }
             Request::WatchWindows => {
                 self.req_watch_windows(client_id);
@@ -681,7 +705,7 @@ impl Compositor {
                 self.req_close_notification(id);
             }
             Request::SetAppearance(appearance) => {
-                self.req_set_appearance(client_id, appearance);
+                self.req_set_appearance(client_id, appearance, now);
             }
             Request::SetLocked { locked } => {
                 self.set_locked(locked, now);
@@ -817,11 +841,11 @@ impl Compositor {
             );
             return;
         }
-        let active_total = self.windows.iter().filter(|w| !w.closing).count();
+        let active_total = self.windows.len();
         let client_count = self
             .windows
             .iter()
-            .filter(|w| w.client_id == client_id && !w.closing)
+            .filter(|w| w.client_id == client_id)
             .count();
         if active_total >= self.config.limits.max_total_windows
             || client_count >= self.config.limits.max_windows_per_client
@@ -970,8 +994,12 @@ impl Compositor {
                     .and_then(|ph| self.window_by_handle(ph))
                     .map(|p| (p.rect.x, p.rect.y))
                     .unwrap_or((0, 0));
-                let rx = (px + x).clamp(0, (screen.width as i32 - cw).max(0));
-                let ry = (py + y).clamp(0, (screen.height as i32 - ch).max(0));
+                let rx = px
+                    .saturating_add(x)
+                    .clamp(0, (screen.width as i32 - cw).max(0));
+                let ry = py
+                    .saturating_add(y)
+                    .clamp(0, (screen.height as i32 - ch).max(0));
                 Rect::new(rx, ry, cw, ch)
             }
             WindowKind::Normal => {
@@ -1024,7 +1052,9 @@ impl Compositor {
             reserved: None,
             opaque_rects: Vec::new(),
             buffer: None,
+            buffer_mapped_bytes: 0,
             pending_buffer: None,
+            pending_buffer_mapped_bytes: 0,
             attach_failed: false,
             mapped: false,
             closing: false,
@@ -1033,6 +1063,7 @@ impl Compositor {
             last_configured: None,
             pending_frame_serial: None,
             anim: None,
+            last_drawn_bounds: None,
             bell_until: None,
         };
 
@@ -1050,13 +1081,12 @@ impl Compositor {
             _ => false,
         };
         if should_focus {
-            self.set_focus(Some(handle));
+            self.set_focus(Some(handle), now);
             self.show_desktop_saved.clear();
         }
         if is_task {
             self.broadcast_window_changed(handle);
         }
-        let _ = now;
     }
 
     fn req_attach(&mut self, client_id: u32, wid: WindowId, spec: BufferSpec) {
@@ -1071,8 +1101,8 @@ impl Compositor {
             return;
         };
 
-        // Validate dimensions and byte length against quotas before opening shm.
-        let bytes = match spec.byte_len() {
+        // Validate dimensions and page-aligned byte length against quotas before opening shm.
+        let raw_bytes = match spec.byte_len() {
             Ok(b) => b,
             Err(_) => {
                 self.windows[idx].attach_failed = true;
@@ -1086,13 +1116,10 @@ impl Compositor {
                 return;
             }
         };
+        let aligned_spec_bytes = page_aligned_bytes(raw_bytes);
 
         // Account for replacing this window's pending buffer (or committed buffer on commit).
-        let old_pending = self.windows[idx]
-            .pending_buffer
-            .as_ref()
-            .and_then(|b| b.spec().byte_len().ok())
-            .unwrap_or(0);
+        let old_pending = self.windows[idx].pending_buffer_mapped_bytes;
         let client_bytes: usize = self
             .windows
             .iter()
@@ -1107,8 +1134,10 @@ impl Compositor {
             .sum::<usize>()
             .saturating_sub(old_pending);
 
-        if client_bytes.saturating_add(bytes) > self.config.limits.max_client_buffer_bytes
-            || total_bytes.saturating_add(bytes) > self.config.limits.max_total_buffer_bytes
+        if client_bytes.saturating_add(aligned_spec_bytes)
+            > self.config.limits.max_client_buffer_bytes
+            || total_bytes.saturating_add(aligned_spec_bytes)
+                > self.config.limits.max_total_buffer_bytes
         {
             self.windows[idx].attach_failed = true;
             self.send_error(
@@ -1121,10 +1150,53 @@ impl Compositor {
             return;
         }
 
-        // Open and verify the shared memory segment is at least `bytes` long.
+        // Inspect the actual mapped shared-memory size and enforce page-aligned quotas.
+        let actual_bytes = match SharedMemory::open(spec.shm) {
+            Ok(probe) => {
+                if probe.len() < raw_bytes {
+                    self.windows[idx].attach_failed = true;
+                    self.send_error(
+                        client_id,
+                        Some(wid),
+                        ErrorCode::BadBuffer,
+                        req_kind::ATTACH,
+                        "shared memory missing or smaller than announced size",
+                    );
+                    return;
+                }
+                page_aligned_bytes(probe.len())
+            }
+            Err(_) => {
+                self.windows[idx].attach_failed = true;
+                self.send_error(
+                    client_id,
+                    Some(wid),
+                    ErrorCode::BadBuffer,
+                    req_kind::ATTACH,
+                    "shared memory missing or smaller than announced size",
+                );
+                return;
+            }
+        };
+
+        if client_bytes.saturating_add(actual_bytes) > self.config.limits.max_client_buffer_bytes
+            || total_bytes.saturating_add(actual_bytes) > self.config.limits.max_total_buffer_bytes
+        {
+            self.windows[idx].attach_failed = true;
+            self.send_error(
+                client_id,
+                Some(wid),
+                ErrorCode::Limit,
+                req_kind::ATTACH,
+                "buffer memory quota exceeded",
+            );
+            return;
+        }
+
         match ClientBuffer::open(&spec) {
             Ok(buf) => {
                 self.windows[idx].pending_buffer = Some(buf);
+                self.windows[idx].pending_buffer_mapped_bytes = actual_bytes;
                 self.windows[idx].attach_failed = false;
             }
             Err(_) => {
@@ -1172,7 +1244,10 @@ impl Compositor {
         }
 
         let swapped_buffer = if let Some(new_buf) = self.windows[idx].pending_buffer.take() {
+            let mapped = self.windows[idx].pending_buffer_mapped_bytes;
+            self.windows[idx].pending_buffer_mapped_bytes = 0;
             self.windows[idx].buffer = Some(new_buf);
+            self.windows[idx].buffer_mapped_bytes = mapped;
             true
         } else {
             false
@@ -1213,8 +1288,15 @@ impl Compositor {
             } else {
                 let content = self.windows[idx].rect;
                 for r in damage {
-                    let gr = Rect::from(r);
-                    let shifted = Rect::new(content.x + gr.x, content.y + gr.y, gr.w, gr.h);
+                    let Some(gr) = sanitize_wire_rect(r) else {
+                        continue;
+                    };
+                    let shifted = Rect::new(
+                        content.x.saturating_add(gr.x),
+                        content.y.saturating_add(gr.y),
+                        gr.w,
+                        gr.h,
+                    );
                     let clipped = shifted.intersect(content);
                     if !clipped.is_empty() {
                         self.add_damage(clipped);
@@ -1370,13 +1452,22 @@ impl Compositor {
             return;
         }
         let w = &self.windows[idx];
+        let handle = w.handle;
         if self.locked && w.base_layer != Layer::Lock {
+            return;
+        }
+        if !w.mapped || w.state.minimized {
+            return;
+        }
+        let pointer_on_window = matches!(self.grab, Some(Grab::Client { handle: gh }) if gh == handle)
+            || self.hovered == Some(handle);
+        if !pointer_on_window {
             return;
         }
         if matches!(w.kind, WindowKind::Normal | WindowKind::Dialog { .. }) && !w.state.fullscreen {
             let was_snapped = w.state.maximized || w.snapped != SnapKind::None;
             self.grab = Some(Grab::Move {
-                handle: w.handle,
+                handle,
                 start_ptr: (self.input.x, self.input.y),
                 start_rect: w.rect,
                 was_snapped,
@@ -1402,6 +1493,14 @@ impl Compositor {
         }
         let handle = self.windows[idx].handle;
         if self.locked && self.windows[idx].base_layer != Layer::Lock {
+            return;
+        }
+        if !self.windows[idx].mapped || self.windows[idx].state.minimized {
+            return;
+        }
+        let pointer_on_window = matches!(self.grab, Some(Grab::Client { handle: gh }) if gh == handle)
+            || self.hovered == Some(handle);
+        if !pointer_on_window {
             return;
         }
         if self.windows[idx].can_resize() && !self.windows[idx].state.maximized {
@@ -1431,6 +1530,9 @@ impl Compositor {
         };
         let handle = self.windows[idx].handle;
         if self.locked && self.windows[idx].base_layer != Layer::Lock {
+            return;
+        }
+        if !self.windows[idx].mapped || self.windows[idx].state.minimized {
             return;
         }
         self.raise_and_focus(handle, now);
@@ -1530,6 +1632,22 @@ impl Compositor {
     }
 
     fn req_notify(&mut self, client_id: u32, notification: Notification) {
+        let client_notifs = self
+            .notifications
+            .iter()
+            .filter(|n| n.client_id == client_id)
+            .count();
+        if client_notifs >= self.config.limits.max_notifications_per_client {
+            self.send_error(
+                client_id,
+                None,
+                ErrorCode::Limit,
+                req_kind::NOTIFY,
+                "per-client notification limit exceeded",
+            );
+            return;
+        }
+
         let app_id = self
             .clients
             .iter()
@@ -1548,6 +1666,7 @@ impl Compositor {
         self.next_notification_id = self.next_notification_id.wrapping_add(1).max(1);
         self.notifications.push(ActiveNotification {
             id,
+            client_id,
             app_id: app_id.clone(),
             notification: notification.clone(),
         });
@@ -1575,11 +1694,7 @@ impl Compositor {
             );
             return;
         };
-        let converted: Vec<Rect> = rects
-            .into_iter()
-            .map(Rect::from)
-            .filter(|r| !r.is_empty())
-            .collect();
+        let converted: Vec<Rect> = rects.into_iter().filter_map(sanitize_wire_rect).collect();
         self.windows[idx].opaque_rects = converted;
         let m = self.renderer.metrics();
         if self.windows[idx].is_visible(self.locked) {
@@ -1621,20 +1736,34 @@ impl Compositor {
         self.reflow_for_work_area(now);
     }
 
-    fn req_bell(&mut self, client_id: u32, wid: Option<WindowId>, now: Instant) {
+    fn req_bell(&mut self, client_id: u32, wid: Option<WindowId>, may_manage: bool, now: Instant) {
         let target_idx = match wid {
             Some(id) => self.find_window_index(client_id, id),
             None => self
                 .focused
                 .and_then(|h| self.windows.iter().position(|w| w.handle == h)),
         };
-        if let Some(idx) = target_idx {
-            self.windows[idx].bell_until = Some(now + Duration::from_millis(160));
-            let m = self.renderer.metrics();
-            if self.windows[idx].is_visible(self.locked) {
-                let vb = self.windows[idx].visual_bounds(&m, now);
-                self.add_damage(vb);
-            }
+        let Some(idx) = target_idx else {
+            return;
+        };
+        if self.locked && self.windows[idx].base_layer != Layer::Lock {
+            return;
+        }
+        if wid.is_none() && !may_manage && self.windows[idx].client_id != client_id {
+            self.send_error(
+                client_id,
+                None,
+                ErrorCode::PermissionDenied,
+                req_kind::BELL,
+                "only the focused client may ring the focused bell",
+            );
+            return;
+        }
+        self.windows[idx].bell_until = Some(now + Duration::from_millis(160));
+        let m = self.renderer.metrics();
+        if self.windows[idx].is_visible(self.locked) {
+            let vb = self.windows[idx].visual_bounds(&m, now);
+            self.add_damage(vb);
         }
     }
 
@@ -1759,7 +1888,7 @@ impl Compositor {
         }
     }
 
-    fn req_set_appearance(&mut self, client_id: u32, mut appearance: Appearance) {
+    fn req_set_appearance(&mut self, client_id: u32, mut appearance: Appearance, now: Instant) {
         if !appearance.theme.is_empty() && fe_theme::ThemeId::from_name(&appearance.theme).is_none()
         {
             self.send_error(
@@ -1795,9 +1924,13 @@ impl Compositor {
         if appearance.font_size == 0 {
             appearance.font_size = self.config.appearance.font_size;
         }
+        let old_metrics = self.renderer.metrics();
         self.config.appearance = appearance.clone();
         self.renderer
             .set_appearance(&self.config.appearance, self.config.screen);
+        if self.renderer.metrics() != old_metrics {
+            self.reflow_for_work_area(now);
+        }
         self.damage_full_screen();
         let ev = Event::AppearanceChanged(appearance);
         self.broadcast_all(ev);
@@ -1921,7 +2054,7 @@ impl Compositor {
                 .rev()
                 .find(|w| !w.closing && w.base_layer == Layer::Lock)
                 .map(|w| w.handle);
-            self.set_focus(lock_handle);
+            self.set_focus(lock_handle, now);
             // Send PointerLeave to any hovered non-lock window.
             if let Some(h) = self.hovered.take()
                 && let Some(w) = self.window_by_handle(h)
@@ -1935,7 +2068,7 @@ impl Compositor {
         } else {
             // Restore focus to top MRU normal window.
             let next = self.top_focusable_handle();
-            self.set_focus(next);
+            self.set_focus(next, now);
         }
 
         self.damage_full_screen();
@@ -2324,7 +2457,7 @@ impl Compositor {
 
         let Some((handle, zone)) = hit else {
             if !self.locked {
-                self.set_focus(None);
+                self.set_focus(None, now);
             }
             return;
         };
@@ -2911,6 +3044,7 @@ impl Compositor {
         }
         let m = self.renderer.metrics();
         let old_vb = self.windows[idx].visual_bounds(&m, now);
+        let last_drawn = self.windows[idx].last_drawn_bounds;
         let cur_rect = self.windows[idx].rect;
         self.windows[idx].state.minimized = true;
         if !self.config.appearance.reduce_motion {
@@ -2923,12 +3057,15 @@ impl Compositor {
             self.windows[idx].anim = None;
         }
         self.add_damage(old_vb);
+        if let Some(prev) = last_drawn {
+            self.add_damage(prev);
+        }
         self.send_configure(handle);
         self.broadcast_window_changed(handle);
 
         if self.focused == Some(handle) {
             let next = self.top_focusable_handle();
-            self.set_focus(next);
+            self.set_focus(next, now);
         }
     }
 
@@ -2994,10 +3131,14 @@ impl Compositor {
             }
             let m = self.renderer.metrics();
             let vb = self.windows[idx].visual_bounds(&m, now);
+            let last_drawn = self.windows[idx].last_drawn_bounds;
             self.add_damage(vb);
+            if let Some(prev) = last_drawn {
+                self.add_damage(prev);
+            }
             if self.focused == Some(handle) {
                 let next = self.top_focusable_handle();
-                self.set_focus(next);
+                self.set_focus(next, now);
             }
         } else {
             self.destroy_window_immediately(handle, now);
@@ -3021,6 +3162,7 @@ impl Compositor {
         };
         let m = self.renderer.metrics();
         let vb = self.windows[idx].visual_bounds(&m, now);
+        let last_drawn = self.windows[idx].last_drawn_bounds;
         let was_visible = self.windows[idx].is_visible(self.locked);
         let was_task = self.windows[idx].is_task_window();
         let had_reserved = self.windows[idx].reserved.is_some();
@@ -3031,12 +3173,15 @@ impl Compositor {
         if was_visible {
             self.add_damage(vb);
         }
+        if let Some(prev) = last_drawn {
+            self.add_damage(prev);
+        }
         if was_task {
             self.broadcast_to_watchers(Event::WindowRemoved { window: handle });
         }
         if self.focused == Some(handle) {
             let next = self.top_focusable_handle();
-            self.set_focus(next);
+            self.set_focus(next, now);
         }
         if had_reserved {
             self.reflow_for_work_area(now);
@@ -3127,11 +3272,11 @@ impl Compositor {
         kept.extend(moved);
         self.windows = kept;
         self.sort_stack();
-        self.set_focus(Some(handle));
+        self.set_focus(Some(handle), now);
         let _ = idx;
     }
 
-    fn set_focus(&mut self, next: Option<WindowHandle>) {
+    fn set_focus(&mut self, next: Option<WindowHandle>, now: Instant) {
         if self.focused == next {
             return;
         }
@@ -3145,7 +3290,7 @@ impl Compositor {
         {
             let cid = w.client_id;
             let wid = w.id;
-            let vb = w.visual_bounds(&m, Instant::now());
+            let vb = w.visual_bounds(&m, now);
             let vis = w.is_visible(self.locked);
             let task = w.is_task_window();
             self.push_event(
@@ -3169,7 +3314,7 @@ impl Compositor {
             if let Some(w) = self.window_by_handle(new_h) {
                 let cid = w.client_id;
                 let wid = w.id;
-                let vb = w.visual_bounds(&m, Instant::now());
+                let vb = w.visual_bounds(&m, now);
                 let vis = w.is_visible(self.locked);
                 let task = w.is_task_window();
                 self.push_event(
@@ -3214,7 +3359,18 @@ impl Compositor {
 
     /// Maintains strict layer ordering and ensures every dialog/popup sits above its parent.
     fn sort_stack(&mut self) {
-        self.windows.sort_by_key(Window::effective_layer);
+        let layers: Vec<(WindowHandle, Layer)> = self
+            .windows
+            .iter()
+            .map(|w| (w.handle, w.effective_layer_in(&self.windows)))
+            .collect();
+        let layer_of = |handle: WindowHandle| -> Layer {
+            layers
+                .iter()
+                .find(|&&(h, _)| h == handle)
+                .map_or(Layer::Normal, |&(_, l)| l)
+        };
+        self.windows.sort_by_key(|w| layer_of(w.handle));
         // Ensure children stay after their parent within the same layer.
         for _ in 0..self.windows.len() {
             let mut moved = false;
@@ -3223,7 +3379,7 @@ impl Compositor {
                     continue;
                 };
                 if let Some(p_idx) = self.windows.iter().position(|w| w.handle == ph)
-                    && self.windows[i].effective_layer() == self.windows[p_idx].effective_layer()
+                    && layer_of(self.windows[i].handle) == layer_of(self.windows[p_idx].handle)
                     && i < p_idx
                 {
                     let child = self.windows.remove(i);
@@ -3382,20 +3538,20 @@ impl Compositor {
     fn broadcast_to_watchers(&mut self, event: Event) {
         for c in &mut self.clients {
             if c.watching_windows {
-                c.outbox.push(event.clone());
+                enqueue_event(&mut c.outbox, event.clone());
             }
         }
     }
 
     fn broadcast_all(&mut self, event: Event) {
         for c in &mut self.clients {
-            c.outbox.push(event.clone());
+            enqueue_event(&mut c.outbox, event.clone());
         }
     }
 
     fn push_event(&mut self, client_id: u32, event: Event) {
         if let Some(c) = self.clients.iter_mut().find(|c| c.id == client_id) {
-            c.outbox.push(event);
+            enqueue_event(&mut c.outbox, event);
         }
     }
 
@@ -3434,6 +3590,90 @@ impl Compositor {
     fn window_by_handle(&self, handle: WindowHandle) -> Option<&Window> {
         self.windows.iter().find(|w| w.handle == handle)
     }
+}
+
+fn page_aligned_bytes(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes
+            .checked_next_multiple_of(PAGE_SIZE)
+            .unwrap_or(usize::MAX)
+    }
+}
+
+fn sanitize_wire_rect(r: AbiRect) -> Option<Rect> {
+    let max = MAX_SIDE as i32;
+    let x0 = r.x.clamp(0, max);
+    let y0 = r.y.clamp(0, max);
+    let x1 = r.x.saturating_add(r.w.max(0)).clamp(0, max);
+    let y1 = r.y.saturating_add(r.h.max(0)).clamp(0, max);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
+fn enqueue_event(outbox: &mut Vec<Event>, event: Event) {
+    // Coalesce WindowChanged per window handle anywhere in the pending outbox.
+    if let Event::WindowChanged(info) = event {
+        if let Some(existing) = outbox.iter_mut().find_map(|e| match e {
+            Event::WindowChanged(old) if old.window == info.window => Some(old),
+            _ => None,
+        }) {
+            *existing = info;
+            return;
+        }
+        if outbox.len() >= DEFAULT_MAX_OUTBOX_EVENTS {
+            if let Some(pos) = outbox
+                .iter()
+                .position(|e| matches!(e, Event::WindowChanged(_) | Event::PointerMotion { .. }))
+            {
+                outbox.remove(pos);
+            } else {
+                return;
+            }
+        }
+        outbox.push(Event::WindowChanged(info));
+        return;
+    }
+
+    // Coalesce consecutive trailing high-frequency state events.
+    let replace_last = match (outbox.last(), &event) {
+        (
+            Some(Event::PointerMotion { window: w1, .. }),
+            Event::PointerMotion { window: w2, .. },
+        ) => w1 == w2,
+        (Some(Event::Configure { window: w1, .. }), Event::Configure { window: w2, .. }) => {
+            w1 == w2
+        }
+        (Some(Event::AppearanceChanged(_)), Event::AppearanceChanged(_)) => true,
+        (Some(Event::ScreenChanged { .. }), Event::ScreenChanged { .. }) => true,
+        _ => false,
+    };
+    if replace_last && let Some(last) = outbox.last_mut() {
+        *last = event;
+        return;
+    }
+
+    if outbox.len() >= DEFAULT_MAX_OUTBOX_EVENTS {
+        // Shed oldest replaceable broadcast event if full so outbox stays bounded.
+        if let Some(pos) = outbox.iter().position(|e| {
+            matches!(
+                e,
+                Event::PointerMotion { .. }
+                    | Event::WindowChanged(_)
+                    | Event::NotificationPosted { .. }
+                    | Event::NotificationClosed { .. }
+            )
+        }) {
+            outbox.remove(pos);
+        } else {
+            return;
+        }
+    }
+    outbox.push(event);
 }
 
 fn copy_back_to_capture(back: &Surface<'_>, target: &mut ClientBuffer, rects: &[Rect]) {

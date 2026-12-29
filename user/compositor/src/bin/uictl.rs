@@ -22,6 +22,7 @@ use fe_ulib::time::Instant;
 use fe_ulib::{Errno, Result, env, eprintln, fs, println, thread};
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
+const REQ_REQUEST_CLIPBOARD: u16 = 15;
 
 enum Exit {
     Ok,
@@ -100,41 +101,11 @@ fn execute(args: &[String]) -> Exit {
     };
     let rest = &args[idx + 1..];
 
-    // Validate pure argument shape before connecting where possible.
-    match cmd {
-        "shot" if rest.len() != 1 => {
-            return Exit::Usage("usage: uictl shot FILE.png".to_owned());
-        }
-        "windows" | "size" if !rest.is_empty() => {
-            return Exit::Usage(format!("usage: uictl {cmd}"));
-        }
-        "activate" | "close" | "key" | "theme" if rest.len() != 1 => {
-            return Exit::Usage(format!("usage: uictl {cmd} ARG"));
-        }
-        "move" if rest.len() != 2 => {
-            return Exit::Usage("usage: uictl move X Y".to_owned());
-        }
-        "drag" if !(4..=5).contains(&rest.len()) => {
-            return Exit::Usage("usage: uictl drag X1 Y1 X2 Y2 [STEPS]".to_owned());
-        }
-        "type" if rest.is_empty() => {
-            return Exit::Usage("usage: uictl type TEXT".to_owned());
-        }
-        "wheel" if !(1..=2).contains(&rest.len()) => {
-            return Exit::Usage("usage: uictl wheel [DX] DY".to_owned());
-        }
-        "wait-window" if !(1..=2).contains(&rest.len()) => {
-            return Exit::Usage("usage: uictl wait-window TITLE [SECONDS]".to_owned());
-        }
-        "shot" | "windows" | "activate" | "close" | "move" | "click" | "drag" | "key" | "type"
-        | "wheel" | "wait-window" | "theme" | "size" => {}
-        other => {
-            return Exit::Usage(format!(
-                "uictl: unknown command '{other}'\n{}",
-                usage_text()
-            ));
-        }
-    }
+    // Parse and validate all pure command arguments before touching the socket.
+    let parsed = match parse_command(cmd, rest) {
+        Ok(p) => p,
+        Err(msg) => return Exit::Usage(msg),
+    };
 
     let mut conn = match Connection::connect_to(&sock, "org.ferrite.uictl", Duration::from_secs(5))
     {
@@ -142,25 +113,32 @@ fn execute(args: &[String]) -> Exit {
         Err(e) => return Exit::Fail(format!("cannot connect to '{sock}': {e}")),
     };
 
-    match cmd {
-        "size" => {
+    match parsed {
+        ParsedCmd::Size => {
             let s = conn.welcome().screen;
             println!("{}x{}", s.width, s.height);
             Exit::Ok
         }
-        "shot" => cmd_shot(&mut conn, &rest[0]),
-        "windows" => cmd_windows(&mut conn),
-        "activate" => cmd_window_action(&mut conn, &rest[0], false),
-        "close" => cmd_window_action(&mut conn, &rest[0], true),
-        "move" => cmd_move(&mut conn, &rest[0], &rest[1]),
-        "click" => cmd_click(&mut conn, rest),
-        "drag" => cmd_drag(&mut conn, rest),
-        "key" => cmd_key(&mut conn, &rest[0]),
-        "type" => cmd_type(&mut conn, rest),
-        "wheel" => cmd_wheel(&mut conn, rest),
-        "wait-window" => cmd_wait_window(&mut conn, rest),
-        "theme" => cmd_theme(&mut conn, &rest[0]),
-        _ => Exit::Usage(usage_text().to_owned()),
+        ParsedCmd::Shot(path) => cmd_shot(&mut conn, &path),
+        ParsedCmd::Windows => cmd_windows(&mut conn),
+        ParsedCmd::Activate(target) => cmd_window_action(&mut conn, &target, false),
+        ParsedCmd::Close(target) => cmd_window_action(&mut conn, &target, true),
+        ParsedCmd::Move(x, y) => cmd_move(&mut conn, x, y),
+        ParsedCmd::Click { pos, button, count } => cmd_click(&mut conn, pos, button, count),
+        ParsedCmd::Drag {
+            x1,
+            y1,
+            x2,
+            y2,
+            steps,
+        } => cmd_drag(&mut conn, x1, y1, x2, y2, steps),
+        ParsedCmd::Key(key) => cmd_key(&mut conn, key),
+        ParsedCmd::Type(text) => cmd_type(&mut conn, text),
+        ParsedCmd::Wheel(dx, dy) => cmd_wheel(&mut conn, dx, dy),
+        ParsedCmd::WaitWindow { needle, timeout_ms } => {
+            cmd_wait_window(&mut conn, &needle, timeout_ms)
+        }
+        ParsedCmd::Theme(id) => cmd_theme(&mut conn, id),
     }
 }
 
@@ -305,45 +283,226 @@ fn cmd_window_action(conn: &mut Connection, target: &str, close: bool) -> Exit {
     sync_roundtrip(conn)
 }
 
-fn cmd_move(conn: &mut Connection, xs: &str, ys: &str) -> Exit {
-    let (Ok(x), Ok(y)) = (xs.parse::<i32>(), ys.parse::<i32>()) else {
-        return Exit::Usage("usage: uictl move X Y (integer pixel coordinates)".to_owned());
-    };
+enum ParsedKey {
+    Standalone(u16),
+    Shortcut(Shortcut),
+}
+
+enum ParsedCmd {
+    Size,
+    Shot(String),
+    Windows,
+    Activate(String),
+    Close(String),
+    Move(i32, i32),
+    Click {
+        pos: Option<(i32, i32)>,
+        button: u16,
+        count: u32,
+    },
+    Drag {
+        x1: i32,
+        y1: i32,
+        x2: i32,
+        y2: i32,
+        steps: i32,
+    },
+    Key(ParsedKey),
+    Type(String),
+    Wheel(i32, i32),
+    WaitWindow {
+        needle: String,
+        timeout_ms: u64,
+    },
+    Theme(ThemeId),
+}
+
+fn parse_command(cmd: &str, rest: &[String]) -> core::result::Result<ParsedCmd, String> {
+    match cmd {
+        "shot" => {
+            if rest.len() != 1 {
+                return Err("usage: uictl shot FILE.png".to_owned());
+            }
+            Ok(ParsedCmd::Shot(rest[0].clone()))
+        }
+        "windows" => {
+            if !rest.is_empty() {
+                return Err("usage: uictl windows".to_owned());
+            }
+            Ok(ParsedCmd::Windows)
+        }
+        "size" => {
+            if !rest.is_empty() {
+                return Err("usage: uictl size".to_owned());
+            }
+            Ok(ParsedCmd::Size)
+        }
+        "activate" => {
+            if rest.len() != 1 {
+                return Err("usage: uictl activate ARG".to_owned());
+            }
+            Ok(ParsedCmd::Activate(rest[0].clone()))
+        }
+        "close" => {
+            if rest.len() != 1 {
+                return Err("usage: uictl close ARG".to_owned());
+            }
+            Ok(ParsedCmd::Close(rest[0].clone()))
+        }
+        "move" => {
+            if rest.len() != 2 {
+                return Err("usage: uictl move X Y".to_owned());
+            }
+            let (Ok(x), Ok(y)) = (rest[0].parse::<i32>(), rest[1].parse::<i32>()) else {
+                return Err("usage: uictl move X Y (integer pixel coordinates)".to_owned());
+            };
+            Ok(ParsedCmd::Move(x, y))
+        }
+        "click" => {
+            let mut pos: Option<(i32, i32)> = None;
+            let mut button: u16 = BTN_LEFT;
+            let mut count: u32 = 1;
+            let mut i = 0;
+            if rest.len() >= 2
+                && let (Ok(x), Ok(y)) = (rest[0].parse::<i32>(), rest[1].parse::<i32>())
+            {
+                pos = Some((x, y));
+                i = 2;
+            }
+            while i < rest.len() {
+                match rest[i].to_lowercase().as_str() {
+                    "left" => button = BTN_LEFT,
+                    "right" => button = BTN_RIGHT,
+                    "middle" => button = BTN_MIDDLE,
+                    "double" => count = 2,
+                    "triple" => count = 3,
+                    other => {
+                        return Err(format!(
+                            "uictl click: unknown option '{other}' (expected [X Y] [left|right|middle|double])"
+                        ));
+                    }
+                }
+                i += 1;
+            }
+            Ok(ParsedCmd::Click { pos, button, count })
+        }
+        "drag" => {
+            if !(4..=5).contains(&rest.len()) {
+                return Err("usage: uictl drag X1 Y1 X2 Y2 [STEPS]".to_owned());
+            }
+            let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+                rest[0].parse::<i32>(),
+                rest[1].parse::<i32>(),
+                rest[2].parse::<i32>(),
+                rest[3].parse::<i32>(),
+            ) else {
+                return Err("usage: uictl drag X1 Y1 X2 Y2 [STEPS]".to_owned());
+            };
+            let steps = if let Some(s) = rest.get(4) {
+                match s.parse::<i32>() {
+                    Ok(v) if (1..=200).contains(&v) => v,
+                    _ => return Err("uictl drag: STEPS must be in 1..=200".to_owned()),
+                }
+            } else {
+                10
+            };
+            Ok(ParsedCmd::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                steps,
+            })
+        }
+        "key" => {
+            if rest.len() != 1 {
+                return Err("usage: uictl key ARG".to_owned());
+            }
+            let trimmed = rest[0].trim();
+            let standalone = match trimmed.to_lowercase().as_str() {
+                "super" | "meta" | "win" => Some(KEY_LEFTMETA),
+                "ctrl" | "control" => Some(KEY_LEFTCTRL),
+                "alt" => Some(KEY_LEFTALT),
+                "shift" => Some(KEY_LEFTSHIFT),
+                _ => None,
+            };
+            if let Some(code) = standalone {
+                Ok(ParsedCmd::Key(ParsedKey::Standalone(code)))
+            } else {
+                let sc = Shortcut::parse(trimmed)
+                    .map_err(|_| format!("uictl key: invalid key name '{trimmed}'"))?;
+                Ok(ParsedCmd::Key(ParsedKey::Shortcut(sc)))
+            }
+        }
+        "type" => {
+            if rest.is_empty() {
+                return Err("usage: uictl type TEXT".to_owned());
+            }
+            Ok(ParsedCmd::Type(rest.join(" ")))
+        }
+        "wheel" => {
+            if !(1..=2).contains(&rest.len()) {
+                return Err("usage: uictl wheel [DX] DY".to_owned());
+            }
+            let (dx, dy) = if rest.len() == 1 {
+                match rest[0].parse::<i32>() {
+                    Ok(v) => (0, v),
+                    Err(_) => return Err("usage: uictl wheel [DX] DY".to_owned()),
+                }
+            } else {
+                match (rest[0].parse::<i32>(), rest[1].parse::<i32>()) {
+                    (Ok(x), Ok(y)) => (x, y),
+                    _ => return Err("usage: uictl wheel [DX] DY".to_owned()),
+                }
+            };
+            Ok(ParsedCmd::Wheel(dx, dy))
+        }
+        "wait-window" => {
+            if !(1..=2).contains(&rest.len()) {
+                return Err("usage: uictl wait-window TITLE [SECONDS]".to_owned());
+            }
+            let timeout_ms: u64 = if let Some(sec_str) = rest.get(1) {
+                match sec_str.parse::<f64>() {
+                    Ok(s) if s.is_finite() && (0.0..=3600.0).contains(&s) => (s * 1000.0) as u64,
+                    _ => return Err(format!("uictl wait-window: invalid timeout '{sec_str}'")),
+                }
+            } else {
+                10_000
+            };
+            Ok(ParsedCmd::WaitWindow {
+                needle: rest[0].clone(),
+                timeout_ms,
+            })
+        }
+        "theme" => {
+            if rest.len() != 1 {
+                return Err("usage: uictl theme ARG".to_owned());
+            }
+            let Some(id) = ThemeId::from_name(&rest[0]) else {
+                let names: Vec<&str> = ThemeId::ALL.iter().map(|t| t.id()).collect();
+                return Err(format!(
+                    "uictl theme: unknown theme '{}' (available: {})",
+                    rest[0],
+                    names.join(", ")
+                ));
+            };
+            Ok(ParsedCmd::Theme(id))
+        }
+        other => Err(format!(
+            "uictl: unknown command '{other}'\n{}",
+            usage_text()
+        )),
+    }
+}
+
+fn cmd_move(conn: &mut Connection, x: i32, y: i32) -> Exit {
     if let Err(e) = conn.send(&Request::Inject(Input::PointerMotion { x, y })) {
         return Exit::Fail(format!("move failed: {e}"));
     }
     sync_roundtrip(conn)
 }
 
-fn cmd_click(conn: &mut Connection, rest: &[String]) -> Exit {
-    let mut pos: Option<(i32, i32)> = None;
-    let mut button: u16 = BTN_LEFT;
-    let mut count: u32 = 1;
-    let mut i = 0;
-
-    if rest.len() >= 2
-        && let (Ok(x), Ok(y)) = (rest[0].parse::<i32>(), rest[1].parse::<i32>())
-    {
-        pos = Some((x, y));
-        i = 2;
-    }
-
-    while i < rest.len() {
-        match rest[i].to_lowercase().as_str() {
-            "left" => button = BTN_LEFT,
-            "right" => button = BTN_RIGHT,
-            "middle" => button = BTN_MIDDLE,
-            "double" => count = 2,
-            "triple" => count = 3,
-            other => {
-                return Exit::Usage(format!(
-                    "uictl click: unknown option '{other}' (expected [X Y] [left|right|middle|double])"
-                ));
-            }
-        }
-        i += 1;
-    }
-
+fn cmd_click(conn: &mut Connection, pos: Option<(i32, i32)>, button: u16, count: u32) -> Exit {
     if let Some((x, y)) = pos
         && let Err(e) = conn.send(&Request::Inject(Input::PointerMotion { x, y }))
     {
@@ -366,24 +525,7 @@ fn cmd_click(conn: &mut Connection, rest: &[String]) -> Exit {
     sync_roundtrip(conn)
 }
 
-fn cmd_drag(conn: &mut Connection, rest: &[String]) -> Exit {
-    let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
-        rest[0].parse::<i32>(),
-        rest[1].parse::<i32>(),
-        rest[2].parse::<i32>(),
-        rest[3].parse::<i32>(),
-    ) else {
-        return Exit::Usage("usage: uictl drag X1 Y1 X2 Y2 [STEPS]".to_owned());
-    };
-    let steps: i32 = if let Some(s) = rest.get(4) {
-        match s.parse::<i32>() {
-            Ok(v) if (1..=200).contains(&v) => v,
-            _ => return Exit::Usage("uictl drag: STEPS must be in 1..=200".to_owned()),
-        }
-    } else {
-        10
-    };
-
+fn cmd_drag(conn: &mut Connection, x1: i32, y1: i32, x2: i32, y2: i32, steps: i32) -> Exit {
     if let Err(e) = conn.send(&Request::Inject(Input::PointerMotion { x: x1, y: y1 })) {
         return Exit::Fail(format!("drag start move failed: {e}"));
     }
@@ -394,8 +536,12 @@ fn cmd_drag(conn: &mut Connection, rest: &[String]) -> Exit {
         return Exit::Fail(format!("drag press failed: {e}"));
     }
     for step in 1..=steps {
-        let x = x1 + (x2 - x1) * step / steps;
-        let y = y1 + (y2 - y1) * step / steps;
+        let x = (i64::from(x1)
+            + (i64::from(x2) - i64::from(x1)) * i64::from(step) / i64::from(steps))
+            as i32;
+        let y = (i64::from(y1)
+            + (i64::from(y2) - i64::from(y1)) * i64::from(step) / i64::from(steps))
+            as i32;
         if let Err(e) = conn.send(&Request::Inject(Input::PointerMotion { x, y })) {
             return Exit::Fail(format!("drag motion failed: {e}"));
         }
@@ -410,26 +556,15 @@ fn cmd_drag(conn: &mut Connection, rest: &[String]) -> Exit {
     sync_roundtrip(conn)
 }
 
-fn cmd_key(conn: &mut Connection, spec: &str) -> Exit {
-    let trimmed = spec.trim();
-    // Allow standalone modifier tap names such as "Super", "Ctrl", "Alt", "Shift".
-    let standalone_mod = match trimmed.to_lowercase().as_str() {
-        "super" | "meta" | "win" => Some(KEY_LEFTMETA),
-        "ctrl" | "control" => Some(KEY_LEFTCTRL),
-        "alt" => Some(KEY_LEFTALT),
-        "shift" => Some(KEY_LEFTSHIFT),
-        _ => None,
-    };
-    if let Some(code) = standalone_mod {
-        if let Err(e) = send_key_tap(conn, code) {
-            return Exit::Fail(format!("key inject failed: {e}"));
+fn cmd_key(conn: &mut Connection, key: ParsedKey) -> Exit {
+    let shortcut = match key {
+        ParsedKey::Standalone(code) => {
+            if let Err(e) = send_key_tap(conn, code) {
+                return Exit::Fail(format!("key inject failed: {e}"));
+            }
+            return sync_roundtrip(conn);
         }
-        return sync_roundtrip(conn);
-    }
-
-    let shortcut = match Shortcut::parse(trimmed) {
-        Ok(s) => s,
-        Err(_) => return Exit::Usage(format!("uictl key: invalid key name '{trimmed}'")),
+        ParsedKey::Shortcut(sc) => sc,
     };
 
     let layout = Layout::from_name(&conn.welcome().keyboard).unwrap_or_default();
@@ -501,43 +636,21 @@ fn send_key_tap(conn: &mut Connection, code: u16) -> Result<()> {
     }))
 }
 
-fn cmd_type(conn: &mut Connection, rest: &[String]) -> Exit {
-    let text = rest.join(" ");
+fn cmd_type(conn: &mut Connection, text: String) -> Exit {
     if let Err(e) = conn.send(&Request::Inject(Input::Text(text))) {
         return Exit::Fail(format!("type failed: {e}"));
     }
     sync_roundtrip(conn)
 }
 
-fn cmd_wheel(conn: &mut Connection, rest: &[String]) -> Exit {
-    let (dx, dy) = if rest.len() == 1 {
-        match rest[0].parse::<i32>() {
-            Ok(v) => (0, v),
-            Err(_) => return Exit::Usage("usage: uictl wheel [DX] DY".to_owned()),
-        }
-    } else {
-        match (rest[0].parse::<i32>(), rest[1].parse::<i32>()) {
-            (Ok(x), Ok(y)) => (x, y),
-            _ => return Exit::Usage("usage: uictl wheel [DX] DY".to_owned()),
-        }
-    };
+fn cmd_wheel(conn: &mut Connection, dx: i32, dy: i32) -> Exit {
     if let Err(e) = conn.send(&Request::Inject(Input::Wheel { dx, dy })) {
         return Exit::Fail(format!("wheel failed: {e}"));
     }
     sync_roundtrip(conn)
 }
 
-fn cmd_wait_window(conn: &mut Connection, rest: &[String]) -> Exit {
-    let needle = rest[0].as_str();
-    let timeout_ms: u64 = if let Some(sec_str) = rest.get(1) {
-        match sec_str.parse::<f64>() {
-            Ok(s) if (0.0..=3600.0).contains(&s) => (s * 1000.0) as u64,
-            _ => return Exit::Usage(format!("uictl wait-window: invalid timeout '{sec_str}'")),
-        }
-    } else {
-        10_000
-    };
-
+fn cmd_wait_window(conn: &mut Connection, needle: &str, timeout_ms: u64) -> Exit {
     if let Err(e) = conn.send(&Request::WatchWindows) {
         return Exit::Fail(format!("watch-windows failed: {e}"));
     }
@@ -578,14 +691,7 @@ fn cmd_wait_window(conn: &mut Connection, rest: &[String]) -> Exit {
     }
 }
 
-fn cmd_theme(conn: &mut Connection, name: &str) -> Exit {
-    let Some(id) = ThemeId::from_name(name) else {
-        let names: Vec<&str> = ThemeId::ALL.iter().map(|t| t.id()).collect();
-        return Exit::Usage(format!(
-            "uictl theme: unknown theme '{name}' (available: {})",
-            names.join(", ")
-        ));
-    };
+fn cmd_theme(conn: &mut Connection, id: ThemeId) -> Exit {
     let mut app = conn.welcome().appearance.clone();
     app.theme = id.id().to_owned();
     if let Err(e) = conn.send(&Request::SetAppearance(app)) {
@@ -620,11 +726,22 @@ fn sync_roundtrip(conn: &mut Connection) -> Exit {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Exit::Fail("timed out waiting for compositor".to_owned());
+            return Exit::Fail(
+                err_seen.unwrap_or_else(|| "timed out waiting for compositor".to_owned()),
+            );
         }
         match conn.next_event(Some(left)) {
-            Ok(Some(Event::Error { message, code, .. })) => {
-                err_seen = Some(format!("server error ({code:?}): {message}"));
+            Ok(Some(Event::Error {
+                message,
+                code,
+                request,
+                ..
+            })) => {
+                let msg = format!("server error ({code:?}): {message}");
+                if request == REQ_REQUEST_CLIPBOARD {
+                    return Exit::Fail(err_seen.unwrap_or(msg));
+                }
+                err_seen = Some(msg);
             }
             Ok(Some(Event::Clipboard { .. })) => {
                 return match err_seen {
@@ -633,7 +750,11 @@ fn sync_roundtrip(conn: &mut Connection) -> Exit {
                 };
             }
             Ok(Some(_)) => {}
-            Ok(None) => return Exit::Fail("timed out waiting for compositor".to_owned()),
+            Ok(None) => {
+                return Exit::Fail(
+                    err_seen.unwrap_or_else(|| "timed out waiting for compositor".to_owned()),
+                );
+            }
             Err(e) => return Exit::Fail(format!("sync failed: {e}")),
         }
     }

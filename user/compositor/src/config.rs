@@ -30,6 +30,12 @@ pub const DEFAULT_MAX_CLIENT_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum concurrent active notifications tracked by the compositor.
 pub const DEFAULT_MAX_NOTIFICATIONS: usize = 64;
+/// Maximum concurrent active notifications owned by one client.
+pub const DEFAULT_MAX_NOTIFICATIONS_PER_CLIENT: usize = 8;
+/// Maximum concurrent connections allowed for one unprivileged user id.
+pub const DEFAULT_MAX_CLIENTS_PER_UID: usize = 16;
+/// Maximum queued outgoing events retained per client inside compositor state.
+pub const DEFAULT_MAX_OUTBOX_EVENTS: usize = 1024;
 
 /// Resource limits that protect the compositor against hostile or runaway clients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +54,10 @@ pub struct Limits {
     pub close_timeout: Duration,
     /// Maximum active notifications stored at once.
     pub max_notifications: usize,
+    /// Maximum active notifications owned by a single client.
+    pub max_notifications_per_client: usize,
+    /// Maximum simultaneous connections for one unprivileged user id.
+    pub max_clients_per_uid: usize,
 }
 
 impl Default for Limits {
@@ -60,6 +70,8 @@ impl Default for Limits {
             max_client_buffer_bytes: DEFAULT_MAX_CLIENT_BUFFER_BYTES,
             close_timeout: DEFAULT_CLOSE_TIMEOUT,
             max_notifications: DEFAULT_MAX_NOTIFICATIONS,
+            max_notifications_per_client: DEFAULT_MAX_NOTIFICATIONS_PER_CLIENT,
+            max_clients_per_uid: DEFAULT_MAX_CLIENTS_PER_UID,
         }
     }
 }
@@ -206,6 +218,7 @@ pub fn load_keyboard_from_disk() -> Layout {
 
 /// Outcome of parsing compositor CLI arguments.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum CliOutcome {
     /// Proceed with this configuration.
     Run(CompositorConfig),

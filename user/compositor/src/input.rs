@@ -98,6 +98,7 @@ impl InputState {
     /// Resets held modifiers, repeat state and button mask (e.g. on lock).
     pub fn reset_keyboard(&mut self) {
         self.keyboard.reset();
+        self.pressed_buttons = 0;
         self.repeat = None;
         self.super_tap_code = None;
         self.super_used = false;
@@ -138,7 +139,9 @@ impl InputState {
         };
         self.last_rel_time = Some(now);
 
-        let dist = sqrt_f32((dx * dx + dy * dy) as f32);
+        let dx_f = dx as f32;
+        let dy_f = dy as f32;
+        let dist = sqrt_f32(dx_f * dx_f + dy_f * dy_f);
         let speed = dist / dt_ms; // counts per ms
         // Smooth piecewise acceleration curve: 1.0x for fine motion, up to 2.2x for fast flicks.
         let factor = if speed <= 0.35 {

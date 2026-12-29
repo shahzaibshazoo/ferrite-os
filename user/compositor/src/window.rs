@@ -329,8 +329,12 @@ pub struct Window {
     pub opaque_rects: Vec<Rect>,
     /// Currently committed shared-memory pixel buffer.
     pub buffer: Option<ClientBuffer>,
+    /// Actual page-aligned mapped bytes for `buffer`.
+    pub buffer_mapped_bytes: usize,
     /// Newly attached shared-memory buffer waiting for `Commit`.
     pub pending_buffer: Option<ClientBuffer>,
+    /// Actual page-aligned mapped bytes for `pending_buffer`.
+    pub pending_buffer_mapped_bytes: usize,
     /// Set when the last `Attach` failed so the following `Commit` also errors cleanly.
     pub attach_failed: bool,
     /// Whether at least one `Commit` has succeeded.
@@ -347,6 +351,8 @@ pub struct Window {
     pub pending_frame_serial: Option<u32>,
     /// Active transition animation, if any.
     pub anim: Option<WindowAnim>,
+    /// Visual bounds last drawn for this window during composition.
+    pub last_drawn_bounds: Option<Rect>,
     /// Visual bell highlight expiry timestamp.
     pub bell_until: Option<Instant>,
 }
@@ -359,6 +365,39 @@ impl Window {
         } else {
             self.base_layer
         }
+    }
+
+    /// Effective stacking layer considering fullscreen promotion of parent windows.
+    ///
+    /// Dialogs and popups attached to a fullscreen ancestor are promoted into
+    /// [`Layer::Fullscreen`] so they remain visible above their parent.
+    pub fn effective_layer_in(&self, windows: &[Window]) -> Layer {
+        let own = self.effective_layer();
+        if own == Layer::Fullscreen {
+            return Layer::Fullscreen;
+        }
+        if matches!(
+            self.kind,
+            WindowKind::Dialog { .. } | WindowKind::Popup { .. }
+        ) && self.base_layer == Layer::Normal
+        {
+            let mut cur = self.parent_handle;
+            let mut hops = 0;
+            while let Some(ph) = cur {
+                if hops >= windows.len() {
+                    break;
+                }
+                hops += 1;
+                let Some(parent) = windows.iter().find(|w| w.handle == ph) else {
+                    break;
+                };
+                if parent.effective_layer() == Layer::Fullscreen {
+                    return Layer::Fullscreen;
+                }
+                cur = parent.parent_handle;
+            }
+        }
+        own
     }
 
     /// True if this window draws server-side decorations right now.
@@ -662,19 +701,10 @@ impl Window {
         }
     }
 
-    /// Total mapped shared-memory bytes held by this window (committed + pending).
+    /// Total page-aligned mapped shared-memory bytes held by this window (committed + pending).
     pub fn buffer_bytes(&self) -> usize {
-        let a = self
-            .buffer
-            .as_ref()
-            .and_then(|b| b.spec().byte_len().ok())
-            .unwrap_or(0);
-        let b = self
-            .pending_buffer
-            .as_ref()
-            .and_then(|b| b.spec().byte_len().ok())
-            .unwrap_or(0);
-        a.saturating_add(b)
+        self.buffer_mapped_bytes
+            .saturating_add(self.pending_buffer_mapped_bytes)
     }
 
     /// Returns guaranteed-opaque rectangles in screen space for occlusion culling.
@@ -696,7 +726,12 @@ impl Window {
                 (spec.height as i32).min(content.h),
             );
             for &r in &self.opaque_rects {
-                let shifted = Rect::new(content.x + r.x, content.y + r.y, r.w, r.h);
+                let shifted = Rect::new(
+                    content.x.saturating_add(r.x),
+                    content.y.saturating_add(r.y),
+                    r.w,
+                    r.h,
+                );
                 let clipped = shifted.intersect(buf_rect);
                 if !clipped.is_empty() {
                     out.push(clipped);
