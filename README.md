@@ -3,7 +3,7 @@
 ![Ferrite OS, an operating system for the Raspberry Pi 4 written in Rust and assembly](docs/images/ferrite-os-raspberry-pi-4-rust.png)
 
 Ferrite OS is an operating system for the Raspberry Pi 4, written from scratch in **Rust** and **AArch64 (ARM64) assembly**.
-It is not a Linux distribution. It has its own kernel, drivers, file systems and network stack, and no C or C++ code.
+It is not a Linux distribution. It has its own kernel, drivers, file systems and graphics, and no C or C++ code.
 
 **It is in active development and not usable yet.** The kernel starts and passes its tests in the emulator. A login, the desktop and
 the first test on a real board come next. [HANDOVER.md](HANDOVER.md) says what is done, what is missing and how to continue.
@@ -13,8 +13,9 @@ the first test on a real board come next. [HANDOVER.md](HANDOVER.md) says what i
 * **Bare metal Rust.** Kernel, drivers, libraries and programs are one Rust workspace of about 190,000 lines, tests included.
 * **Own drivers for the Raspberry Pi 4 (BCM2711).** Gigabit Ethernet, SD card, display, pins, PCIe and USB 3.
 * **A complete kernel.** Four cores, processes, threads, signals, memory protection, pipes, sockets and terminals.
-* **Own network stack and file systems.** TCP, UDP and DHCP, FAT and ext2.
-* **Own look.** Six themes, a drawing library, fonts, icons and wallpapers, all in Rust.
+* **Own file systems.** FAT and ext2, checked with `fsck.vfat` and `e2fsck`.
+* **Network.** TCP, UDP and DHCP, built around the Rust library [smoltcp](https://github.com/smoltcp-rs/smoltcp), with an own Ethernet driver.
+* **Own look.** Six themes, a drawing library, font rendering, icons and wallpapers, all in Rust. The typeface is IBM Plex.
 * **Planned:** an SSH server, a graphical desktop, control of the GPIO pins and running AI models on the board.
 
 ## Themes

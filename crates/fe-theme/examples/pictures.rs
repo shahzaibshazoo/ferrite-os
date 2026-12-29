@@ -112,7 +112,7 @@ fn banner(kit: &mut Kit) -> Done {
     }
     for (i, line) in [
         "Written from scratch in Rust and assembly.",
-        "Own kernel, drivers, file systems and network.",
+        "Own kernel, drivers, file systems and graphics.",
         "No Linux underneath. No C.",
     ]
     .into_iter()
