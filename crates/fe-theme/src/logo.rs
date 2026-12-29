@@ -216,18 +216,24 @@ fn word() -> (Path, Path) {
 
 /// The width of the word mark whose capitals are `cap_height` high.
 pub fn wordmark_width(cap_height: f32) -> f32 {
-    cap_height.max(0.0) * WORD_WIDTH / WORD_CAP
+    if !cap_height.is_finite() || cap_height <= 0.0 {
+        return 0.0;
+    }
+    cap_height * WORD_WIDTH / WORD_CAP
 }
 
 /// Draws the word "Ferrite" with the top left corner of the F at `x`, `y`.
 /// The letters are part of the logo and need no font.
 pub fn draw_wordmark(canvas: &mut Canvas<'_>, x: f32, y: f32, cap_height: f32, color: Color) {
-    if cap_height.is_nan() || cap_height <= 0.0 {
+    if !x.is_finite() || !y.is_finite() || !cap_height.is_finite() || cap_height <= 0.0 {
         return;
     }
     // Start on a whole pixel and make the capitals a whole number of pixels
     // high, so that the stems and bars are sharp.
     let scale = canvas.scale_factor();
+    if !scale.is_finite() || scale <= 0.0 {
+        return;
+    }
     let pixels = libm::roundf(cap_height * scale).max(5.0);
     let corner = canvas.to_device(x, y);
     let origin = canvas.to_device(0.0, 0.0);
@@ -257,9 +263,18 @@ pub fn draw_logo_lockup(
     text: Color,
 ) {
     let rect: RectF = rect.into();
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.w.is_finite()
+        || !rect.h.is_finite()
+        || rect.w <= 0.0
+        || rect.h <= 0.0
+    {
+        return;
+    }
     let per_cap = MARK + SPACE + WORD_WIDTH / WORD_CAP;
     let cap = (rect.w / per_cap).min(rect.h / MARK);
-    if cap.is_nan() || cap <= 0.0 {
+    if !cap.is_finite() || cap <= 0.0 {
         return;
     }
     let x = rect.x + (rect.w - cap * per_cap) / 2.0;
@@ -286,6 +301,36 @@ mod tests {
     fn alpha(s: &Surface<'_>, unit: (f32, f32)) -> u32 {
         let k = s.width() as f32 / GRID;
         s.get((unit.0 * k) as i32, (unit.1 * k) as i32).unwrap_or(0) >> 24
+    }
+
+    #[test]
+    fn non_finite_inputs_do_not_draw_or_panic() {
+        assert_eq!(wordmark_width(f32::NAN), 0.0);
+        assert_eq!(wordmark_width(f32::INFINITY), 0.0);
+        assert_eq!(wordmark_width(-10.0), 0.0);
+        let mut surface = Surface::new(32, 32);
+        let mut canvas = Canvas::new(&mut surface);
+        let colors = LogoColors {
+            ring: Color::hex(0x0000FF),
+            wire: Color::hex(0xFF0000),
+        };
+        draw_wordmark(&mut canvas, f32::NAN, 0.0, 12.0, Color::BLACK);
+        draw_wordmark(&mut canvas, 0.0, 0.0, f32::INFINITY, Color::BLACK);
+        draw_logo_lockup(
+            &mut canvas,
+            RectF::new(0.0, 0.0, f32::NAN, 32.0),
+            LogoStyle::Flat,
+            colors,
+            Color::BLACK,
+        );
+        draw_logo_lockup(
+            &mut canvas,
+            RectF::new(0.0, 0.0, f32::INFINITY, 32.0),
+            LogoStyle::Flat,
+            colors,
+            Color::BLACK,
+        );
+        assert!(surface.pixels().iter().all(|&p| p == 0));
     }
 
     #[test]

@@ -490,7 +490,12 @@ impl Request {
                 w.u32(*version);
                 w.string(app_id, MAX_APP_ID)?;
             }
-            Request::CreateWindow { spec, .. } => spec.put(w)?,
+            Request::CreateWindow { window, spec } => {
+                if spec.kind.parent() == Some(*window) {
+                    return Err(Errno::EINVAL);
+                }
+                spec.put(w)?;
+            }
             Request::Attach { buffer, .. } => buffer.put(w)?,
             Request::Commit { serial, damage, .. } => {
                 w.u32(*serial);
@@ -560,10 +565,13 @@ impl Request {
                 }
                 Request::Hello { version, app_id }
             }
-            kind::CREATE_WINDOW => Request::CreateWindow {
-                window,
-                spec: WindowSpec::get(&mut r)?,
-            },
+            kind::CREATE_WINDOW => {
+                let spec = WindowSpec::get(&mut r)?;
+                if spec.kind.parent() == Some(window) {
+                    return Err(Errno::EPROTO);
+                }
+                Request::CreateWindow { window, spec }
+            }
             kind::ATTACH => Request::Attach {
                 window,
                 buffer: BufferSpec::get(&mut r)?,

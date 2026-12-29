@@ -427,7 +427,7 @@ impl Inode {
     /// A symbolic link whose target is stored in place of the block pointers.
     pub(crate) fn is_fast_symlink(&self, block_size: usize) -> bool {
         self.is_symlink()
-            && self.size < FAST_SYMLINK as u64
+            && self.size <= FAST_SYMLINK as u64
             && self.sectors.saturating_sub(self.acl_sectors(block_size)) == 0
     }
 

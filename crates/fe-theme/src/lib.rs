@@ -33,11 +33,18 @@ pub use wallpaper::{Wallpaper, WallpaperColors, WallpaperPainter};
 /// or `None` when there is nothing to draw.
 fn pixel_side(rect: fe_gfx::RectF, scale: f32, smallest: f32, largest: f32) -> Option<f32> {
     // `min` alone would ignore a NaN and give the other value.
-    if rect.is_empty() || !(rect.x + rect.y).is_finite() {
+    if rect.is_empty()
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.w.is_finite()
+        || !rect.h.is_finite()
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
         return None;
     }
     let side = libm::roundf(rect.w.min(rect.h) * scale);
-    (side >= smallest).then(|| side.min(largest))
+    (side.is_finite() && side >= smallest).then(|| side.min(largest))
 }
 
 /// Keeps the example in the README working.

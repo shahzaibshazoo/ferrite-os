@@ -92,7 +92,7 @@ impl Rule {
             } => Date::nth_weekday(year, month, week, weekday)?,
             RuleDay::Julian(n) => {
                 let skip = u16::from(datetime::is_leap_year(year) && n >= 60);
-                Date::from_day_of_year(year, n + skip)?
+                Date::from_day_of_year(year, n.checked_add(skip)?)?
             }
             RuleDay::ZeroBased(n) => Date::new(year, 1, 1)?.add_days(n.into())?,
         };
@@ -421,6 +421,10 @@ const HISTORY: &[(&str, History)] = &[
     (
         "America/Edmonton",
         &[(1_793_520_000, "MST7MDT,M3.2.0,M11.1.0")],
+    ),
+    (
+        "America/Havana",
+        &[(1_772_946_000, "CST5"), (1_825_563_600, "CDT4")],
     ),
     (
         "America/Inuvik",

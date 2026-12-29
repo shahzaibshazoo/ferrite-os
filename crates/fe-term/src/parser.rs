@@ -376,8 +376,9 @@ impl Parser {
             State::OscString | State::OscEscape => {
                 if string_end {
                     self.end_osc(p, false);
+                    return;
                 }
-                return;
+                self.drop_osc();
             }
             State::IgnoreString => {
                 if string_end {
@@ -546,5 +547,12 @@ mod tests {
         // Overlong forms and surrogates are not characters.
         assert_eq!(run(b"\xc0\xaf"), ["text \u{fffd}\u{fffd}"]);
         assert_eq!(run(b"\xed\xa0\x80"), ["text \u{fffd}\u{fffd}\u{fffd}"]);
+    }
+
+    #[test]
+    fn c1_cancels_osc_and_osc_escape() {
+        assert_eq!(run("\x1b]0;hi\u{9b}1m".as_bytes()), ["csi 1m"]);
+        assert_eq!(run("\x1b]0;hi\x1b\u{9b}2m".as_bytes()), ["csi 2m"]);
+        assert_eq!(run("\x1b]0;hi\u{85}x".as_bytes()), ["exec 85", "text x"]);
     }
 }

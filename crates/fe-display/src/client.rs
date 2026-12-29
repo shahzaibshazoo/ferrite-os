@@ -98,16 +98,24 @@ impl Connection {
         let wait = timeout
             .saturating_sub(start.elapsed())
             .max(Duration::from_secs(1));
+        const MAX_EARLY_EVENTS: usize = 256;
         let start = Instant::now();
         loop {
-            let left = wait.saturating_sub(start.elapsed());
+            let Some(left) = wait.checked_sub(start.elapsed()) else {
+                return Err(Errno::ETIMEDOUT);
+            };
             match conn.receive(Some(left)) {
                 Ok(Some(Event::Welcome(welcome))) => {
                     conn.welcome = welcome;
                     return Ok(conn);
                 }
                 Ok(Some(Event::Error { code, .. })) => return Err(code.errno()),
-                Ok(Some(early)) => conn.queued.push_back(early),
+                Ok(Some(early)) => {
+                    if conn.queued.len() >= MAX_EARLY_EVENTS {
+                        return Err(conn.broken(Errno::EPROTO));
+                    }
+                    conn.queued.push_back(early);
+                }
                 Ok(None) => return Err(Errno::ETIMEDOUT),
                 Err(Errno::EINTR) => {}
                 Err(e) => return Err(e),
@@ -168,16 +176,23 @@ impl Connection {
     /// `EINTR` when a signal set to notify arrived while waiting.
     /// `ECONNRESET` when the compositor is gone, `EPROTO` when it sent
     /// something that makes no sense. Both are final.
-    pub fn next_event(&mut self, timeout: Option<Duration>) -> Result<Option<Event>> {
-        if let Some(event) = self.queued.pop_front() {
-            return Ok(Some(event));
-        }
-        let event = self.receive(timeout)?;
-        match &event {
-            Some(Event::ScreenChanged { screen }) => self.welcome.screen = *screen,
-            Some(Event::AppearanceChanged(a)) => self.welcome.appearance = a.clone(),
-            Some(Event::KeyboardChanged { layout }) => self.welcome.keyboard = layout.clone(),
+    fn apply_welcome_event(&mut self, event: &Event) {
+        match event {
+            Event::ScreenChanged { screen } => self.welcome.screen = *screen,
+            Event::AppearanceChanged(a) => self.welcome.appearance = a.clone(),
+            Event::KeyboardChanged { layout } => self.welcome.keyboard = layout.clone(),
             _ => {}
+        }
+    }
+
+    pub fn next_event(&mut self, timeout: Option<Duration>) -> Result<Option<Event>> {
+        let event = if let Some(event) = self.queued.pop_front() {
+            Some(event)
+        } else {
+            self.receive(timeout)?
+        };
+        if let Some(ref event) = event {
+            self.apply_welcome_event(event);
         }
         Ok(event)
     }

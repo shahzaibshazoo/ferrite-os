@@ -97,6 +97,8 @@ pub struct Tty {
     output: Output,
     /// Echo that waits because output is stopped.
     held: Vec<u8>,
+    /// Length of each atomic echo unit stored in `held`.
+    held_lens: Vec<u16>,
     stopped: bool,
     pub(crate) session: i32,
     pub(crate) foreground: i32,
@@ -109,12 +111,15 @@ impl Tty {
         let nomem = |_| Errno::ENOMEM;
         let mut held = Vec::new();
         held.try_reserve_exact(ECHO_RESERVE).map_err(nomem)?;
+        let mut held_lens = Vec::new();
+        held_lens.try_reserve_exact(ECHO_RESERVE).map_err(nomem)?;
         Ok(Tty {
             termios: Termios::default(),
             winsize: WinSize::default(),
             input: Input::new().map_err(nomem)?,
             output: Output::new().map_err(nomem)?,
             held,
+            held_lens,
             stopped: false,
             session: 0,
             foreground: 0,
@@ -361,6 +366,7 @@ impl Tty {
         effects.signal(self.foreground, signo);
         self.input.clear();
         self.held.clear();
+        self.held_lens.clear();
         if self.termios.iflag & IXON != 0 {
             self.resume(effects);
         }
@@ -382,8 +388,13 @@ impl Tty {
 
     fn echo(&mut self, bytes: &[u8], effects: &mut Effects) {
         if self.stopped {
-            if self.held.len() + bytes.len() <= ECHO_RESERVE {
+            if !bytes.is_empty()
+                && self.held.len() + bytes.len() <= ECHO_RESERVE
+                && self.held_lens.len() < self.held_lens.capacity()
+                && let Ok(len) = u16::try_from(bytes.len())
+            {
                 self.held.extend_from_slice(bytes);
+                self.held_lens.push(len);
             }
         } else if self.output.echo(bytes, self.termios.oflag & ONLCR != 0) {
             effects.master_readable = true;
@@ -397,10 +408,16 @@ impl Tty {
         }
         self.stopped = false;
         let onlcr = self.termios.oflag & ONLCR != 0;
-        for &b in &self.held {
-            self.output.echo(&[b], onlcr);
+        let mut pos = 0;
+        for &len in &self.held_lens {
+            let end = pos + usize::from(len);
+            if !self.output.echo(&self.held[pos..end], onlcr) {
+                break;
+            }
+            pos = end;
         }
         self.held.clear();
+        self.held_lens.clear();
         effects.master_readable = true;
         effects.terminal_writable = true;
     }
@@ -454,6 +471,7 @@ impl Tty {
     pub(crate) fn discard_output(&mut self) {
         self.output.clear();
         self.held.clear();
+        self.held_lens.clear();
     }
 
     /// Drops the line that has not been entered yet.

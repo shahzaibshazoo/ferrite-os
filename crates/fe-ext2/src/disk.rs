@@ -32,7 +32,11 @@ impl Disk {
         if !sector.is_power_of_two() || !(512..=65536).contains(&sector) {
             return Err(Errno::EINVAL);
         }
-        let bytes = dev.block_count().saturating_mul(sector as u64);
+        let s = sector as u64;
+        let bytes = dev
+            .block_count()
+            .checked_mul(s)
+            .unwrap_or(u64::MAX - (u64::MAX % s));
         Ok(Disk {
             dev,
             sector,
@@ -68,7 +72,10 @@ impl Disk {
             return Ok(self.dev.read_blocks(off / s, buf)?);
         }
         let start = off - off % s;
-        let end = (off + buf.len() as u64).next_multiple_of(s);
+        let end = off
+            .checked_add(buf.len() as u64)
+            .and_then(|v| v.checked_next_multiple_of(s))
+            .ok_or(Errno::EIO)?;
         let mut tmp = vec![0; (end - start) as usize];
         self.dev.read_blocks(start / s, &mut tmp)?;
         let skip = (off - start) as usize;
@@ -86,16 +93,20 @@ impl Disk {
         }
         self.check_range(off, buf.len())?;
         let s = self.sector as u64;
-        self.unflushed = true;
         let done = if off.is_multiple_of(s) && buf.len().is_multiple_of(self.sector) {
+            self.unflushed = true;
             self.dev.write_blocks(off / s, buf)
         } else {
             let start = off - off % s;
-            let end = (off + buf.len() as u64).next_multiple_of(s);
+            let end = off
+                .checked_add(buf.len() as u64)
+                .and_then(|v| v.checked_next_multiple_of(s))
+                .ok_or(Errno::EIO)?;
             let mut tmp = vec![0; (end - start) as usize];
             self.dev.read_blocks(start / s, &mut tmp)?;
             let skip = (off - start) as usize;
             tmp[skip..skip + buf.len()].copy_from_slice(buf);
+            self.unflushed = true;
             self.dev.write_blocks(start / s, &tmp)
         };
         done.map_err(|e| {
@@ -172,12 +183,19 @@ impl Store {
 
     fn evict(&mut self) {
         while self.map.len() >= self.capacity {
-            let victim = self.lru.iter().find(|(_, b)| !self.dirty.contains(b));
+            let victim = if self.disk.dry_run {
+                self.lru.iter().next()
+            } else {
+                self.lru.iter().find(|(_, b)| !self.dirty.contains(b))
+            };
             let Some((&stamp, &block)) = victim else {
                 return;
             };
             self.lru.remove(&stamp);
             self.map.remove(&block);
+            if self.disk.dry_run {
+                self.dirty.remove(&block);
+            }
         }
     }
 
@@ -220,7 +238,11 @@ impl Store {
     }
 
     pub(crate) fn write_back(&mut self, block: u32) -> Result<()> {
-        if !self.dirty.contains(&block) || self.disk.dry_run {
+        if !self.dirty.contains(&block) {
+            return Ok(());
+        }
+        if self.disk.dry_run {
+            self.dirty.remove(&block);
             return Ok(());
         }
         let Some(e) = self.map.get(&block) else {

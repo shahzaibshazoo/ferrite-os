@@ -399,12 +399,30 @@ impl Core {
         }
         if refused {
             self.fail_connect(id, Errno::ECONNREFUSED);
+        } else if state == State::Closed && owner == Owner::User {
+            // Connection is over: move unread bytes to leftover and free the dead buffers.
+            self.detach(id);
         } else if finished && owner != Owner::Orphan {
             // smoltcp drops the receive buffer when the wait after a close
             // ends, which may be long before the program reads it.
             self.save_received(id);
         }
         self.check(id);
+    }
+
+    fn clear_leftover(&mut self, id: SocketId, drop_buf: bool) {
+        let Some(sock) = self.table.get_mut(id) else {
+            return;
+        };
+        let Kind::Tcp(t) = &mut sock.kind else { return };
+        let n = t.leftover.len();
+        if drop_buf {
+            t.leftover = VecDeque::new();
+        } else {
+            t.leftover.clear();
+        }
+        sock.memory = sock.memory.saturating_sub(n);
+        self.memory = self.memory.saturating_sub(n);
     }
 
     fn save_received(&mut self, id: SocketId) {
@@ -415,10 +433,14 @@ impl Core {
         let Kind::Tcp(t) = &mut sock.kind else { return };
         let Some(handle) = t.handle else { return };
         let socket = self.set.get_mut::<Socket>(handle);
+        let mut added = 0usize;
         while socket.recv_queue() > 0 {
             let taken = socket.recv(|data| {
-                if !read_shut && t.leftover.try_reserve(data.len()).is_ok() {
-                    t.leftover.extend(data.iter());
+                let room = RECEIVE_BUFFER.saturating_sub(t.leftover.len());
+                let keep = data.len().min(room);
+                if !read_shut && keep > 0 && t.leftover.try_reserve(keep).is_ok() {
+                    t.leftover.extend(&data[..keep]);
+                    added += keep;
                 }
                 (data.len(), data.len())
             });
@@ -426,6 +448,8 @@ impl Core {
                 break;
             }
         }
+        sock.memory += added;
+        self.memory += added;
     }
 
     /// Take the smoltcp socket away from a socket the program still holds.
@@ -434,12 +458,14 @@ impl Core {
         let Some(sock) = self.table.get_mut(id) else {
             return;
         };
-        let memory = core::mem::take(&mut sock.memory);
         let Kind::Tcp(t) = &mut sock.kind else { return };
+        let keep = t.leftover.len();
+        let freed = sock.memory.saturating_sub(keep);
+        sock.memory = keep;
         let flow = t.flow();
         let handle = t.handle.take();
         t.seen = State::Closed;
-        self.memory -= memory;
+        self.memory = self.memory.saturating_sub(freed);
         if let Some(flow) = flow
             && self.flows.get(&flow) == Some(&id)
         {
@@ -530,9 +556,10 @@ impl Core {
             .connect(self.iface.context(), (remote.0, remote.1), endpoint)
             .map_err(|_| Errno::EADDRNOTAVAIL)?;
         let handle = self.set.add(socket);
-        self.memory += bytes;
+        self.clear_leftover(id, false);
         let now = self.now;
         if let Some(sock) = self.table.get_mut(id) {
+            self.memory = self.memory.saturating_sub(sock.memory) + bytes;
             sock.memory = bytes;
             sock.error = None;
             sock.read_shut = false;
@@ -544,7 +571,6 @@ impl Core {
                 t.mode = Mode::Connecting { deadline: None };
                 t.seen = State::SynSent;
                 t.peer_fin = false;
-                t.leftover.clear();
                 t.quiet_since = now;
                 t.aborted = None;
             }
@@ -579,6 +605,14 @@ impl Core {
         };
         if !matches!(t.mode, Mode::Listen(_)) {
             return Err(Errno::EINVAL);
+        }
+        let held = self
+            .table
+            .iter()
+            .filter(|(_, s)| s.owner == Owner::User)
+            .count();
+        if held >= self.config.max_sockets {
+            return Err(Errno::ENFILE);
         }
         loop {
             let next = self.listener_mut(id).and_then(|l| l.ready.pop_front());
@@ -642,6 +676,8 @@ impl Core {
             for (slot, byte) in out.iter_mut().zip(t.leftover.drain(..n)) {
                 *slot = byte;
             }
+            sock.memory = sock.memory.saturating_sub(n);
+            self.memory = self.memory.saturating_sub(n);
             self.check(id);
             return Ok(n);
         }
@@ -731,9 +767,7 @@ impl Core {
                 }
                 if read {
                     self.save_received(id);
-                    if let Some(t) = self.tcp_mut(id) {
-                        t.leftover.clear();
-                    }
+                    self.clear_leftover(id, false);
                 }
                 self.observe(id);
             }
@@ -770,12 +804,12 @@ impl Core {
                 return;
             }
         }
+        self.clear_leftover(id, true);
         let now = self.now;
         if let Some(sock) = self.table.get_mut(id) {
             sock.owner = Owner::Orphan;
             sock.error = None;
             if let Kind::Tcp(t) = &mut sock.kind {
-                t.leftover = VecDeque::new();
                 t.quiet_since = now;
                 t.heard = false;
                 t.last_queued = 0;
@@ -903,9 +937,7 @@ impl Core {
         }
         if read_shut && socket.recv_queue() > 0 && owner == Owner::User {
             self.save_received(id);
-            if let Some(t) = self.tcp_mut(id) {
-                t.leftover.clear();
-            }
+            self.clear_leftover(id, false);
             return Some(now);
         }
 

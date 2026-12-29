@@ -63,7 +63,9 @@ impl Stamp {
         let m = i64::from(self.time >> 5 & 63).min(59);
         let s = i64::from(self.time & 31).min(29) * 2;
         let seconds = days_from_civil(year, month, day) * DAY + h * 3600 + m * 60 + s;
-        (seconds - i64::from(offset_minutes) * 60) * NANOS
+        seconds
+            .saturating_sub(i64::from(offset_minutes).saturating_mul(60))
+            .saturating_mul(NANOS)
     }
 }
 
@@ -99,5 +101,16 @@ mod tests {
             let t = day * DAY * NANOS;
             assert_eq!(Stamp::from_nanos(t, 0).to_nanos(0), t);
         }
+    }
+
+    #[test]
+    fn extreme_offset_saturates_without_panic() {
+        let s = Stamp {
+            date: 0x0021,
+            time: 0,
+            tenth: 0,
+        };
+        let _ = s.to_nanos(i32::MIN);
+        let _ = s.to_nanos(i32::MAX);
     }
 }

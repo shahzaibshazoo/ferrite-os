@@ -23,6 +23,7 @@
 //! When the device fails a write, nothing more is written and the file system
 //! becomes read-only.
 #![no_std]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

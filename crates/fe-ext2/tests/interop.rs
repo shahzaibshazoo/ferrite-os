@@ -343,7 +343,7 @@ fn hashed_directories_can_be_changed() {
 fn revision_0_volumes_work() {
     let img = empty_image("rev0.img", 8 * MIB);
     run(Command::new("/usr/sbin/mke2fs")
-        .args(["-q", "-t", "ext2", "-F", "-b", "1024", "-E", "revision=0"])
+        .args(["-q", "-t", "ext2", "-F", "-b", "1024", "-r", "0"])
         .arg(&img));
     let disk = load(&img);
     let fs = mount(&disk);

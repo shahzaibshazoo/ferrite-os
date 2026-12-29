@@ -144,7 +144,11 @@ impl Writer<'_> {
     pub fn rects(&mut self, rects: &[Rect]) -> Result<()> {
         self.count(rects.len(), crate::MAX_RECTS)?;
         for r in rects {
-            if r.w < 0 || r.h < 0 {
+            if r.w < 0
+                || r.h < 0
+                || r.x.checked_add(r.w).is_none()
+                || r.y.checked_add(r.h).is_none()
+            {
                 return Err(Errno::EINVAL);
             }
             for v in [r.x, r.y, r.w, r.h] {
@@ -223,7 +227,11 @@ impl<'a> Reader<'a> {
                 w: self.i32()?,
                 h: self.i32()?,
             };
-            if r.w < 0 || r.h < 0 {
+            if r.w < 0
+                || r.h < 0
+                || r.x.checked_add(r.w).is_none()
+                || r.y.checked_add(r.h).is_none()
+            {
                 return Err(Errno::EPROTO);
             }
             rects.push(r);

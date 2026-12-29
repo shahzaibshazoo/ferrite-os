@@ -250,6 +250,9 @@ impl<'a> Decoder<'a> {
         let bad = Error::Damaged("frame header");
         let (width, height) = frame_size(payload)?;
         limits.check_size(width, height)?;
+        if self.orientation >= 5 {
+            limits.check_size(height, width)?;
+        }
         let mut r = Reader::new(payload);
         r.bytes(5).ok_or(bad)?;
         let count = usize::from(r.u8().ok_or(bad)?);
@@ -535,7 +538,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn finish(mut self) -> Result<(Image, bool)> {
+    fn finish(mut self, limits: &Limits) -> Result<(Image, bool)> {
         let Some(mut frame) = self.frame.take() else {
             return Err(if self.truncated {
                 Error::Truncated
@@ -590,6 +593,9 @@ impl<'a> Decoder<'a> {
             self.budget.release::<u8>(c.samples.len());
             self.budget.release::<i16>(c.coefs.len());
             self.budget.release::<u64>(c.nonzero.len());
+        }
+        if self.orientation >= 5 {
+            limits.check_size(image.height, image.width)?;
         }
         let image = image.oriented(self.orientation, &mut self.budget)?;
         Ok((image, self.truncated))
@@ -927,7 +933,7 @@ pub(crate) fn decode(data: &[u8], limits: &Limits) -> Result<(Image, bool)> {
         budget: Budget::new(limits),
     };
     decoder.run(limits)?;
-    decoder.finish()
+    decoder.finish(limits)
 }
 
 #[cfg(test)]
@@ -936,6 +942,45 @@ mod tests {
 
     /// Where the data ends the reader goes on with zero bits. Nothing that was
     /// built from them may be stored.
+    #[test]
+    fn oriented_dimensions_respect_asymmetric_limits() {
+        // Minimal 16x8 baseline JPEG with EXIF orientation 6 (90 deg CW -> 8x16).
+        let mut img = Image::new(16, 8).unwrap();
+        img.pixels.fill(0xFF204060u32);
+        // Build a valid JPEG using crate::encode_jpeg, then insert an APP1 EXIF orientation 6.
+        let base = crate::encode_jpeg(&img, &crate::JpegOptions::default()).unwrap();
+        let exif_app1: &[u8] = &[
+            0xFF, 0xE1, 0x00, 0x22, // APP1, length 34
+            b'E', b'x', b'i', b'f', 0, 0, // Exif header
+            b'M', b'M', 0x00, 0x2A, // big-endian TIFF
+            0x00, 0x00, 0x00, 0x08, // IFD0 offset 8
+            0x00, 0x01, // 1 entry
+            0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00,
+            0x00, // Orientation = 6
+            0x00, 0x00, 0x00, 0x00, // next IFD = 0
+        ];
+        let mut rotated = Vec::with_capacity(base.len() + exif_app1.len());
+        rotated.extend_from_slice(&base[..2]); // SOI
+        rotated.extend_from_slice(exif_app1);
+        rotated.extend_from_slice(&base[2..]);
+
+        // Unrotated 16x8 fits max_width=16, max_height=8, but oriented 8x16 exceeds max_height=8.
+        let strict = Limits {
+            max_width: 16,
+            max_height: 8,
+            ..Limits::default()
+        };
+        assert!(matches!(decode(&rotated, &strict), Err(Error::TooLarge)));
+        // Allowing 8x16 succeeds and produces 8x16.
+        let allow = Limits {
+            max_width: 16,
+            max_height: 16,
+            ..Limits::default()
+        };
+        let (out, _) = decode(&rotated, &allow).unwrap();
+        assert_eq!((out.width, out.height), (8, 16));
+    }
+
     #[test]
     fn a_cut_scan_stores_no_made_up_coefficients() {
         // The code 0 means no zeros and then a value of eight bits.

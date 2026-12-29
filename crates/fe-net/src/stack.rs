@@ -14,8 +14,8 @@ use smoltcp::iface::{Interface, PollResult, SocketSet};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::time::Instant;
 use smoltcp::wire::{
-    EthernetAddress, HardwareAddress, IpCidr, IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl,
-    TcpPacket, TcpRepr,
+    EthernetAddress, HardwareAddress, Icmpv4Packet, IpCidr, IpProtocol, Ipv4Packet, Ipv4Repr,
+    TcpControl, TcpPacket, TcpRepr,
 };
 
 use crate::iface::Addressing;
@@ -228,7 +228,8 @@ impl Core {
                     return None;
                 }
                 if packet.more_frags() || packet.frag_offset() != 0 {
-                    return Some(Note::Nothing);
+                    // Drop fragmented TCP so it cannot bypass admission and backlog checks.
+                    return (packet.next_header() != IpProtocol::Tcp).then_some(Note::Nothing);
                 }
                 let checksums = ChecksumCapabilities::default();
                 let Ok(ip) = Ipv4Repr::parse(&packet, &checksums) else {
@@ -241,7 +242,10 @@ impl Core {
                     && !source.is_broadcast()
                     && !source.is_multicast();
                 match ip.next_header {
-                    IpProtocol::Tcp if local => {
+                    IpProtocol::Tcp => {
+                        if !local {
+                            return None;
+                        }
                         let segment = TcpPacket::new_checked(payload).ok()?;
                         let repr = TcpRepr::parse(
                             &segment,
@@ -257,7 +261,10 @@ impl Core {
                         if repr.control == TcpControl::Syn && repr.ack_number.is_none() {
                             return self.on_syn(flow).then_some(Note::Request(flow));
                         }
-                        if repr.ack_number.is_some() && self.accept_queue_full(flow) {
+                        if repr.control != TcpControl::Rst
+                            && repr.ack_number.is_some()
+                            && self.accept_queue_full(flow)
+                        {
                             return None;
                         }
                         Some(Note::Segment(flow))
@@ -267,7 +274,11 @@ impl Core {
                         Some(Note::Datagram(u16::from_be_bytes([port[0], port[1]])))
                     }
                     IpProtocol::Icmp => {
-                        if payload.starts_with(&[3, 3]) {
+                        if local
+                            && payload.starts_with(&[3, 3])
+                            && Icmpv4Packet::new_checked(payload)
+                                .is_ok_and(|icmp| icmp.verify_checksum())
+                        {
                             let start = payload[..payload.len().min(96)].to_vec();
                             self.unreachable(&start);
                         }

@@ -661,11 +661,18 @@ impl Checker {
             map.fill(0);
             let (mut inodes, mut dirs) = (0, 0);
             for i in 0..bits {
-                let ino = g.saturating_mul(geo.inodes_per_group) + i + 1;
                 if i >= geo.inodes_per_group {
                     set_bit(&mut map, i);
                     continue;
                 }
+                let Some(ino) = g
+                    .checked_mul(geo.inodes_per_group)
+                    .and_then(|base| base.checked_add(i))
+                    .and_then(|v| v.checked_add(1))
+                else {
+                    set_bit(&mut map, i);
+                    continue;
+                };
                 let node = self.nodes.get(&ino);
                 if ino < geo.first_ino || node.is_some() {
                     set_bit(&mut map, i);
@@ -1253,7 +1260,13 @@ pub fn check(dev: Arc<dyn BlockDevice>, repair: bool) -> Result<Report> {
     let state = vol.sb.state();
     report.was_clean = state & STATE_VALID != 0 && state & STATE_ERROR == 0;
     vol.now = i64::from(vol.sb.wtime()) * 1_000_000_000;
-    let used = vec![0; vol.geo.blocks as usize / 8 + 1];
+    let used_len = (vol.geo.blocks as usize / 8)
+        .checked_add(1)
+        .ok_or(Errno::ENOMEM)?;
+    let mut used = Vec::new();
+    used.try_reserve_exact(used_len)
+        .map_err(|_| Errno::ENOMEM)?;
+    used.resize(used_len, 0);
     let mut checker = Checker {
         vol,
         report,

@@ -15,6 +15,7 @@
 //! assert_eq!(term.encode_key(Key::Up, Mods::NONE, ""), b"\x1b[A");
 //! ```
 #![no_std]
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 extern crate alloc;

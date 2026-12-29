@@ -9,13 +9,19 @@ use fe_gfx::Color;
 /// that is already readable is returned unchanged. When even white or black is
 /// not enough, the result is that extreme.
 pub fn readable_on(color: Color, backgrounds: &[Color], min: f32) -> Color {
-    let passes = |c: Color| backgrounds.iter().all(|&b| c.contrast(b) >= min);
-    if passes(color) {
+    if min.is_nan() || backgrounds.is_empty() {
         return color;
     }
-    // The luminance at which black and white contrast equally is about 0.18.
-    let sum: f32 = backgrounds.iter().map(|b| b.luminance()).sum();
-    let towards = if sum / (backgrounds.len().max(1) as f32) < 0.18 {
+    let worst = |c: Color| {
+        backgrounds
+            .iter()
+            .map(|&b| c.contrast(b))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if worst(color) >= min {
+        return color;
+    }
+    let towards = if worst(Color::WHITE) >= worst(Color::BLACK) {
         Color::WHITE
     } else {
         Color::BLACK
@@ -23,7 +29,7 @@ pub fn readable_on(color: Color, backgrounds: &[Color], min: f32) -> Color {
     let mut out = color;
     for step in 1..=50 {
         out = color.mix(towards, step as f32 / 50.0);
-        if passes(out) {
+        if worst(out) >= min {
             break;
         }
     }
@@ -39,5 +45,36 @@ pub fn text_on(fill: Color) -> Color {
         pale
     } else {
         deep
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nan_min_returns_color_unchanged() {
+        let c = Color::hex(0x336699);
+        assert_eq!(readable_on(c, &[Color::BLACK], f32::NAN), c);
+    }
+
+    #[test]
+    fn picks_extreme_that_maximizes_worst_case_contrast() {
+        // Two very light backgrounds and one very dark background: mean luminance is
+        // above 0.18 (would pick BLACK), yet BLACK has 1:1 contrast against BLACK.
+        // Wait: test asymmetric pair where WHITE beats BLACK on worst-case contrast.
+        let bgs = [
+            Color::hex(0x000000),
+            Color::hex(0x666666),
+            Color::hex(0x707070),
+        ];
+        let out = readable_on(Color::hex(0x444444), &bgs, 21.0);
+        let min_of = |c: Color| {
+            bgs.iter()
+                .map(|&b| c.contrast(b))
+                .fold(f32::INFINITY, f32::min)
+        };
+        assert!(min_of(out) >= min_of(Color::BLACK));
+        assert!(min_of(out) >= min_of(Color::WHITE) - 1e-4);
     }
 }

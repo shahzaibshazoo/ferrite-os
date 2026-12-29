@@ -650,3 +650,27 @@ fn text_far_to_the_right_is_kept_and_cleared() {
         }
     }
 }
+
+#[test]
+fn selective_erase_preserves_protected_wide_character_at_boundary() {
+    // Write protected wide character at cols 0..2, then unprotected 'z' at col 2.
+    let mut t = term(2, 6, "\x1b[1\"q漢\x1b[0\"qz");
+    // Cursor to col 1 (the spacer half of '漢') and run DECSEL 0 (selective erase to EOL).
+    feed(&mut t, "\x1b[1;2H\x1b[?0K");
+    assert_eq!(t.view_row(0).text(), "漢");
+    assert!(t.view_row(0).cells()[0].is_wide());
+    assert!(t.view_row(0).cells()[1].is_spacer());
+}
+
+#[test]
+fn combining_mark_on_blank_cell_updates_extent() {
+    // Cursor at 1-based col 5 (0-based 4) attaches the mark to blank col 3.
+    let mut t = term(2, 10, "\x1b[1;5H\u{301}");
+    assert_eq!(t.view_row(0).marks(3).collect::<Vec<_>>(), vec!['\u{301}']);
+    // Scroll the line into scrollback; extent must cover col 3 so the mark survives.
+    feed(&mut t, "\x1b[2;1H\n\n");
+    assert_eq!(
+        t.line(0).unwrap().marks(3).collect::<Vec<_>>(),
+        vec!['\u{301}']
+    );
+}

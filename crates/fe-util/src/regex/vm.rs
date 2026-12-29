@@ -56,7 +56,7 @@ impl Machine<'_> {
             Assertion::LineStart => before.is_none_or(|c| c == '\n'),
             Assertion::LineEnd => after.is_none_or(|c| c == '\n'),
             Assertion::WordBoundary => word_before != word_after,
-            Assertion::NotWordBoundary => word_before == word_after,
+            Assertion::NotWordBoundary => !self.text.is_empty() && word_before == word_after,
             Assertion::WordStart => !word_before && word_after,
             Assertion::WordEnd => word_before && !word_after,
         }

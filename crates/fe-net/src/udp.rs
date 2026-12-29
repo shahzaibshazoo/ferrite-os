@@ -132,7 +132,8 @@ impl Core {
 
     pub(crate) fn open_udp(&mut self, id: SocketId, ip: Ipv4Addr, port: u16) -> Result<()> {
         let memory = UDP_RECEIVE + UDP_SEND;
-        self.reserve(memory)?;
+        let existing = self.table.get(id).map_or(0, |s| s.memory);
+        self.reserve(memory.saturating_sub(existing))?;
         let mut socket = udp::Socket::new(
             udp_buffer(UDP_RECEIVE, UDP_RECEIVE_COUNT)?,
             udp_buffer(UDP_SEND, UDP_SEND_COUNT)?,
@@ -166,7 +167,8 @@ impl Core {
             ident
         };
         let memory = 2 * PING_BUFFER;
-        self.reserve(memory)?;
+        let existing = self.table.get(id).map_or(0, |s| s.memory);
+        self.reserve(memory.saturating_sub(existing))?;
         let mut socket = icmp::Socket::new(ping_buffer()?, ping_buffer()?);
         socket
             .bind(icmp::Endpoint::Ident(ident))
@@ -416,7 +418,11 @@ impl Core {
                 && d.remote.is_none_or(|(ip, _)| ip == from)
                 && d.queue.len() < PING_QUEUE
             {
-                d.queue.push_back((packet.to_vec(), from, 0));
+                let mut copy = Vec::new();
+                if copy.try_reserve_exact(packet.len()).is_ok() && d.queue.try_reserve(1).is_ok() {
+                    copy.extend_from_slice(packet);
+                    d.queue.push_back((copy, from, 0));
+                }
             }
         }
     }
@@ -431,11 +437,25 @@ impl Core {
         };
         let Some(handle) = d.handle else { return };
         let (ping, local) = (d.ping, d.local);
+        let now = self.now;
+        d.quiet_since = now;
+        d.last_queued = 0;
         if !ping {
+            let mut queued_bytes: usize = d.queue.iter().map(|(b, ..)| b.len()).sum();
             let socket = self.set.get_mut::<udp::Socket>(handle);
             while let Ok((data, meta)) = socket.recv() {
-                let IpAddress::Ipv4(ip) = meta.endpoint.addr;
-                d.queue.push_back((data.to_vec(), ip, meta.endpoint.port));
+                if d.queue.len() >= UDP_RECEIVE_COUNT
+                    || queued_bytes.saturating_add(data.len()) > UDP_RECEIVE
+                {
+                    continue;
+                }
+                let mut copy = Vec::new();
+                if copy.try_reserve_exact(data.len()).is_ok() && d.queue.try_reserve(1).is_ok() {
+                    copy.extend_from_slice(data);
+                    let IpAddress::Ipv4(ip) = meta.endpoint.addr;
+                    queued_bytes += copy.len();
+                    d.queue.push_back((copy, ip, meta.endpoint.port));
+                }
             }
         }
         if sock.owner == Owner::User {
