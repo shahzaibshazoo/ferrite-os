@@ -1339,6 +1339,8 @@ dependencies = [
 name = "terminal"
 version = "0.1.0"
 dependencies = [
+ "fe-abi",
+ "fe-display",
  "fe-font",
  "fe-gfx",
  "fe-term",
