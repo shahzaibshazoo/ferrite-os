@@ -25,7 +25,7 @@ group() {
   case "$1" in
     kernel) pattern='selftest: all [0-9]+ passed'; one kernel 60 "selftest panic=0" ;;
     library) one library 60 "panic=0 init=/bin/selftest" -initrd "$img" ;;
-    basic) ktest basic 60 "proc devices input pipe-limits pipe-quota klog-rights read-fault open-emfile shm-seeded local-stream local-poll local-close local-names local-load bad-pointers bad-numbers" ;;
+    basic) ktest basic 60 "proc devices input pipe-limits pipe-quota klog-rights read-fault open-emfile shm-seeded entropy-write fb-mode-busy local-stream local-poll local-close local-names local-load bad-pointers bad-numbers" ;;
     memory) MEM=256 ktest memory 60 "rights areas memory-races hungry" ;;
     terminal) ktest terminal 60 "terminal jobs hang-up ioctl-rights ctty-rights" ;;
     net) ktest net 60 "tcp net-errors net-load udp" -nic user ;;

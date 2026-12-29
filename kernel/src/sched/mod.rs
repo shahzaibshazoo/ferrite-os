@@ -661,6 +661,24 @@ pub fn cpu_load(cpu: usize) -> CpuLoad {
     }
 }
 
+/// Atomically snapshots `(now_ns, per_core_busy_ns)` under a single `SCHED` lock acquisition.
+/// Includes the read-only in-flight delta `now.saturating_sub(c.accounted)` for busy cores.
+pub fn cpu_busy_snapshot() -> (u64, [u64; MAX_CPUS]) {
+    let s = SCHED.lock();
+    let now = now_ns();
+    let busy = core::array::from_fn(|cpu| {
+        let c = &s.cpus[cpu];
+        if c.current.is_null() {
+            0
+        } else if c.current != c.idle {
+            c.busy_ns.saturating_add(now.saturating_sub(c.accounted))
+        } else {
+            c.busy_ns
+        }
+    });
+    (now, busy)
+}
+
 /// Threads that wait for a core, without those that run.
 pub fn ready_count() -> usize {
     SCHED.lock().ready

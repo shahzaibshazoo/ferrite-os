@@ -23,12 +23,14 @@ const STEP: usize = 512;
 /// Mixes data into the state. Bad data does no harm. `good` means that it holds at least 256 bits
 /// nobody can guess, after which the output is fit for keys.
 pub fn add_entropy(data: &[u8], good: bool) {
+    // Compress arbitrarily large input outside the spin lock so interrupts stay enabled.
+    let digest = Sha256::digest(data);
     {
         let mut key = KEY.lock();
         let new = Sha256::new()
             .chain_update(*key)
             .chain_update(read_reg!("cntpct_el0").to_le_bytes())
-            .chain_update(data)
+            .chain_update(digest)
             .finalize();
         key.copy_from_slice(&new);
     }

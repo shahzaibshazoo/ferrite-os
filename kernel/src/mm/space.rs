@@ -76,12 +76,48 @@ pub enum Backing {
     },
 }
 
+/// Counts active user-space areas mapped against an external resource such as the frame buffer.
+pub struct MappingCount(Arc<AtomicUsize>);
+
+/// Held by an `Area` while it maps a tracked resource. Cloning on split increments the count;
+/// dropping after pages are unmapped and TLB-flushed decrements it with release ordering.
+pub struct MappingGuard(Arc<AtomicUsize>);
+
+impl MappingCount {
+    pub fn new() -> MappingCount {
+        MappingCount(Arc::new(AtomicUsize::new(0)))
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn guard(&self) -> MappingGuard {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        MappingGuard(self.0.clone())
+    }
+}
+
+impl Clone for MappingGuard {
+    fn clone(&self) -> MappingGuard {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        MappingGuard(self.0.clone())
+    }
+}
+
+impl Drop for MappingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 struct Area {
     end: usize,
     /// None for a range without any access.
     prot: Option<Prot>,
     backing: Backing,
+    _guard: Option<MappingGuard>,
 }
 
 struct Inner {
@@ -321,6 +357,29 @@ impl AddressSpace {
         prot: Option<Prot>,
         backing: Backing,
     ) -> Result<usize> {
+        self.map_inner(at, len, prot, backing, None)
+    }
+
+    /// Creates a mapped area that holds `guard` until every page of the area is unmapped and flushed.
+    pub fn map_guarded(
+        &self,
+        at: Option<usize>,
+        len: usize,
+        prot: Option<Prot>,
+        backing: Backing,
+        guard: MappingGuard,
+    ) -> Result<usize> {
+        self.map_inner(at, len, prot, backing, Some(guard))
+    }
+
+    fn map_inner(
+        &self,
+        at: Option<usize>,
+        len: usize,
+        prot: Option<Prot>,
+        backing: Backing,
+        guard: Option<MappingGuard>,
+    ) -> Result<usize> {
         if len == 0 || len > USER_END / 2 {
             return Err(Errno::EINVAL);
         }
@@ -350,6 +409,7 @@ impl AddressSpace {
                 end: start + len,
                 prot,
                 backing: backing.clone(),
+                _guard: guard,
             };
             s.areas.insert(start, area);
             if matches!(backing, Backing::Shared(_)) {
@@ -554,6 +614,11 @@ impl AddressSpace {
             // SAFETY: `p` is valid for `n` bytes, and `at + n` is within `buf`.
             unsafe { core::ptr::copy_nonoverlapping(p, dst.add(at), n) }
         })
+    }
+
+    /// Checks that `[va, va + len)` is mapped and writable without modifying its contents.
+    pub fn check_write(&self, va: usize, len: usize) -> Result<()> {
+        self.pieces(va, len, Access::Write, |_, _, _| {})
     }
 
     /// Copies to the program.

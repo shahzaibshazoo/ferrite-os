@@ -132,15 +132,15 @@ fn start_governor(b: &'static Board) {
     };
     let started = sched::spawn("[governor]", sched::Class::Fair, move || {
         let mut governor = Governor::new(clock);
-        let (mut set, mut busy, mut at) = (0, 0, now_ns());
+        let (mut at, mut busy) = sched::cpu_busy_snapshot();
+        let mut set = 0;
         let mut round = 0u32;
         loop {
             ENV.sleep_us(100_000);
-            let (now, total) = (now_ns(), busy_ns());
+            let (now, current) = sched::cpu_busy_snapshot();
             // The busiest core decides, because one thread cannot use more than one.
-            let spent = (now - at).max(1);
-            let load = ((total - busy) * 1000 / spent).min(1000) as u32;
-            (busy, at) = (total, now);
+            let load = busiest_core_load(&mut busy, current, now.saturating_sub(at));
+            at = now;
             let wanted = governor.update(load, b.thermal.read_milli_c().ok());
             if wanted != set && clock.set(m, wanted).is_ok() {
                 set = wanted;
@@ -169,11 +169,21 @@ fn start_governor(b: &'static Board) {
     }
 }
 
-/// Work of all cores together since the start.
-fn busy_ns() -> u64 {
-    (0..crate::arch::MAX_CPUS)
-        .map(|cpu| sched::cpu_load(cpu).busy_ns)
-        .sum()
+/// Busiest core's load in permille (0..=1000) over `elapsed_ns`, updating `prev` to `curr`.
+fn busiest_core_load(
+    prev: &mut [u64; crate::arch::MAX_CPUS],
+    curr: [u64; crate::arch::MAX_CPUS],
+    elapsed_ns: u64,
+) -> u32 {
+    let spent = elapsed_ns.max(1);
+    let busiest = prev
+        .iter()
+        .zip(curr.iter())
+        .map(|(&before, &after)| after.saturating_sub(before))
+        .max()
+        .unwrap_or(0);
+    *prev = curr;
+    ((u128::from(busiest) * 1000) / u128::from(spent)).min(1000) as u32
 }
 
 /// The fields of the system information that come from the board.
@@ -185,4 +195,147 @@ pub fn fill(s: &mut SysInfo) {
     s.board_serial = b.serial;
     s.throttled = THROTTLED.load(Ordering::Relaxed);
     s.flags = is_emulated() as u32;
+}
+
+pub(crate) fn selftest_governor_load() {
+    let interval = 100_000_000u64;
+    let clock = CpuClock {
+        min_hz: 600_000_000,
+        max_hz: 1_500_000_000,
+    };
+    let mut gov = Governor::new(clock);
+
+    // 4 cores at 20 ms each in 100 ms -> busiest core is 200 permille (not summed 800).
+    let mut prev = [100_000_000u64; crate::arch::MAX_CPUS];
+    let mut wanted = clock.max_hz;
+    for step in 1..=5u64 {
+        let curr = prev.map(|v| v + 20_000_000);
+        let load = busiest_core_load(&mut prev, curr, interval);
+        assert_eq!(load, 200, "step {step}: expected 200 permille, got {load}");
+        wanted = gov.update(load, Some(50_000));
+    }
+    assert_eq!(
+        wanted, clock.min_hz,
+        "five 20%-per-core intervals should let governor scale down to min_hz"
+    );
+
+    // 4 cores at 25 ms each -> 250 permille (not summed 1000).
+    let curr = prev.map(|v| v + 25_000_000);
+    assert_eq!(busiest_core_load(&mut prev, curr, interval), 250);
+
+    // Asymmetric load: one core at 80 ms, others idle -> 800 permille -> scales back to max_hz.
+    let mut asym = prev;
+    asym[2] += 80_000_000;
+    let load = busiest_core_load(&mut prev, asym, interval);
+    assert_eq!(load, 800);
+    assert_eq!(gov.update(load, Some(50_000)), clock.max_hz);
+
+    // Skewed loads across all 4 cores pick the single busiest core (core 1 = 60 ms -> 600).
+    let deltas = [10_000_000u64, 60_000_000, 5_000_000, 30_000_000];
+    let skewed = core::array::from_fn(|i| prev[i] + deltas[i]);
+    assert_eq!(busiest_core_load(&mut prev, skewed, interval), 600);
+
+    // Edge cases: counter regression saturates to 0, zero elapsed clamps to 1000, large u64 no overflow.
+    let regressed = prev.map(|v| v.saturating_sub(1_000));
+    assert_eq!(busiest_core_load(&mut prev, regressed, interval), 0);
+    let mut huge = [0u64; crate::arch::MAX_CPUS];
+    let huge_next = [u64::MAX / 2, 0, 0, 0];
+    assert_eq!(busiest_core_load(&mut huge, huge_next, u64::MAX / 2), 1000);
+    let mut zero_t = [0u64; crate::arch::MAX_CPUS];
+    assert_eq!(busiest_core_load(&mut zero_t, [10, 0, 0, 0], 0), 1000);
+
+    // Atomic sub-tick snapshot check: a remote spinning core's in-flight busy time must be
+    // visible within sub-tick (500 us < 4 ms TICK) windows and bounded by elapsed time.
+    {
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+        let started = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (st, sp) = (started.clone(), stop.clone());
+        let worker = sched::spawn("[gov-busy]", sched::Class::Fair, move || {
+            st.store(true, Ordering::Release);
+            while !sp.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        })
+        .expect("spawn gov-busy");
+        let wait_dl = now_ns() + 2_000_000_000;
+        while !started.load(Ordering::Acquire) && now_ns() < wait_dl {
+            sched::sleep_ns(1_000_000);
+        }
+        assert!(started.load(Ordering::Acquire), "gov-busy did not start");
+        let mut misses = 0usize;
+        for _ in 0..5 {
+            let (t0, b0) = sched::cpu_busy_snapshot();
+            crate::time::delay_ns(500_000);
+            let (t1, b1) = sched::cpu_busy_snapshot();
+            let dt = t1.saturating_sub(t0);
+            assert!(dt > 0, "snapshot clock did not advance");
+            let mut sum = 0u64;
+            for cpu in 0..crate::arch::MAX_CPUS {
+                assert!(
+                    b1[cpu] >= b0[cpu],
+                    "core {cpu} busy snapshot regressed: {} -> {}",
+                    b0[cpu],
+                    b1[cpu]
+                );
+                let delta = b1[cpu] - b0[cpu];
+                assert!(
+                    delta <= dt,
+                    "core {cpu} busy delta {delta} exceeded elapsed {dt}"
+                );
+                sum = sum.saturating_add(delta);
+            }
+            if sum <= dt {
+                misses += 1;
+            }
+        }
+        stop.store(true, Ordering::Release);
+        let join_dl = now_ns() + 5_000_000_000;
+        while !worker.is_dead() && now_ns() < join_dl {
+            sched::sleep_ns(1_000_000);
+        }
+        assert!(worker.is_dead(), "gov-busy thread did not exit");
+        assert_eq!(
+            misses, 0,
+            "remote spinning core missed in-flight busy accounting in {misses}/5 sub-tick samples"
+        );
+    }
+
+    // Live QEMU scheduler integration: 1 busy thread for 100 ms should report substantial
+    // single-core load (tolerant of core migration across 4 cores), followed by idle load
+    // substantially below busy load (allowing up to 3 windows against host jitter / background tasks).
+    let (t0, mut live) = sched::cpu_busy_snapshot();
+    let end = t0 + 100_000_000;
+    while now_ns() < end {
+        core::hint::spin_loop();
+    }
+    let (t1, snap1) = sched::cpu_busy_snapshot();
+    let busy_elapsed = t1.saturating_sub(t0).max(1);
+    let total_busy: u64 = live
+        .iter()
+        .zip(snap1.iter())
+        .map(|(&before, &after)| after.saturating_sub(before))
+        .sum();
+    let busy_load = busiest_core_load(&mut live, snap1, busy_elapsed);
+    assert!(
+        (250..=1000).contains(&busy_load) && total_busy >= busy_elapsed / 2,
+        "live single-core busy load out of range: busy_load={busy_load}, total_busy={total_busy}, elapsed={busy_elapsed}"
+    );
+    let mut prev_t = t1;
+    let mut min_idle = u32::MAX;
+    for _ in 0..3 {
+        sched::sleep_ns(100_000_000);
+        let (now, snap) = sched::cpu_busy_snapshot();
+        let idle_load = busiest_core_load(&mut live, snap, now.saturating_sub(prev_t));
+        prev_t = now;
+        min_idle = min_idle.min(idle_load);
+        if min_idle < 400 && min_idle < busy_load {
+            break;
+        }
+    }
+    assert!(
+        min_idle < 400 && min_idle < busy_load,
+        "live idle load unexpectedly high: min_idle={min_idle}, busy_load={busy_load}"
+    );
 }

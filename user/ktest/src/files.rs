@@ -5,6 +5,7 @@ use crate::{Check, check, ok};
 use fe_abi::fs::{POLLOUT, PollFd, SEEK_CUR, SEEK_SET, open};
 use fe_abi::input::{EV_KEY, EV_REL, EV_SYN, InputEvent, KEY_A, REL_X};
 use fe_abi::process::{PROT_READ, PROT_WRITE};
+use fe_abi::sys::FbInfo;
 use fe_abi::{Errno, nr};
 use fe_ulib::poll::AsFd;
 use fe_ulib::prelude::*;
@@ -573,4 +574,198 @@ pub fn shm_seeded_ids() -> Check {
     }
     drop(regions);
     Ok(())
+}
+
+/// Issue 10: writing 64 KiB of entropy to /dev/urandom succeeds and mixes cleanly.
+pub fn entropy_write() -> Check {
+    let mut f = ok!(fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/urandom"));
+    let payload = vec![0xA5u8; 64 * 1024];
+    ok!(f.write_all(&payload));
+    let mut a = [0u8; 64];
+    let mut b = [0u8; 64];
+    ok!(f.read_exact(&mut a));
+    ok!(f.read_exact(&mut b));
+    check!(a != [0u8; 64], "zero output after entropy write");
+    check!(a != b, "repeated output after entropy write");
+    Ok(())
+}
+
+/// Issue 11: FB_SETMODE must return EBUSY while any mapping (or partial mapping) exists,
+/// and succeed once all mappings are unmapped or owning processes exit.
+pub fn fb_mode_busy() -> Check {
+    let mut orig = FbInfo::default();
+    ok!(call(
+        nr::FB_INFO,
+        [&mut orig as *mut FbInfo as usize, 0, 0, 0, 0, 0]
+    ));
+    check!(
+        orig.width > 0 && orig.height > 0 && orig.size > 0,
+        "unexpected fb info: {orig:?}"
+    );
+    let alt_w = if orig.width == 1024 && orig.height == 768 {
+        800
+    } else {
+        1024
+    };
+    let alt_h = if alt_w == 800 { 600 } else { 768 };
+    let map_len = (orig.size as usize).next_multiple_of(4096);
+
+    let addr1 = ok!(call(nr::FB_MAP, [0; 6]));
+    check!(addr1 != 0, "FB_MAP returned 0");
+    // SAFETY: addr1 is a fresh writable framebuffer mapping of at least map_len bytes.
+    unsafe { (addr1 as *mut u32).write_volatile(0x0011_2233) };
+
+    let mut next = FbInfo::default();
+    let r_busy = call(
+        nr::FB_SETMODE,
+        [
+            alt_w as usize,
+            alt_h as usize,
+            &mut next as *mut FbInfo as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    check!(
+        r_busy == Err(Errno::EBUSY),
+        "FB_SETMODE while mapped returned {r_busy:?}, expected EBUSY"
+    );
+
+    // Partial unmap leaves remaining pages mapped: still EBUSY.
+    ok!(call(nr::MUNMAP, [addr1, 4096, 0, 0, 0, 0]));
+    let r_partial = call(
+        nr::FB_SETMODE,
+        [
+            alt_w as usize,
+            alt_h as usize,
+            &mut next as *mut FbInfo as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    check!(
+        r_partial == Err(Errno::EBUSY),
+        "FB_SETMODE after partial unmap returned {r_partial:?}, expected EBUSY"
+    );
+
+    // Second mapping while unmapping the rest of the first: still EBUSY.
+    let addr2 = ok!(call(nr::FB_MAP, [0; 6]));
+    ok!(call(nr::MUNMAP, [addr1 + 4096, map_len - 4096, 0, 0, 0, 0]));
+    let r_second = call(
+        nr::FB_SETMODE,
+        [
+            alt_w as usize,
+            alt_h as usize,
+            &mut next as *mut FbInfo as usize,
+            0,
+            0,
+            0,
+        ],
+    );
+    check!(
+        r_second == Err(Errno::EBUSY),
+        "FB_SETMODE with second mapping returned {r_second:?}, expected EBUSY"
+    );
+
+    // Unmapping the final mapping allows mode change.
+    ok!(call(nr::MUNMAP, [addr2, map_len, 0, 0, 0, 0]));
+
+    // Unwritable FbInfo output pointers must fail with EFAULT before changing the mode.
+    let r_null = call(nr::FB_SETMODE, [alt_w as usize, alt_h as usize, 0, 0, 0, 0]);
+    check!(
+        r_null == Err(Errno::EFAULT),
+        "FB_SETMODE with null out pointer returned {r_null:?}, expected EFAULT"
+    );
+    let ro_page = ok!(call(nr::MMAP, [4096, PROT_READ as usize, 0, 0, 0, 0]));
+    let r_ro = call(
+        nr::FB_SETMODE,
+        [alt_w as usize, alt_h as usize, ro_page, 0, 0, 0],
+    );
+    ok!(call(nr::MUNMAP, [ro_page, 4096, 0, 0, 0, 0]));
+    check!(
+        r_ro == Err(Errno::EFAULT),
+        "FB_SETMODE with read-only out pointer returned {r_ro:?}, expected EFAULT"
+    );
+    let straddle = ok!(call(
+        nr::MMAP,
+        [8192, (PROT_READ | PROT_WRITE) as usize, 0, 0, 0, 0]
+    ));
+    ok!(call(
+        nr::MPROTECT,
+        [straddle + 4096, 4096, PROT_READ as usize, 0, 0, 0]
+    ));
+    let r_straddle = call(
+        nr::FB_SETMODE,
+        [alt_w as usize, alt_h as usize, straddle + 4096 - 8, 0, 0, 0],
+    );
+    ok!(call(nr::MUNMAP, [straddle, 8192, 0, 0, 0, 0]));
+    check!(
+        r_straddle == Err(Errno::EFAULT),
+        "FB_SETMODE straddling into read-only page returned {r_straddle:?}, expected EFAULT"
+    );
+    let mut after_fault = FbInfo::default();
+    ok!(call(
+        nr::FB_INFO,
+        [&mut after_fault as *mut FbInfo as usize, 0, 0, 0, 0, 0]
+    ));
+    check!(
+        after_fault.width == orig.width && after_fault.height == orig.height,
+        "FB_SETMODE with unwritable out pointer mutated mode to {after_fault:?}"
+    );
+    ok!(call(
+        nr::FB_SETMODE,
+        [
+            alt_w as usize,
+            alt_h as usize,
+            &mut next as *mut FbInfo as usize,
+            0,
+            0,
+            0,
+        ]
+    ));
+    check!(
+        next.width == alt_w && next.height == alt_h,
+        "mode did not change: {next:?}"
+    );
+
+    // Child maps framebuffer and exits without unmapping; kernel must release mapping count.
+    let self_exe = fe_ulib::env::args().next().unwrap_or_default();
+    let status = ok!(Command::new(&self_exe).args(["child-fb-map"]).status());
+    check!(status.success(), "child-fb-map failed: {status:?}");
+
+    // Restore original mode (succeeds only if child's exit released its mapping count).
+    let mut restored = FbInfo::default();
+    ok!(call(
+        nr::FB_SETMODE,
+        [
+            orig.width as usize,
+            orig.height as usize,
+            &mut restored as *mut FbInfo as usize,
+            0,
+            0,
+            0,
+        ]
+    ));
+    check!(
+        restored.width == orig.width && restored.height == orig.height,
+        "mode restore mismatch: {restored:?}"
+    );
+    Ok(())
+}
+
+pub fn fb_map_child() -> i32 {
+    let addr = match call(nr::FB_MAP, [0; 6]) {
+        Ok(a) => a,
+        Err(_) => return 10,
+    };
+    if addr == 0 {
+        return 11;
+    }
+    // Exit without unmapping so AddressSpace::clear drops the guard.
+    0
 }

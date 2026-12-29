@@ -30,7 +30,7 @@ const CHANNEL_PROPERTY: u32 = 8;
 /// Peripherals 1.2.4, device tree "dma-ranges" of the soc node).
 pub(crate) const BUS_ALIAS: u32 = 0xC000_0000;
 /// Takes an address from the firmware back to a physical address.
-pub(crate) const BUS_MASK: u32 = 0x3FFF_FFFF;
+pub const BUS_MASK: u32 = 0x3FFF_FFFF;
 
 const BUFFER_BYTES: usize = 4096;
 /// The FIFO holds 8 words. More reads than this in one go means a broken device.

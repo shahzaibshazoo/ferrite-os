@@ -121,6 +121,37 @@ pub fn lock_stuck(address: usize) -> ! {
     panic!("spin lock at {address:x} is never released")
 }
 
+/// True if the calling core owns the active panic handler.
+pub fn is_current_cpu_panicking() -> bool {
+    let owner = PANICKING.load(Ordering::Acquire);
+    if owner == 0 {
+        return false;
+    }
+    let daif = irq_mask();
+    let mine = owner == cpu_id() + 1;
+    arch::irq_restore(daif);
+    mine
+}
+
+/// Selftest verifying panic lock bypass only triggers on the panicking core.
+pub(crate) fn selftest_panic_owner() {
+    let daif = irq_mask();
+    let me = cpu_id();
+    let other = (me + 1) % MAX_CPUS;
+    let before = is_current_cpu_panicking();
+    PANICKING.store(other + 1, Ordering::Release);
+    let on_other = is_current_cpu_panicking();
+    PANICKING.store(me + 1, Ordering::Release);
+    let on_me = is_current_cpu_panicking();
+    PANICKING.store(0, Ordering::Release);
+    let after = is_current_cpu_panicking();
+    arch::irq_restore(daif);
+    assert!(!before, "should not report panicking initially");
+    assert!(!on_other, "non-panicking core must not bypass TX lock");
+    assert!(on_me, "panicking core must report panicking");
+    assert!(!after, "should not report panicking after clear");
+}
+
 /// Changes the time between a panic and the restart.
 pub fn set_wait(seconds: u64) {
     SECONDS.store(seconds, Ordering::Relaxed);
