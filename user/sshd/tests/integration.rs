@@ -1429,3 +1429,203 @@ fn post_disconnect_drains_promptly_under_peer_flood() {
         start.elapsed()
     );
 }
+
+#[test]
+fn real_privilege_drop_logs_accepted_and_records_lastlog() {
+    if fe_ulib::process::getuid() != 0 || fe_ulib::process::getruid() != 0 {
+        eprintln!("skipping real_privilege_drop_logs_accepted_and_records_lastlog: requires uid 0");
+        return;
+    }
+
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = PathBuf::from(format!(
+        "/tmp/ferrite-sshd-privdrop-{}-{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    let root = dir.join("root");
+    let client_dir = dir.join("client");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&client_dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let db = Database::at(root.to_str().unwrap());
+    db.init().unwrap();
+
+    let mut nobody = NewUser::new("nobody");
+    nobody.uid = Some(65534);
+    nobody.shell = "/bin/sh";
+    nobody.create_home = true;
+    db.add_user(&nobody).unwrap();
+
+    let user_key_path = client_dir.join("id_ed25519");
+    let keygen = Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "nobody@ferrite-privdrop",
+            "-f",
+            user_key_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("ssh-keygen must be installed");
+    assert!(keygen.status.success());
+    let user_pub_line = fs::read_to_string(client_dir.join("id_ed25519.pub"))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let nobody_home = root.join("home/nobody");
+    let nobody_ssh = nobody_home.join(".ssh");
+    fs::create_dir_all(&nobody_ssh).unwrap();
+    fs::set_permissions(root.join("home"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&nobody_home, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&nobody_ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let auth_keys = nobody_ssh.join("authorized_keys");
+    fs::write(&auth_keys, format!("{user_pub_line}\n")).unwrap();
+    fs::set_permissions(&auth_keys, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Ensure root-only /var/log/auth.log and /var/log/lastlog exist as root-owned
+    // so an unprivileged post-setuid session worker cannot write them directly.
+    let var_log = root.join("var/log");
+    fs::create_dir_all(&var_log).unwrap();
+    fs::set_permissions(&var_log, fs::Permissions::from_mode(0o755)).unwrap();
+    let lastlog_dir = var_log.join("lastlog");
+    fs::create_dir_all(&lastlog_dir).unwrap();
+    fs::set_permissions(&lastlog_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let conf_path = dir.join("sshd.conf");
+    let host_key_path = root.join("etc/ssh/host_ed25519");
+    let port_file = dir.join("sshd.port");
+    let config_text = format!(
+        "listen_address = 127.0.0.1\n\
+         host_key = /etc/ssh/host_ed25519\n\
+         password_auth = no\n\
+         publickey_auth = yes\n\
+         sftp_server = {SFTP_BIN}\n"
+    );
+    fs::write(&conf_path, config_text).unwrap();
+
+    // Launch sshd WITHOUT --no-switch-user so real setuid(65534, 65534) runs.
+    let mut daemon = Command::new(SSHD_BIN)
+        .args([
+            "--config",
+            conf_path.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--port",
+            "0",
+            "--port-file",
+            port_file.to_str().unwrap(),
+            "--no-auth-delay",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn privileged sshd");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut port = 0u16;
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&port_file)
+            && let Ok(p) = text.trim().parse::<u16>()
+            && p > 0
+        {
+            port = p;
+            break;
+        }
+        if let Some(status) = daemon.try_wait().unwrap() {
+            let mut err = String::new();
+            if let Some(mut se) = daemon.stderr.take() {
+                let _ = se.read_to_string(&mut err);
+            }
+            panic!("privileged sshd exited early ({status}): {err}");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(port > 0, "privileged sshd did not bind port");
+
+    let host_key_text = fs::read_to_string(&host_key_path).expect("host key created");
+    let host_key = HostKey::from_openssh(&host_key_text).expect("valid host key");
+    let pub_wire = host_key.public().to_line("ferrite-privdrop");
+    let known_hosts_path = client_dir.join("known_hosts");
+    fs::write(
+        &known_hosts_path,
+        format!("[127.0.0.1]:{port} {pub_wire}\n"),
+    )
+    .unwrap();
+
+    let out = Command::new("ssh")
+        .args([
+            "-F",
+            "/dev/null",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            &format!("UserKnownHostsFile={}", known_hosts_path.display()),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "PasswordAuthentication=no",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-i",
+            user_key_path.to_str().unwrap(),
+            "-p",
+            &port.to_string(),
+            "nobody@127.0.0.1",
+            "id -u; id -g",
+        ])
+        .output()
+        .expect("ssh must be installed");
+
+    assert!(
+        out.status.success(),
+        "privileged-drop ssh failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let id_out = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        id_out.lines().collect::<Vec<_>>(),
+        vec!["65534", "65534"],
+        "session did not drop privileges to uid/gid 65534: {id_out:?}"
+    );
+
+    // Poll briefly for the master listener to flush Accepted + lastlog from auth_pipe.
+    let auth_log_path = root.join("var/log/auth.log");
+    let lastlog_file = root.join("var/log/lastlog/nobody");
+    let log_deadline = Instant::now() + Duration::from_secs(3);
+    let mut auth_log = String::new();
+    while Instant::now() < log_deadline {
+        auth_log = fs::read_to_string(&auth_log_path).unwrap_or_default();
+        if auth_log.contains("Accepted publickey for nobody") && lastlog_file.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    assert!(
+        auth_log.contains("Accepted publickey for nobody"),
+        "expected Accepted line in /var/log/auth.log after real privilege drop, got: {auth_log:?}"
+    );
+    assert!(
+        lastlog_file.exists(),
+        "expected /var/log/lastlog/nobody to be created by privileged master listener"
+    );
+    let last = db
+        .last_login("nobody")
+        .expect("last_login(nobody) should be populated");
+    assert_eq!(last.from, "127.0.0.1");
+
+    let _ = fs::remove_dir_all(&dir);
+}

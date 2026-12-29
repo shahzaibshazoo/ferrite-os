@@ -38,6 +38,82 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
 const REJECT_LOG_WINDOW: Duration = Duration::from_secs(10);
 /// Maximum individual refusal lines logged per `REJECT_LOG_WINDOW`.
 const REJECT_LOG_BURST: u32 = 5;
+/// Maximum byte length of a single auth-completion notification sent over `auth_pipe`.
+pub const MAX_AUTH_NOTIFY_BYTES: usize = 512;
+const MAX_AUTH_USER_BYTES: usize = 64;
+const MAX_AUTH_DETAIL_BYTES: usize = 384;
+
+/// Sanitized login record sent from a post-`setuid` session worker to the
+/// privileged master listener over `auth_pipe`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthNotification {
+    /// Authenticated username (empty only for legacy bare `A` markers).
+    pub username: String,
+    /// Single-line audit log detail (e.g. `Accepted publickey for ...`).
+    pub detail: String,
+}
+
+fn sanitize_auth_field(input: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_bytes));
+    for ch in input.chars() {
+        let clean = if ch == '\0' || ch == '\r' || ch == '\n' || ch == '\t' || ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if out.len() + clean.len_utf8() > max_bytes {
+            break;
+        }
+        out.push(clean);
+    }
+    out
+}
+
+/// Encode an authenticated login notification for transmission over `auth_pipe`.
+///
+/// The payload is bounded to [`MAX_AUTH_NOTIFY_BYTES`] (within POSIX `PIPE_BUF`)
+/// and contains no embedded NULs, tabs, or newlines inside its fields.
+pub fn encode_auth_notification(username: &str, detail: &str) -> Vec<u8> {
+    let user = sanitize_auth_field(username, MAX_AUTH_USER_BYTES);
+    let msg = sanitize_auth_field(detail, MAX_AUTH_DETAIL_BYTES);
+    let mut buf = Vec::with_capacity(4 + user.len() + msg.len());
+    buf.extend_from_slice(b"A\t");
+    buf.extend_from_slice(user.as_bytes());
+    buf.push(b'\t');
+    buf.extend_from_slice(msg.as_bytes());
+    buf.push(b'\n');
+    buf
+}
+
+/// Decode a completed auth notification read from `auth_pipe`.
+pub fn decode_auth_notification(raw: &[u8]) -> Option<AuthNotification> {
+    let no_nl = raw.strip_suffix(b"\n").unwrap_or(raw);
+    let trimmed = no_nl.strip_suffix(b"\r").unwrap_or(no_nl);
+    if trimmed == b"A" {
+        return Some(AuthNotification {
+            username: String::new(),
+            detail: String::new(),
+        });
+    }
+    let rest = trimmed.strip_prefix(b"A\t")?;
+    let text = core::str::from_utf8(rest).ok()?;
+    let (user_raw, detail_raw) = text.split_once('\t')?;
+    Some(AuthNotification {
+        username: sanitize_auth_field(user_raw, MAX_AUTH_USER_BYTES),
+        detail: sanitize_auth_field(detail_raw, MAX_AUTH_DETAIL_BYTES),
+    })
+}
+
+fn valid_notify_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_AUTH_USER_BYTES
+        && name != "root"
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7f || b == b' ')
+}
 
 /// Active connection table enforcing startup and concurrency limits.
 #[derive(Debug, Default)]
@@ -56,6 +132,8 @@ pub struct TrackedConnection {
     pub authenticated: bool,
     /// Read end of the child's auth-completion notification pipe.
     pub auth_pipe: Option<PipeReader>,
+    /// Buffered bytes read from `auth_pipe` until a full line or EOF arrives.
+    auth_buf: Vec<u8>,
 }
 
 /// Reason a new incoming connection was rejected by the listener.
@@ -114,6 +192,7 @@ impl ConnectionTracker {
             peer,
             authenticated: false,
             auth_pipe: Some(auth_pipe),
+            auth_buf: Vec::new(),
         });
     }
 
@@ -122,6 +201,7 @@ impl ConnectionTracker {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.pid == pid) {
             entry.authenticated = true;
             entry.auth_pipe = None;
+            entry.auth_buf.clear();
         }
     }
 
@@ -300,7 +380,7 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
     let mut reject_log = RejectLogLimiter::new(Instant::now(), REJECT_LOG_WINDOW, REJECT_LOG_BURST);
 
     loop {
-        reap_finished(&mut tracker);
+        reap_finished(&mut tracker, &db);
 
         while let Some(sig) = signal::take() {
             match sig {
@@ -308,7 +388,7 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
                     shutting_down = true;
                 }
                 signal::SIGCHLD => {
-                    reap_finished(&mut tracker);
+                    reap_finished(&mut tracker, &db);
                 }
                 _ => {}
             }
@@ -362,44 +442,19 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
 
         let pipe_start = usize::from(poll_listener);
         // Check auth-notification pipes first so newly authenticated sessions
-        // free their startup slot before we evaluate new accepts.
+        // free their startup slot and record privileged audit/lastlog entries
+        // before we evaluate new accepts.
         for (pfd, pid) in poll_fds[pipe_start..].iter().zip(pipe_pids.iter()) {
             if pfd.revents & (POLLIN | POLLHUP | POLLERR) == 0 {
                 continue;
             }
-            let mut authed = false;
-            let mut drop_pipe = false;
-            if let Some(entry) = tracker.entries_mut().iter_mut().find(|e| e.pid == *pid)
-                && let Some(ref mut pipe) = entry.auth_pipe
-            {
-                let mut byte = [0u8; 1];
-                match pipe.read(&mut byte) {
-                    Ok(1) if byte[0] == b'A' => {
-                        authed = true;
-                        drop_pipe = true;
-                    }
-                    Ok(0) => {
-                        drop_pipe = true;
-                    }
-                    Err(Errno::EAGAIN | Errno::EINTR) => {}
-                    _ => {
-                        drop_pipe = true;
-                    }
-                }
-            }
-            if authed {
-                tracker.mark_authenticated(*pid);
-            } else if drop_pipe
-                && let Some(entry) = tracker.entries_mut().iter_mut().find(|e| e.pid == *pid)
-            {
-                entry.auth_pipe = None;
-            }
+            poll_entry_auth_pipe(&mut tracker, *pid, &db);
         }
 
         if poll_listener && poll_fds[0].revents & POLLIN != 0 {
             let mut accepted_this_tick = 0usize;
             while accepted_this_tick < MAX_ACCEPTS_PER_TICK {
-                reap_finished(&mut tracker);
+                reap_finished(&mut tracker, &db);
                 let now = Instant::now();
                 if !should_poll_listener(&tracker, &cfg, accept_backoff_until, now) {
                     break;
@@ -521,7 +576,7 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while tracker.total() > 0 && Instant::now() < deadline {
-        reap_finished(&mut tracker);
+        reap_finished(&mut tracker, &db);
         if tracker.total() == 0 {
             break;
         }
@@ -555,8 +610,75 @@ pub fn resolve_root_path(root_dir: &str, p: &str) -> String {
     p.to_string()
 }
 
-fn reap_finished(tracker: &mut ConnectionTracker) {
+fn record_privileged_auth(db: &Database, peer: Ipv4Addr, note: &AuthNotification) {
+    if !note.detail.is_empty() {
+        let _ = db.log("sshd", &note.detail);
+    }
+    if valid_notify_username(&note.username) && db.user(&note.username).ok().flatten().is_some() {
+        let _ = db.record_login(&note.username, &peer.to_string());
+    }
+}
+
+fn poll_entry_auth_pipe(tracker: &mut ConnectionTracker, pid: u32, db: &Database) {
+    let mut completed: Option<(Ipv4Addr, AuthNotification)> = None;
+    let mut drop_pipe = false;
+
+    if let Some(entry) = tracker.entries_mut().iter_mut().find(|e| e.pid == pid)
+        && let Some(ref mut pipe) = entry.auth_pipe
+    {
+        let mut chunk = [0u8; 256];
+        loop {
+            let remaining = MAX_AUTH_NOTIFY_BYTES.saturating_sub(entry.auth_buf.len());
+            if remaining == 0 {
+                drop_pipe = true;
+                break;
+            }
+            let cap = remaining.min(chunk.len());
+            match pipe.read(&mut chunk[..cap]) {
+                Ok(0) => {
+                    drop_pipe = true;
+                    break;
+                }
+                Ok(n) => {
+                    entry.auth_buf.extend_from_slice(&chunk[..n]);
+                    if entry.auth_buf.contains(&b'\n') {
+                        drop_pipe = true;
+                        break;
+                    }
+                }
+                Err(Errno::EAGAIN | Errno::EINTR) => break,
+                Err(_) => {
+                    drop_pipe = true;
+                    break;
+                }
+            }
+        }
+        if drop_pipe {
+            let line = match entry.auth_buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => &entry.auth_buf[..=pos],
+                None => &entry.auth_buf[..],
+            };
+            if let Some(note) = decode_auth_notification(line) {
+                completed = Some((entry.peer, note));
+            }
+        }
+    }
+
+    if let Some((peer, note)) = completed {
+        tracker.mark_authenticated(pid);
+        record_privileged_auth(db, peer, &note);
+    } else if drop_pipe && let Some(entry) = tracker.entries_mut().iter_mut().find(|e| e.pid == pid)
+    {
+        entry.auth_pipe = None;
+        entry.auth_buf.clear();
+    }
+}
+
+fn reap_finished(tracker: &mut ConnectionTracker, db: &Database) {
     while let Ok(Some((pid, _))) = process::wait_any(WNOHANG) {
+        // Drain any final auth notification written just before a short-lived
+        // session exited so Accepted logs and lastlog records are never lost.
+        poll_entry_auth_pipe(tracker, pid, db);
         tracker.remove(pid);
     }
 }
@@ -564,6 +686,7 @@ fn reap_finished(tracker: &mut ConnectionTracker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fe_ulib::io::Write;
 
     #[test]
     fn tracker_enforces_startup_and_per_address_limits() {
@@ -673,5 +796,58 @@ mod tests {
         assert_eq!(d.flush_suppressed, Some(12));
         assert!(d.log_now);
         assert_eq!(limiter.flush_if_due(t1 + Duration::from_secs(11)), None);
+    }
+
+    #[test]
+    fn auth_notification_sanitizes_and_records_privileged_log_and_lastlog() {
+        let encoded = encode_auth_notification(
+            "alice",
+            "Accepted publickey for alice\ninjected\0line\tfrom 127.0.0.1",
+        );
+        assert!(encoded.len() <= MAX_AUTH_NOTIFY_BYTES);
+        assert!(!encoded[..encoded.len() - 1].contains(&b'\n'));
+        assert!(!encoded.contains(&0));
+
+        let decoded = decode_auth_notification(&encoded).expect("valid auth notification");
+        assert_eq!(decoded.username, "alice");
+        assert!(!decoded.detail.contains('\n'));
+        assert!(!decoded.detail.contains('\0'));
+        assert!(decoded.detail.starts_with("Accepted publickey for alice"));
+
+        // Verify poll_entry_auth_pipe marks authenticated, logs Accepted, and writes lastlog.
+        let root = format!("/tmp/ferrite-sshd-listener-authpipe-{}", process::id());
+        let _ = fe_ulib::fs::remove_dir_all(&root);
+        fe_ulib::fs::create_dir_all(&root).unwrap();
+        let db = Database::at(&root);
+        db.init().unwrap();
+        let mut alice = fe_users::NewUser::new("alice");
+        alice.create_home = true;
+        db.add_user(&alice).unwrap();
+
+        let (reader, mut writer) = io::pipe().unwrap();
+        let _ = poll::set_nonblocking(&reader, true);
+        let peer = Ipv4Addr::LOCALHOST;
+        let mut tracker = ConnectionTracker::new();
+        tracker.add(4242, peer, reader);
+
+        let wire = encode_auth_notification(
+            "alice",
+            "Accepted publickey for alice from 127.0.0.1 port 55555 ssh-ed25519 SHA256:test",
+        );
+        writer.write_all(&wire).unwrap();
+        drop(writer);
+
+        poll_entry_auth_pipe(&mut tracker, 4242, &db);
+        assert_eq!(tracker.unauthenticated_total(), 0);
+        let auth_log =
+            fe_ulib::fs::read_to_string(&path::join(&root, "var/log/auth.log")).unwrap_or_default();
+        assert!(
+            auth_log.contains("Accepted publickey for alice from 127.0.0.1"),
+            "missing Accepted entry in auth.log: {auth_log:?}"
+        );
+        let last = db.last_login("alice").expect("lastlog entry should exist");
+        assert_eq!(last.from, "127.0.0.1");
+
+        let _ = fe_ulib::fs::remove_dir_all(&root);
     }
 }

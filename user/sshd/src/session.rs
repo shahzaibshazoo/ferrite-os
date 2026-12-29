@@ -581,7 +581,8 @@ impl SessionRunner {
                 }
             }
 
-            // 8. Build poll set.
+            // 8. Clear expired forward-accept backoff and build poll set.
+            self.clear_expired_forward_backoff(Instant::now());
             let (mut poll_fds, targets) = self.build_poll_set();
             let timeout = self.compute_poll_timeout();
             match poll::poll(&mut poll_fds, Some(timeout)) {
@@ -681,9 +682,19 @@ impl SessionRunner {
         0
     }
 
-    fn compute_poll_timeout(&self) -> Duration {
+    fn clear_expired_forward_backoff(&mut self, now: Instant) {
+        if self
+            .forward_accept_backoff_until
+            .is_some_and(|until| now >= until)
+        {
+            self.forward_accept_backoff_until = None;
+        }
+    }
+
+    fn compute_poll_timeout(&mut self) -> Duration {
         let mut ms: u64 = 100;
         let now = Instant::now();
+        self.clear_expired_forward_backoff(now);
         if let Some(delay) = &self.pending_delay {
             if delay.until <= now {
                 return Duration::from_millis(1);
@@ -700,9 +711,6 @@ impl SessionRunner {
             ms = ms.min(rem.max(1));
         }
         if let Some(until) = self.forward_accept_backoff_until {
-            if until <= now {
-                return Duration::from_millis(1);
-            }
             let rem = until.duration_since(now).as_millis() as u64;
             ms = ms.min(rem.max(1));
         }
@@ -855,13 +863,18 @@ impl SessionRunner {
                                 self.server.disconnect("Internal session error");
                                 return;
                             }
-                            let _ = self.db.log("sshd", &detail);
-                            let _ = self
-                                .db
-                                .record_login(&user.name, &self.peer.ip().to_string());
-                            // Notify parent listener that this connection is now authenticated.
+                            // Report successful post-setuid authentication to the privileged
+                            // master listener so root writes /var/log/auth.log and lastlog.
                             if let Some(mut pipe) = self.auth_pipe.take() {
-                                let _ = pipe.write_all(b"A");
+                                let msg =
+                                    crate::listener::encode_auth_notification(&user.name, &detail);
+                                let _ = pipe.write_all(&msg);
+                            } else {
+                                // Standalone test fallback when no master listener pipe exists.
+                                let _ = self.db.log("sshd", &detail);
+                                let _ = self
+                                    .db
+                                    .record_login(&user.name, &self.peer.ip().to_string());
                             }
                             self.authed_user = Some(user);
                         }
@@ -1988,5 +2001,33 @@ mod tests {
         ];
         let res = connect_addrs_timeout(&addrs, 1, Duration::from_millis(0));
         assert_eq!(res.unwrap_err(), Errno::ETIMEDOUT);
+    }
+
+    #[test]
+    fn forward_accept_backoff_clears_on_expiry_and_restores_poll_timeout() {
+        let root = format!("/tmp/ferrite-sshd-sess-backoff-{}", process::id());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut runner = dummy_runner(&root, true);
+
+        // Active future backoff shortens the poll timeout below 100 ms.
+        runner.forward_accept_backoff_until = Some(Instant::now() + Duration::from_millis(25));
+        let active_timeout = runner.compute_poll_timeout();
+        assert!(
+            active_timeout <= Duration::from_millis(25),
+            "expected shortened timeout while backoff active, got {active_timeout:?}"
+        );
+        assert!(runner.forward_accept_backoff_until.is_some());
+
+        // Once the deadline passes, backoff must clear and timeout must return to 100 ms.
+        thread::sleep(Duration::from_millis(35));
+        let expired_timeout = runner.compute_poll_timeout();
+        assert_eq!(expired_timeout, Duration::from_millis(100));
+        assert!(
+            runner.forward_accept_backoff_until.is_none(),
+            "expired forward_accept_backoff_until must be cleared"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

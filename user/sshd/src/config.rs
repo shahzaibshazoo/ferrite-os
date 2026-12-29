@@ -764,12 +764,12 @@ sftp_server = /bin/sftp-server
             "empty --sftp-server must fail validate()"
         );
         let bad_nul = SshdConfig {
-            host_key: String::from("/etc/ssh/ key"),
+            host_key: String::from("/etc/ssh/\0key"),
             ..Default::default()
         };
         assert!(bad_nul.validate().is_err());
         let bad_sftp_nul = SshdConfig {
-            sftp_server: String::from("/bin/sftp "),
+            sftp_server: String::from("/bin/sftp\0"),
             ..Default::default()
         };
         assert!(bad_sftp_nul.validate().is_err());
