@@ -1,9 +1,9 @@
-//! Remote desktop server
-#![cfg_attr(target_os = "none", no_std, no_main)]
-#[cfg(target_os = "none")]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {}
+//! Remote desktop server daemon binary (`remoted`).
+#![no_std]
+#![cfg_attr(not(test), no_main)]
+
+fe_ulib::entry!(main);
+
+fn main() -> i32 {
+    remoted::run_cli()
 }
-#[cfg(not(target_os = "none"))]
-fn main() {}
