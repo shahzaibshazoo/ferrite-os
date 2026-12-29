@@ -444,6 +444,8 @@ fn estimate_text_bounds(
 
         let vis_lines = match wrap_width {
             Some(mw) if mw > 0.0 && mw.is_finite() => {
+                let eff_mw = mw.max(char_w);
+                let max_chars = hard_line.chars().count().max(1);
                 let mut lines = 1usize;
                 let mut cur_w = 0.0_f32;
                 let mut word_w = 0.0_f32;
@@ -451,14 +453,14 @@ fn estimate_text_bounds(
                     if ww <= 0.0 {
                         return;
                     }
-                    if *cur > 0.0 && *cur + ww > mw {
-                        *cnt += 1;
+                    if *cur > 0.0 && *cur + ww > eff_mw {
+                        *cnt = cnt.saturating_add(1);
                         *cur = 0.0;
                     }
-                    if ww > mw {
-                        let spans = (ceil_f32(ww / mw) as usize).max(1);
-                        *cnt += spans - 1;
-                        *cur = (ww - (spans - 1) as f32 * mw).max(0.0);
+                    if ww > eff_mw {
+                        let spans = (ceil_f32(ww / eff_mw) as usize).clamp(1, max_chars);
+                        *cnt = cnt.saturating_add(spans - 1);
+                        *cur = (ww - (spans - 1) as f32 * eff_mw).max(0.0);
                     } else {
                         *cur += ww;
                     }
@@ -473,19 +475,28 @@ fn estimate_text_bounds(
                     }
                 }
                 flush_word(word_w, &mut cur_w, &mut lines);
-                if lines > 1 { lines + 1 } else { 1 }
+                if lines > 1 {
+                    lines.saturating_add(1)
+                } else {
+                    1
+                }
             }
             Some(_) => hard_line.chars().count().max(1),
             None => 1,
         };
-        total_lines += vis_lines;
+        total_lines = total_lines.saturating_add(vis_lines);
     }
 
     let total_lines = total_lines.max(1);
     let est_w = match max_width {
-        Some(mw) if wrap == Wrap::Word || ellipsis != Ellipsis::None => mw.max(size * 1.5),
-        Some(mw) => mw.max(max_line_w),
-        None => max_line_w,
+        Some(mw)
+            if mw.is_finite() && mw > 0.0 && (wrap == Wrap::Word || ellipsis != Ellipsis::None) =>
+        {
+            mw.max(size * 1.5)
+        }
+        Some(mw) if mw.is_finite() && mw > 0.0 => mw.max(max_line_w),
+        _ if wrap == Wrap::Word || ellipsis != Ellipsis::None => max_line_w.max(size * 1.5),
+        _ => max_line_w,
     };
     let est_h = (total_lines as f32 * size * 1.65).max(size * 2.0);
     RectF::new(pos.x - 2.0, pos.y - 2.0, est_w + 4.0, est_h + 4.0)

@@ -71,14 +71,14 @@ All layout coordinates are in logical pixels. Spacing, radii, and control sizes 
 
 ### Rows, columns, and alignment
 
-Use `ui.row` and `ui.column` for standard spacing from the active theme. Use `ui.row_with` and `ui.column_with` with a `StackLayout` to customize gap, `Edges` padding, `MainAlign` (`Start`, `Center`, `End`, `SpaceBetween`), and `CrossAlign` (`Start`, `Center`, `End`, `Stretch`).
+Use `ui.row` and `ui.column` for standard spacing from the active theme. Use `ui.row_with` and `ui.column_with` with a `StackLayout` to customize gap, `Edges` padding, `MainAlign` (`Start`, `Center`, `End`, `SpaceBetween`, `SpaceAround`), and `CrossAlign` (`Start`, `Center`, `End`, `Stretch`).
 
 ```rust,no_run
 use fe_ui::{CrossAlign, Edges, MainAlign, StackLayout, Ui};
 
 fn toolbar(ui: &mut Ui<'_>) {
     let layout = StackLayout::row(ui.metrics().space_2)
-        .padding(Edges::symmetric(12.0, 8.0))
+        .padding(Edges::xy(12.0, 8.0))
         .main_align(MainAlign::SpaceBetween)
         .cross_align(CrossAlign::Center);
     ui.row_with(layout, |ui| {

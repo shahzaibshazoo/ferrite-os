@@ -491,6 +491,9 @@ impl ScrollPhysics {
             self.velocity = Vec2::ZERO;
             return;
         }
+        if !delta.x.is_finite() || !delta.y.is_finite() {
+            return;
+        }
         let boost = delta.scale(4.5);
         // If reversing direction on an axis, replace rather than fight old momentum.
         let vx = if boost.x != 0.0 && self.velocity.x * boost.x < 0.0 {
@@ -702,6 +705,7 @@ pub struct LayoutCursor {
     min_child_cross: f32,
     max_child_cross: f32,
     item_count: usize,
+    panel_count: usize,
     expected_columns: usize,
     seen_columns: usize,
 }
@@ -728,6 +732,7 @@ impl LayoutCursor {
             min_child_cross: f32::INFINITY,
             max_child_cross: 0.0,
             item_count: 0,
+            panel_count: 0,
             expected_columns: 0,
             seen_columns: 0,
         }
@@ -813,6 +818,10 @@ impl LayoutCursor {
 
     pub(crate) fn item_count(&self) -> usize {
         self.item_count
+    }
+
+    pub(crate) fn panel_count(&self) -> usize {
+        self.panel_count
     }
 
     pub(crate) fn items_main_sum(&self) -> f32 {
@@ -964,11 +973,16 @@ impl LayoutCursor {
 
     /// Inserts extra spacing along the primary axis.
     pub fn add_space(&mut self, amount: f32) {
-        let px = amount.max(0.0);
+        let px = if amount.is_finite() {
+            amount.max(0.0)
+        } else {
+            0.0
+        };
         match self.direction {
             Direction::Vertical => self.cursor_y += px,
             Direction::Horizontal => self.cursor_x += px,
         }
+        self.items_main_sum += px;
     }
 
     /// Splits a docked panel off the remaining available rectangle and shrinks this cursor.
@@ -987,6 +1001,7 @@ impl LayoutCursor {
         self.cursor_x = rest.x;
         self.cursor_y = rest.y;
         self.item_count = 0;
+        self.panel_count += 1;
         panel
     }
 

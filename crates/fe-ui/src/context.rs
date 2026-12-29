@@ -817,7 +817,9 @@ impl<'a> Ui<'a> {
             cursor = cursor.with_cross_hint(prev_mem.cross_extent);
         }
         self.layout_stack.push(cursor);
+        self.id_stack.push(row_id);
         f(self);
+        self.id_stack.pop();
         let finished = self
             .layout_stack
             .pop()
@@ -888,7 +890,9 @@ impl<'a> Ui<'a> {
                     cursor = cursor.with_main_hint(prev_mem.items_main_sum, prev_mem.item_count);
                 }
                 self.layout_stack.push(cursor);
+                self.id_stack.push(col_id);
                 f(self);
+                self.id_stack.pop();
                 let finished = self
                     .layout_stack
                     .pop()
@@ -923,8 +927,11 @@ impl<'a> Ui<'a> {
                 } else {
                     avail.w
                 };
+                let col_id = self.make_id(("col_layout", slot_idx));
                 let col_box = RectF::new(avail.x, avail.y, col_avail_w, avail.h);
+                self.id_stack.push(col_id);
                 let content = self.run_sub_layout(col_box, layout, f);
+                self.id_stack.pop();
                 let content_w = content.w + layout.padding.horizontal();
                 let total_h = content.h + layout.padding.vertical();
                 let alloc_w = if expected_cols > 1 {
@@ -1062,10 +1069,13 @@ impl<'a> Ui<'a> {
 
     /// Splits a docked panel (`Left`, `Right`, `Top`, `Bottom`, `Center`) from the current container.
     pub fn panel(&mut self, side: PanelSide, extent: f32, f: impl FnOnce(&mut Ui<'_>)) -> RectF {
+        let panel_idx = self.current_cursor().panel_count();
         let panel_rect = self.current_cursor_mut().take_panel(side, extent);
         let layout = StackLayout::column(self.theme().metrics.space_2)
             .padding(Edges::all(self.theme().metrics.space_2));
-        self.run_sub_layout(panel_rect, layout, f);
+        self.push_id(("panel", side, panel_idx), |ui| {
+            ui.run_sub_layout(panel_rect, layout, f);
+        });
         panel_rect
     }
 
@@ -1112,7 +1122,8 @@ impl<'a> Ui<'a> {
 
         let bar_interaction = self.update_scroll_controls(id, rect, &mut scroll, options);
 
-        let content_w = options.content_width.unwrap_or(if options.horizontal {
+        let explicit_content_w = options.content_width.filter(|&w| w.is_finite() && w >= 0.0);
+        let content_w = explicit_content_w.unwrap_or(if options.horizontal {
             10_000_000.0
         } else {
             rect.w
@@ -1136,8 +1147,7 @@ impl<'a> Ui<'a> {
             self.with_clip_rect(hit_clip, |ui| ui.run_sub_layout(content_rect, layout, f));
 
         let measured = Size::new(
-            (content_size.w + options.padding.horizontal())
-                .max(options.content_width.unwrap_or(0.0)),
+            (content_size.w + options.padding.horizontal()).max(explicit_content_w.unwrap_or(0.0)),
             content_size.h + options.padding.vertical(),
         );
         scroll.content_size = measured;
@@ -1220,10 +1230,14 @@ impl<'a> Ui<'a> {
             *self.state.get_or_insert_with(id, SplitState::default) = split;
         }
         let col = StackLayout::column(self.theme().metrics.space_2);
-        self.run_sub_layout(r1, col, first);
+        self.push_id(("split_pane", id, 0u8), |ui| {
+            ui.run_sub_layout(r1, col, first);
+        });
         let line_color = self.colors().line;
         self.painter().fill_rect(handle, line_color);
-        self.run_sub_layout(r2, col, second);
+        self.push_id(("split_pane", id, 1u8), |ui| {
+            ui.run_sub_layout(r2, col, second);
+        });
     }
 
     /// Renders only the visible subset of a potentially huge list (`item_count` rows),
@@ -1236,26 +1250,31 @@ impl<'a> Ui<'a> {
         viewport_height: f32,
         mut draw_row: impl FnMut(&mut Ui<'_>, usize, RectF),
     ) -> VirtualListRange {
+        let row_h = if item_height.is_finite() && item_height > 0.0 {
+            item_height
+        } else {
+            0.0
+        };
         let avail = self.available_rect();
         let rect = self.allocate(Size::new(avail.w, viewport_height));
         let mut scroll = *self.state.get_or_insert_with(id, ScrollState::default);
         scroll.viewport_size = Size::new(rect.w, rect.h);
-        scroll.content_size = Size::new(rect.w, item_count as f32 * item_height.max(1.0));
+        scroll.content_size = Size::new(rect.w, item_count as f32 * row_h);
         scroll.clamp();
 
         let options = ScrollOptions::vertical();
         let bar_interaction = self.update_scroll_controls(id, rect, &mut scroll, options);
         scroll.clamp();
 
-        let range = VirtualListRange::compute(item_count, item_height, scroll.offset.y, rect.h, 1);
+        let range = VirtualListRange::compute(item_count, row_h, scroll.offset.y, rect.h, 1);
         let hit_clip = bar_interaction.content_hit_clip(rect);
 
         self.paint.push(crate::paint::PaintCmd::PushClip { rect });
         let row_layout = StackLayout::column(0.0);
         self.with_clip_rect(hit_clip, |ui| {
             for idx in range.first_index..range.end_index {
-                let y = rect.y + idx as f32 * item_height - scroll.offset.y;
-                let row_rect = RectF::new(rect.x, y, rect.w, item_height);
+                let y = rect.y + idx as f32 * row_h - scroll.offset.y;
+                let row_rect = RectF::new(rect.x, y, rect.w, row_h);
                 ui.push_id(idx, |ui| {
                     ui.with_rect(row_rect, row_layout, |ui| draw_row(ui, idx, row_rect));
                 });
@@ -1273,7 +1292,7 @@ impl<'a> Ui<'a> {
     /// Evaluates pointer hover, click, drag, and keyboard activation for a widget region.
     pub fn interact(&mut self, id: Id, rect: RectF, focusable: bool) -> Response {
         let mut resp = Response::new(id, rect);
-        if !self.style.enabled {
+        if !self.style.enabled || self.modal_blocks_background() {
             return resp;
         }
         if focusable {
@@ -1353,7 +1372,7 @@ impl<'a> Ui<'a> {
             label: label.into(),
             rect,
             enabled: self.style.enabled,
-            focused: self.state.is_focused(id),
+            focused: !self.modal_blocks_background() && self.state.is_focused(id),
         });
     }
 
@@ -1407,7 +1426,7 @@ impl<'a> Ui<'a> {
         count: usize,
         page_size: usize,
     ) -> bool {
-        if count == 0 || !self.state.is_focused(id) {
+        if count == 0 || self.modal_blocks_background() || !self.state.is_focused(id) {
             return false;
         }
         let max_idx = count - 1;
@@ -1618,7 +1637,7 @@ impl<'a> Ui<'a> {
         let popup_id = spec.id;
         self.overlay_depth += 1;
         let out = self.push_id(popup_id, |ui| {
-            ui.with_clip_rect(rect, |ui| {
+            ui.with_overlay_clip_rect(rect, |ui| {
                 ui.layout_stack.push(LayoutCursor::new(inner, layout));
                 let result = content(ui);
                 ui.layout_stack.pop();
@@ -1655,6 +1674,9 @@ impl<'a> Ui<'a> {
         let rect = RectF::new(x, y, w, h);
 
         if spec.modal {
+            if !self.state.prev_modal_active() {
+                self.state.clear_focus();
+            }
             self.state.clear_tab_order();
         }
 
@@ -1701,7 +1723,7 @@ impl<'a> Ui<'a> {
         let dialog_id = spec.id;
         self.overlay_depth += 1;
         let out = self.push_id(dialog_id, |ui| {
-            ui.with_clip_rect(rect, |ui| {
+            ui.with_overlay_clip_rect(rect, |ui| {
                 ui.layout_stack.push(LayoutCursor::new(body, layout));
                 let result = content(ui);
                 ui.layout_stack.pop();
@@ -1885,7 +1907,7 @@ impl<'a> Ui<'a> {
             }
         }
 
-        if options.keyboard_scroll && self.state.is_focused(id) {
+        if options.keyboard_scroll && !self.modal_blocks_background() && self.state.is_focused(id) {
             let prev = scroll.offset;
             let page_y = (rect.h * 0.85).max(32.0);
             if options.vertical {
@@ -1988,6 +2010,19 @@ impl<'a> Ui<'a> {
             };
             p.fill_round_rect(thumb, radius, thumb_color);
         }
+    }
+
+    fn modal_blocks_background(&self) -> bool {
+        self.overlay_depth == 0 && self.state.prev_modal_active()
+    }
+
+    fn with_overlay_clip_rect<R>(&mut self, rect: RectF, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+        let win_rect = RectF::new(0.0, 0.0, self.window_size.w, self.window_size.h);
+        let clamped = intersect_rectf(win_rect, rect);
+        self.clip_stack.push(clamped);
+        let out = f(self);
+        self.clip_stack.pop();
+        out
     }
 
     fn pointer_in_rect(&self, rect: RectF) -> bool {

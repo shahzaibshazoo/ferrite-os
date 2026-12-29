@@ -430,3 +430,292 @@ fn virtual_list_hundred_thousand_rows_and_navigate_list() {
     assert_eq!(phys.velocity.y, 0.0);
     let _ = Direction::Vertical;
 }
+
+#[test]
+fn nested_rows_sibling_panels_and_split_pane_settle_without_repaint_loop() {
+    use fe_ui::PanelSide;
+
+    #[derive(Default)]
+    struct ComplexLayoutApp {
+        left_row_items: Vec<RectF>,
+        center_outer_items: Vec<RectF>,
+        center_nested_items: Vec<RectF>,
+        split_left_items: Vec<RectF>,
+        split_right_items: Vec<RectF>,
+    }
+
+    impl App for ComplexLayoutApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            self.left_row_items.clear();
+            self.center_outer_items.clear();
+            self.center_nested_items.clear();
+            self.split_left_items.clear();
+            self.split_right_items.clear();
+
+            ui.panel(PanelSide::Left, 200.0, |ui| {
+                ui.row_with(
+                    StackLayout::row(6.0)
+                        .main_align(MainAlign::SpaceBetween)
+                        .cross_align(CrossAlign::Center),
+                    |ui| {
+                        self.left_row_items.push(ui.allocate(Size::new(40.0, 20.0)));
+                        self.left_row_items.push(ui.allocate(Size::new(50.0, 32.0)));
+                    },
+                );
+            });
+
+            ui.panel(PanelSide::Center, 0.0, |ui| {
+                ui.row_with(
+                    StackLayout::row(8.0)
+                        .main_align(MainAlign::SpaceBetween)
+                        .cross_align(CrossAlign::Center),
+                    |ui| {
+                        self.center_outer_items
+                            .push(ui.allocate(Size::new(60.0, 24.0)));
+                        let nested_rect = ui.row_with(
+                            StackLayout::row(4.0)
+                                .main_align(MainAlign::End)
+                                .cross_align(CrossAlign::Center),
+                            |ui| {
+                                self.center_nested_items
+                                    .push(ui.allocate(Size::new(30.0, 18.0)));
+                                self.center_nested_items
+                                    .push(ui.allocate(Size::new(45.0, 30.0)));
+                            },
+                        );
+                        self.center_outer_items.push(nested_rect);
+                    },
+                );
+
+                let split_id = ui.make_id("nested_split");
+                ui.split_pane(
+                    split_id,
+                    Direction::Horizontal,
+                    0.45,
+                    |ui| {
+                        ui.row_with(
+                            StackLayout::row(6.0).main_align(MainAlign::SpaceBetween),
+                            |ui| {
+                                self.split_left_items
+                                    .push(ui.allocate(Size::new(30.0, 22.0)));
+                                self.split_left_items
+                                    .push(ui.allocate(Size::new(35.0, 22.0)));
+                            },
+                        );
+                    },
+                    |ui| {
+                        ui.row_with(
+                            StackLayout::row(6.0).main_align(MainAlign::SpaceBetween),
+                            |ui| {
+                                self.split_right_items
+                                    .push(ui.allocate(Size::new(55.0, 26.0)));
+                                self.split_right_items
+                                    .push(ui.allocate(Size::new(45.0, 26.0)));
+                            },
+                        );
+                    },
+                );
+            });
+        }
+    }
+
+    let cfg = TestConfig::new(640.0, 360.0).fonts(plex_fonts());
+    let mut app = TestApp::new(ComplexLayoutApp::default(), cfg).expect("app builds");
+    let drained = app.drain_repaints(10);
+    assert!(
+        drained < 10,
+        "layout must converge without an infinite 0 ms repaint loop (drained {drained})"
+    );
+    assert_eq!(
+        app.repaint_after(),
+        None,
+        "settled layout should not schedule another repaint"
+    );
+
+    let left_before = app.app().left_row_items.clone();
+    let outer_before = app.app().center_outer_items.clone();
+    let nested_before = app.app().center_nested_items.clone();
+    let split_l_before = app.app().split_left_items.clone();
+    let split_r_before = app.app().split_right_items.clone();
+
+    // Stepping again must keep every container stable with zero spurious repaints.
+    app.step();
+    assert_eq!(app.repaint_after(), None);
+    assert_eq!(app.app().left_row_items, left_before);
+    assert_eq!(app.app().center_outer_items, outer_before);
+    assert_eq!(app.app().center_nested_items, nested_before);
+    assert_eq!(app.app().split_left_items, split_l_before);
+    assert_eq!(app.app().split_right_items, split_r_before);
+
+    // Sibling panels should align independently within their own widths.
+    assert!(left_before[1].right() < 220.0);
+    assert!(split_l_before[1].x > split_l_before[0].right() + 6.0);
+    assert!(split_r_before[1].x > split_r_before[0].right() + 6.0);
+    assert!(split_r_before[0].x > split_l_before[1].right());
+}
+
+#[test]
+fn virtual_list_sanitizes_non_positive_nan_and_fractional_item_height() {
+    struct VListHeightApp {
+        item_height: f32,
+        drawn: Vec<(usize, RectF)>,
+        scroll: Option<ScrollState>,
+        range_len: usize,
+        total_height: f32,
+    }
+
+    impl App for VListHeightApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            self.drawn.clear();
+            let id = ui.make_id("vl_height_case");
+            let range = ui.virtual_list(id, 100, self.item_height, 40.0, |_ui, idx, rect| {
+                self.drawn.push((idx, rect));
+            });
+            self.range_len = range.end_index.saturating_sub(range.first_index);
+            self.total_height = range.total_height;
+            self.scroll = ui.scroll_state(id);
+        }
+    }
+
+    for &bad_h in &[0.0_f32, -12.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let cfg = TestConfig::new(280.0, 120.0).fonts(plex_fonts());
+        let app = TestApp::new(
+            VListHeightApp {
+                item_height: bad_h,
+                drawn: Vec::new(),
+                scroll: None,
+                range_len: 0,
+                total_height: -1.0,
+            },
+            cfg,
+        )
+        .expect("app builds");
+        assert_eq!(
+            app.app().range_len,
+            0,
+            "bad height {bad_h} should yield empty range"
+        );
+        assert!(app.app().drawn.is_empty());
+        assert_eq!(app.app().total_height, 0.0);
+        let scroll = app.app().scroll.expect("scroll state persisted");
+        assert_eq!(scroll.content_size.h, 0.0);
+        assert_eq!(scroll.max_offset().y, 0.0);
+    }
+
+    // Fractional positive item_height (0.5) must be used consistently everywhere.
+    let cfg = TestConfig::new(280.0, 120.0).fonts(plex_fonts());
+    let app = TestApp::new(
+        VListHeightApp {
+            item_height: 0.5,
+            drawn: Vec::new(),
+            scroll: None,
+            range_len: 0,
+            total_height: 0.0,
+        },
+        cfg,
+    )
+    .expect("app builds");
+    let scroll = app.app().scroll.expect("scroll state persisted");
+    assert!(
+        (scroll.content_size.h - 50.0).abs() < 1e-3,
+        "100 rows * 0.5 height should produce 50.0 content_size.h, got {}",
+        scroll.content_size.h
+    );
+    assert!((app.app().total_height - 50.0).abs() < 1e-3);
+    assert!(!app.app().drawn.is_empty());
+    let base_y = app.app().drawn[0].1.y;
+    for &(idx, rect) in &app.app().drawn {
+        assert!((rect.h - 0.5).abs() < 1e-5);
+        assert!((rect.y - (base_y + idx as f32 * 0.5)).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn scroll_physics_non_finite_impulse_invalid_content_width_and_space_alignment() {
+    // ScrollPhysics::impulse ignores non-finite deltas instead of poisoning velocity.
+    let mut phys = ScrollPhysics::new();
+    phys.impulse(Vec2::new(10.0, 20.0), false);
+    let saved = phys.velocity;
+    phys.impulse(Vec2::new(f32::NAN, 10.0), false);
+    assert_eq!(phys.velocity, saved);
+    phys.impulse(Vec2::new(10.0, f32::INFINITY), false);
+    assert_eq!(phys.velocity, saved);
+    phys.impulse(Vec2::new(f32::NEG_INFINITY, 0.0), false);
+    assert_eq!(phys.velocity, saved);
+    assert!(phys.velocity.x.is_finite() && phys.velocity.y.is_finite());
+
+    // scroll_area_with filters non-finite and negative content_width, and add_space enters items_main_sum.
+    #[derive(Default)]
+    struct EdgeCasesApp {
+        scrolls: Vec<ScrollState>,
+        row_rect: RectF,
+        end_items: Vec<RectF>,
+        center_items: Vec<RectF>,
+    }
+
+    impl App for EdgeCasesApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            self.scrolls.clear();
+            self.end_items.clear();
+            self.center_items.clear();
+
+            for (i, &cw) in [f32::NAN, f32::INFINITY, -80.0_f32].iter().enumerate() {
+                let id = ui.make_id(("bad_cw", i));
+                let st = ui.scroll_area_with(
+                    id,
+                    Size::new(180.0, 40.0),
+                    ScrollOptions::both().content_width(cw).kinetic(false),
+                    |ui| {
+                        ui.allocate(Size::new(100.0, 20.0));
+                    },
+                );
+                self.scrolls.push(st);
+            }
+
+            self.row_rect = ui.row_with(StackLayout::row(8.0).main_align(MainAlign::End), |ui| {
+                self.end_items.push(ui.allocate(Size::new(40.0, 20.0)));
+                ui.space(24.0);
+                self.end_items.push(ui.allocate(Size::new(50.0, 20.0)));
+            });
+
+            ui.row_with(StackLayout::row(8.0).main_align(MainAlign::Center), |ui| {
+                self.center_items.push(ui.allocate(Size::new(40.0, 20.0)));
+                ui.space(24.0);
+                self.center_items.push(ui.allocate(Size::new(40.0, 20.0)));
+            });
+        }
+    }
+
+    let cfg = TestConfig::new(360.0, 280.0).fonts(plex_fonts());
+    let mut app = TestApp::new(EdgeCasesApp::default(), cfg).expect("app builds");
+    let drained = app.drain_repaints(6);
+    assert!(drained < 6, "alignment with space should settle cleanly");
+    assert_eq!(app.repaint_after(), None);
+
+    for st in &app.app().scrolls {
+        assert!(st.content_size.w.is_finite() && st.content_size.w >= 0.0);
+        assert!((st.content_size.w - 100.0).abs() < 1.0);
+    }
+
+    let row = app.app().row_rect;
+    let end_items = &app.app().end_items;
+    assert!(
+        (end_items[1].right() - row.right()).abs() < 1.0,
+        "MainAlign::End with space(24) should flush last item to right edge: item={:?} row={:?}",
+        end_items[1],
+        row
+    );
+    assert!(
+        (end_items[1].x - (end_items[0].right() + 24.0 + 8.0)).abs() < 1.0,
+        "space(24) + gap(8) should separate items: {:?}",
+        end_items
+    );
+
+    let center_items = &app.app().center_items;
+    let left_margin = center_items[0].x - row.x;
+    let right_margin = row.right() - center_items[1].right();
+    assert!(
+        (left_margin - right_margin).abs() < 1.0,
+        "MainAlign::Center with space(24) should balance left ({left_margin}) and right ({right_margin}) margins"
+    );
+}

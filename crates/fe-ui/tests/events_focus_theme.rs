@@ -228,3 +228,220 @@ fn appearance_themes_clipboard_configure_triple_click_and_shift_wheel() {
         app.app().scroll.offset.x
     );
 }
+
+#[test]
+fn popup_and_dialog_opened_inside_scroll_area_are_clickable_outside_viewport() {
+    use fe_ui::{DialogSpec, PopupSpec, RectF};
+
+    #[derive(Default)]
+    struct ScrollOverlayApp {
+        show_popup: bool,
+        show_dialog: bool,
+        scroll_rect: RectF,
+        popup_clicks: u32,
+        dialog_clicks: u32,
+    }
+
+    impl App for ScrollOverlayApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            let scroll_id = ui.make_id("narrow_scroll");
+            let avail = ui.available_rect();
+            self.scroll_rect = RectF::new(avail.x, avail.y, 180.0, 72.0);
+            ui.scroll_area(scroll_id, Size::new(180.0, 72.0), |ui| {
+                let anchor = ui.button("Anchor").rect;
+                if self.show_popup {
+                    let pop_id = ui.make_id("scroll_popup");
+                    ui.popup(
+                        PopupSpec {
+                            id: pop_id,
+                            anchor: RectF::new(
+                                anchor.x,
+                                self.scroll_rect.bottom() - 4.0,
+                                120.0,
+                                24.0,
+                            ),
+                            size: Size::new(160.0, 120.0),
+                            label: String::from("Menu"),
+                        },
+                        |ui| {
+                            ui.space(48.0);
+                            if ui.button("Popup Action").clicked {
+                                self.popup_clicks += 1;
+                            }
+                        },
+                    );
+                }
+                if self.show_dialog {
+                    let dlg_id = ui.make_id("scroll_dialog");
+                    ui.dialog(
+                        DialogSpec {
+                            id: dlg_id,
+                            title: String::from("Confirm"),
+                            size: Size::new(240.0, 140.0),
+                            modal: true,
+                            native_window: false,
+                        },
+                        |ui| {
+                            if ui.button("Dialog Confirm").clicked {
+                                self.dialog_clicks += 1;
+                            }
+                        },
+                    );
+                }
+            });
+        }
+    }
+
+    let cfg = TestConfig::new(480.0, 360.0).fonts(plex_fonts());
+    let mut app = TestApp::new(
+        ScrollOverlayApp {
+            show_popup: true,
+            ..ScrollOverlayApp::default()
+        },
+        cfg,
+    )
+    .expect("app builds");
+    app.drain_repaints(4);
+
+    let scroll_rect = app.app().scroll_rect;
+    let popup_btn = app
+        .find_by_label("Popup Action")
+        .expect("popup button exists")
+        .rect;
+    assert!(
+        popup_btn.y > scroll_rect.bottom(),
+        "popup button ({popup_btn:?}) must lie outside scroll viewport ({scroll_rect:?})"
+    );
+    app.click_at(popup_btn.center().x, popup_btn.center().y);
+    assert_eq!(app.app().popup_clicks, 1);
+
+    // Switch to a modal dialog opened from inside the same scroll area.
+    app.app_mut().show_popup = false;
+    app.app_mut().show_dialog = true;
+    app.step();
+    app.drain_repaints(4);
+
+    let dlg_btn = app
+        .find_by_label("Dialog Confirm")
+        .expect("dialog button exists")
+        .rect;
+    assert!(
+        dlg_btn.y > scroll_rect.bottom(),
+        "dialog button ({dlg_btn:?}) must lie outside scroll viewport ({scroll_rect:?})"
+    );
+    app.click_at(dlg_btn.center().x, dlg_btn.center().y);
+    assert_eq!(app.app().dialog_clicks, 1);
+}
+
+#[test]
+fn modal_dialog_suppresses_background_focus_and_keyboard_activation() {
+    use fe_ui::DialogSpec;
+
+    #[derive(Default)]
+    struct ModalFocusApp {
+        modal_open: bool,
+        force_bg_focus: Option<Id>,
+        bg_btn_id: Id,
+        bg_list_id: Id,
+        bg_scroll_id: Id,
+        bg_clicks: u32,
+        bg_selected: usize,
+        bg_scroll: ScrollState,
+        modal_clicks: u32,
+    }
+
+    impl App for ModalFocusApp {
+        fn update(&mut self, ui: &mut Ui<'_>) {
+            if let Some(target) = self.force_bg_focus.take() {
+                ui.request_keyboard_focus(target);
+            }
+
+            let bg_btn = ui.button("Background Action");
+            self.bg_btn_id = bg_btn.id;
+            if bg_btn.clicked {
+                self.bg_clicks += 1;
+            }
+
+            self.bg_list_id = ui.make_id("bg_list");
+            ui.navigate_list(self.bg_list_id, &mut self.bg_selected, 20, 5);
+
+            self.bg_scroll_id = ui.make_id("bg_scroll");
+            self.bg_scroll = ui.scroll_area_with(
+                self.bg_scroll_id,
+                Size::new(220.0, 80.0),
+                ScrollOptions::vertical()
+                    .kinetic(false)
+                    .keyboard_scroll(true),
+                |ui| {
+                    for i in 0..16 {
+                        ui.label(&format!("Row {i}"));
+                    }
+                },
+            );
+
+            if self.modal_open {
+                let dlg_id = ui.make_id("modal_guard");
+                ui.dialog(
+                    DialogSpec {
+                        id: dlg_id,
+                        title: String::from("Modal"),
+                        size: Size::new(220.0, 120.0),
+                        modal: true,
+                        native_window: false,
+                    },
+                    |ui| {
+                        if ui.button("Modal Ok").clicked {
+                            self.modal_clicks += 1;
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    let cfg = TestConfig::new(400.0, 320.0).fonts(plex_fonts());
+    let mut app = TestApp::new(ModalFocusApp::default(), cfg).expect("app builds");
+
+    // Baseline: Tab focuses background button and Enter activates it.
+    app.press_key(key::KEY_TAB, Modifiers::NONE);
+    let bg_btn_id = app.app().bg_btn_id;
+    let bg_list_id = app.app().bg_list_id;
+    let bg_scroll_id = app.app().bg_scroll_id;
+    assert_eq!(app.focused_id(), Some(bg_btn_id));
+    app.press_key(key::KEY_ENTER, Modifiers::NONE);
+    assert_eq!(app.app().bg_clicks, 1);
+
+    // Opening the modal clears background focus and blocks Enter/Space on background controls.
+    app.app_mut().modal_open = true;
+    app.step();
+    app.drain_repaints(4);
+    assert_eq!(app.focused_id(), None);
+    app.press_key(key::KEY_ENTER, Modifiers::NONE);
+    app.press_key(key::KEY_SPACE, Modifiers::NONE);
+    assert_eq!(app.app().bg_clicks, 1);
+
+    // Even if background controls are focused programmatically while modal is active,
+    // interact, navigate_list, and keyboard scroll remain suppressed.
+    app.app_mut().force_bg_focus = Some(bg_btn_id);
+    app.step();
+    app.press_key(key::KEY_ENTER, Modifiers::NONE);
+    app.press_key(key::KEY_SPACE, Modifiers::NONE);
+    assert_eq!(app.app().bg_clicks, 1);
+
+    app.app_mut().force_bg_focus = Some(bg_list_id);
+    app.step();
+    app.press_key(key::KEY_DOWN, Modifiers::NONE);
+    app.press_key(key::KEY_PAGEDOWN, Modifiers::NONE);
+    assert_eq!(app.app().bg_selected, 0);
+
+    app.app_mut().force_bg_focus = Some(bg_scroll_id);
+    app.step();
+    app.press_key(key::KEY_PAGEDOWN, Modifiers::NONE);
+    assert_eq!(app.app().bg_scroll.offset.y, 0.0);
+
+    // Tab inside the modal focuses "Modal Ok" and Enter activates it.
+    app.press_key(key::KEY_TAB, Modifiers::NONE);
+    app.press_key(key::KEY_ENTER, Modifiers::NONE);
+    assert_eq!(app.app().modal_clicks, 1);
+    assert_eq!(app.app().bg_clicks, 1);
+}

@@ -327,3 +327,72 @@ fn typical_window_update_and_draw_meet_performance_budgets() {
         "median full 900x600 update+draw exceeded 8 ms budget: {median_full_us} us"
     );
 }
+
+#[test]
+fn rounding_helpers_and_text_bounds_handle_extreme_floats_and_tiny_max_width() {
+    use fe_ui::geom::{ceil_f32, floor_f32, round_f32};
+    use fe_ui::{Align, Ellipsis, PaintCmd, PaintList, TextStyle, Wrap};
+
+    // Extreme finite floats outside i64 range must not panic and stay exact.
+    for &v in &[
+        -1e20_f32,
+        1e20_f32,
+        f32::MAX,
+        f32::MIN,
+        8_388_608.0_f32,
+        -8_388_608.0_f32,
+    ] {
+        assert_eq!(round_f32(v), v);
+        assert_eq!(floor_f32(v), v);
+        assert_eq!(ceil_f32(v), v);
+    }
+
+    // Non-finite floats are returned directly without panicking.
+    assert!(round_f32(f32::NAN).is_nan());
+    assert!(floor_f32(f32::NAN).is_nan());
+    assert!(ceil_f32(f32::NAN).is_nan());
+    assert_eq!(round_f32(f32::INFINITY), f32::INFINITY);
+    assert_eq!(floor_f32(f32::NEG_INFINITY), f32::NEG_INFINITY);
+    assert_eq!(ceil_f32(f32::INFINITY), f32::INFINITY);
+
+    // Normal rounding, floor, and ceil checks around boundary and negative numbers.
+    assert_eq!(round_f32(1.4), 1.0);
+    assert_eq!(round_f32(1.6), 2.0);
+    assert_eq!(round_f32(-1.6), -2.0);
+    assert_eq!(floor_f32(1.9), 1.0);
+    assert_eq!(floor_f32(-1.1), -2.0);
+    assert_eq!(ceil_f32(1.1), 2.0);
+    assert_eq!(ceil_f32(-1.9), -1.0);
+    assert_eq!(floor_f32(8_388_607.5), 8_388_607.0);
+    assert_eq!(ceil_f32(8_388_607.5), 8_388_608.0);
+
+    // Tiny positive, zero, negative, and non-finite max_width must never panic or overflow.
+    for &mw in &[
+        1e-20_f32,
+        f32::MIN_POSITIVE,
+        0.0,
+        -5.0,
+        f32::NAN,
+        f32::INFINITY,
+    ] {
+        let cmd = PaintCmd::Text {
+            pos: Point::new(10.0, 20.0),
+            text: String::from("supercalifragilisticexpialidocious word wrap check"),
+            style: TextStyle::new(14.0),
+            max_width: Some(mw),
+            wrap: Wrap::Word,
+            ellipsis: Ellipsis::None,
+            align: Align::Left,
+        };
+        let bounds = cmd.bounds().expect("text command produces bounds");
+        assert!(bounds.x.is_finite() && bounds.y.is_finite());
+        assert!(bounds.w.is_finite() && bounds.w > 0.0);
+        assert!(bounds.h.is_finite() && bounds.h > 0.0 && bounds.h < 10_000.0);
+
+        let mut list = PaintList::new();
+        list.push(cmd);
+        let mut tracker = fe_ui::DamageTracker::new();
+        let region = tracker.diff(&list, 200, 200, 1.0, false);
+        assert!(!region.is_empty());
+    }
+}

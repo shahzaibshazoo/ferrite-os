@@ -4,10 +4,10 @@ use core::ops::{Add, Sub};
 
 pub use fe_gfx::{Color, Point, Rect, RectF, Region};
 
-/// Rounds a finite logical coordinate to the nearest whole number without `std`.
+/// Rounds a logical coordinate to the nearest whole number without `std`.
 pub fn round_f32(v: f32) -> f32 {
-    if !v.is_finite() {
-        return 0.0;
+    if !v.is_finite() || v.abs() >= 8_388_608.0 {
+        return v;
     }
     if v >= 0.0 {
         ((v + 0.5) as i64) as f32
@@ -16,20 +16,20 @@ pub fn round_f32(v: f32) -> f32 {
     }
 }
 
-/// Computes the floor of a finite coordinate without `std`.
+/// Computes the floor of a coordinate without `std`.
 pub fn floor_f32(v: f32) -> f32 {
-    if !v.is_finite() {
-        return 0.0;
+    if !v.is_finite() || v.abs() >= 8_388_608.0 {
+        return v;
     }
     let i = v as i64;
     let f = i as f32;
     if v < f { (i - 1) as f32 } else { f }
 }
 
-/// Computes the ceiling of a finite coordinate without `std`.
+/// Computes the ceiling of a coordinate without `std`.
 pub fn ceil_f32(v: f32) -> f32 {
-    if !v.is_finite() {
-        return 0.0;
+    if !v.is_finite() || v.abs() >= 8_388_608.0 {
+        return v;
     }
     let i = v as i64;
     let f = i as f32;
