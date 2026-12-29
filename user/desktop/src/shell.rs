@@ -461,17 +461,27 @@ impl DesktopShell {
     }
 
     /// True when the live multi-window runtime should display a `WindowKind::Overlay` window.
+    ///
+    /// Night light is intentionally excluded because `WindowKind::Overlay` is an interactive
+    /// layer without click-through input passthrough; mapping a permanent full-screen overlay
+    /// would block pointer input across the entire desktop.
     pub fn needs_overlay_window(&self) -> bool {
         self.mode == DesktopMode::Session
-            && (self.launcher.is_open()
-                || self.bar.has_active_overlay()
-                || self.watcher.config().night_light)
+            && (self.launcher.is_open() || self.bar.has_active_overlay())
     }
 
     /// True when the live multi-window runtime should display a `WindowKind::Notification` window.
     pub fn needs_notification_window(&self) -> bool {
         self.mode == DesktopMode::Session
             && (!self.notifications.active().is_empty() || self.notifications.is_panel_open())
+    }
+
+    /// Logical bounding size for the dedicated `WindowKind::Notification` layer window so that
+    /// active toasts and the notification drawer do not block clicks across the rest of the screen.
+    pub fn notification_window_size(&self, screen_logical: fe_ui::Size) -> fe_ui::Size {
+        let max_w = (screen_logical.w - 24.0).max(240.0);
+        let max_h = (screen_logical.h - crate::bar::BAR_HEIGHT - 24.0).max(120.0);
+        self.notifications.preferred_window_size(max_w, max_h)
     }
 
     fn apply_bar_actions(&mut self, bar_actions: Vec<BarAction>) {
@@ -834,27 +844,26 @@ impl DesktopShell {
                 LauncherAction::Closed => {}
             }
         }
-
-        if self.watcher.config().night_light {
-            let mut p = ui.painter();
-            p.fill_rect(screen, Color::rgba(255, 168, 76, 16));
-        }
     }
 
     /// Renders notification toasts and the notification center drawer for the dedicated
-    /// `WindowKind::Notification` window.
+    /// `WindowKind::Notification` window, which the compositor anchors in the upper-right
+    /// corner of the work area at a compact bounding size.
     pub fn render_notification_layer(&mut self, ui: &mut Ui<'_>) {
         if self.mode != DesktopMode::Session {
             return;
         }
-        let screen = RectF::new(0.0, 0.0, ui.window_size().w, ui.window_size().h);
-        let work_area = self.bar.work_area(screen);
-        let mut notif_actions = self.notifications.show_toasts(ui, work_area);
+        let bounds = RectF::new(0.0, 0.0, ui.window_size().w, ui.window_size().h);
+        let mut notif_actions = self.notifications.show_toasts(ui, bounds);
         if self.notifications.is_panel_open() {
-            let pw = 340.0f32.min((work_area.w - 16.0).max(240.0));
-            let ph = 380.0f32.min((work_area.h - 16.0).max(200.0));
-            let px = (work_area.x + work_area.w - pw - 8.0).max(work_area.x + 8.0);
-            let py = (work_area.y + work_area.h - ph - 8.0).max(work_area.y + 8.0);
+            let toast_h = self.notifications.toast_stack_height(bounds.h);
+            let pw = 340.0f32.min((bounds.w - 16.0).max(220.0));
+            let avail_h = (bounds.h - toast_h - 16.0).max(160.0);
+            let ph = 380.0f32.min(avail_h);
+            let px = (bounds.w - pw - 8.0).max(8.0);
+            let py = (bounds.h - ph - 8.0)
+                .max(toast_h + 4.0)
+                .min((bounds.h - ph).max(0.0));
             let panel_rect = RectF::new(px, py, pw, ph);
             notif_actions.extend(self.notifications.show_panel(
                 ui,

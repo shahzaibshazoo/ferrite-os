@@ -278,6 +278,40 @@ impl NotificationCenter {
         ids
     }
 
+    /// Total logical height needed for currently active toasts (including top/bottom margins).
+    pub fn toast_stack_height(&self, max_h: f32) -> f32 {
+        if self.active.is_empty() {
+            return 0.0;
+        }
+        let margin = 12.0f32;
+        let gap = 8.0f32;
+        let mut y = margin;
+        for item in &self.active {
+            let card_h = if item.body.is_empty() { 52.0 } else { 78.0 };
+            if y + card_h > max_h - margin && y > margin {
+                break;
+            }
+            y += card_h + gap;
+        }
+        (y - gap + margin).min(max_h)
+    }
+
+    /// Compact logical window dimensions for `WindowKind::Notification` so active toasts and
+    /// the notification drawer do not occupy or capture pointer input over the full screen.
+    pub fn preferred_window_size(&self, max_w: f32, max_h: f32) -> fe_ui::Size {
+        let width = 364.0f32.min(max_w).max(240.0);
+        let toasts_h = self.toast_stack_height(max_h);
+        let height = if self.panel_open {
+            let panel_h = 396.0f32;
+            (toasts_h + panel_h + if toasts_h > 0.0 { 8.0 } else { 0.0 })
+                .min(max_h)
+                .max(220.0)
+        } else {
+            toasts_h.max(76.0).min(max_h)
+        };
+        fe_ui::Size::new(width, height)
+    }
+
     /// Renders active toast cards stacked in the upper-right area of `screen_rect`.
     /// Returns any user actions (activated or dismissed).
     pub fn show_toasts(&mut self, ui: &mut Ui<'_>, screen_rect: RectF) -> Vec<NotificationAction> {

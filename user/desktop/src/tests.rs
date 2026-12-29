@@ -2102,3 +2102,74 @@ fn run_lock_service_never_unlocks_when_compositor_disconnects_while_locked() {
     );
     assert_eq!(res, Err(fe_ulib::Errno::EACCES));
 }
+
+#[test]
+fn night_light_does_not_map_blocking_overlay_and_notif_window_is_compact() {
+    let tmp = TempDir::new("night_light_and_notif_bounds");
+    let (_db, user) = setup_temp_users_db(&tmp);
+    let conf = crate::config::join_under_root(
+        tmp.path(),
+        &format!("{}/.config/appearance.conf", user.home),
+    );
+    let app_cfg = AppearanceConfig {
+        night_light: true,
+        ..AppearanceConfig::default()
+    };
+    app_cfg.save_file(&conf).unwrap();
+
+    let mut shell = build_test_session_shell(&tmp, user);
+    assert!(shell.appearance().night_light);
+    assert!(
+        !shell.needs_overlay_window(),
+        "night_light must not map a full-screen interactive overlay window"
+    );
+
+    let notif = fe_display::Notification {
+        title: String::from("Build Finished"),
+        body: String::from("All targets compiled cleanly."),
+        icon: String::from("info"),
+        urgency: fe_display::Urgency::Normal,
+    };
+    shell.on_notification_posted(77, "org.ferrite.build", &notif, Duration::from_secs(1));
+    assert!(shell.needs_notification_window());
+    let screen = fe_ui::Size::new(1280.0, 720.0);
+    let compact = shell.notification_window_size(screen);
+    assert!(
+        compact.w <= 380.0 && compact.w < screen.w * 0.4,
+        "toast window width should be compact, got {}",
+        compact.w
+    );
+    assert!(
+        compact.h < screen.h * 0.4,
+        "single toast window height should be compact, got {}",
+        compact.h
+    );
+
+    shell.notifications_mut().set_panel_open(true);
+    let panel_size = shell.notification_window_size(screen);
+    assert!(
+        panel_size.w <= 380.0 && panel_size.h > compact.h,
+        "notification drawer should stay narrow ({}x{})",
+        panel_size.w,
+        panel_size.h
+    );
+}
+
+#[test]
+fn system_config_save_refuses_to_overwrite_unreadable_or_oversized_file() {
+    let tmp = TempDir::new("sys_cfg_refuse_overwrite");
+    let etc = format!("{}/etc", tmp.path());
+    fe_ulib::fs::create_dir_all(&etc).unwrap();
+    let conf_path = format!("{etc}/ferrite.conf");
+    fe_ulib::fs::write(&conf_path, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+    let cfg = SystemConfig::default();
+    assert_eq!(
+        cfg.save_to_root(tmp.path()),
+        Err(fe_ulib::Errno::EINVAL),
+        "save_to_root must not silently clobber corrupt non-UTF-8 config"
+    );
+    assert_eq!(
+        fe_ulib::fs::read(&conf_path).unwrap(),
+        alloc::vec![0xff, 0xfe, 0x00, 0x80]
+    );
+}

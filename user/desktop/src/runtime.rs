@@ -319,7 +319,7 @@ impl DesktopRuntime {
                         self.last_reserved_edge = Some((edge, bar_px));
                     }
                 }
-                // Ensure Overlay window when launcher, bar popovers, power dialog or night light is active.
+                // Ensure Overlay window when launcher, bar popovers, or power dialog is active.
                 if self.shell.needs_overlay_window() {
                     if self.overlay_win.is_none() {
                         let id = self.conn.create_window(WindowSpec::new(
@@ -344,26 +344,37 @@ impl DesktopRuntime {
                 } else if let Some(ow) = self.overlay_win.take() {
                     let _ = self.conn.send(&Request::Close { window: ow.id });
                 }
-                // Ensure Notification window when toasts or notification center panel are open.
+                // Ensure compact Notification window when toasts or notification center panel are open.
                 if self.shell.needs_notification_window() {
+                    let notif_logical = self.shell.notification_window_size(logical);
+                    let notif_w = crate::config::round_f32(notif_logical.w * scale).max(1) as u32;
+                    let notif_h = crate::config::round_f32(notif_logical.h * scale).max(1) as u32;
+                    let notif_phys = fe_display::Size::new(
+                        notif_w.min(self.screen.width.max(1)),
+                        notif_h.min(self.screen.height.max(1)),
+                    );
                     if self.notif_win.is_none() {
                         let id = self.conn.create_window(WindowSpec::new(
                             WindowKind::Notification,
-                            self.screen.width,
-                            self.screen.height,
+                            notif_phys.width,
+                            notif_phys.height,
                             "Notifications",
                         ))?;
-                        let mut lw =
-                            LayerWindow::new(id, Id::new("desktop_notif"), self.screen, logical);
-                        let _ = lw.buffer.resize(self.screen.width, self.screen.height);
+                        let mut lw = LayerWindow::new(
+                            id,
+                            Id::new("desktop_notif"),
+                            notif_phys,
+                            notif_logical,
+                        );
+                        let _ = lw.buffer.resize(notif_phys.width, notif_phys.height);
                         self.notif_win = Some(lw);
                     } else if let Some(ref mut nw) = self.notif_win {
                         Self::ensure_layer_size(
                             &mut self.conn,
                             nw,
-                            self.screen.width,
-                            self.screen.height,
-                            logical,
+                            notif_phys.width,
+                            notif_phys.height,
+                            notif_logical,
                         );
                     }
                 } else if let Some(nw) = self.notif_win.take() {

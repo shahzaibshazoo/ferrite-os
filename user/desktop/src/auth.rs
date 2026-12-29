@@ -1037,13 +1037,15 @@ impl FirstBootWizard {
             root_dir,
             &format!("{}/.config/appearance.conf", user.home),
         );
-        let _ = appearance.save_file(&home_conf);
+        appearance
+            .save_file(&home_conf)
+            .map_err(|e| format!("Could not save initial appearance settings ({e:?})."))?;
         // Transfer ownership from root to the newly created user (tolerate EPERM in unprivileged host tests).
         for target in [&config_dir, &home_conf] {
             if let Err(e) = fe_ulib::fs::chown(target, Some(user.uid), Some(user.gid))
                 && e != fe_ulib::Errno::EPERM
             {
-                let _ = e;
+                return Err(format!("Could not set ownership on {target} ({e:?})."));
             }
         }
 

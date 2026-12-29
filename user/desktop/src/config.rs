@@ -450,7 +450,8 @@ impl SystemConfig {
         }
         let mut cfg = match read_bounded_text(&file, MAX_CONFIG_BYTES) {
             Ok(existing) => Config::parse(&existing),
-            Err(_) => Config::parse("# Ferrite OS system settings\n"),
+            Err(Errno::ENOENT) => Config::parse("# Ferrite OS system settings\n"),
+            Err(err) => return Err(err),
         };
         cfg.set("hostname", &self.hostname)
             .map_err(|_| Errno::EINVAL)?;
