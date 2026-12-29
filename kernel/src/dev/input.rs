@@ -66,7 +66,12 @@ impl File for Input {
         r.arrived.wait_io(how, || {
             let mut queue = r.events.lock();
             let n = queue.len().min(buf.len() / RECORD);
-            for (to, e) in buf.chunks_exact_mut(RECORD).zip(queue.drain(..n)) {
+            for (to, e) in buf
+                .as_chunks_mut::<RECORD>()
+                .0
+                .iter_mut()
+                .zip(queue.drain(..n))
+            {
                 to[0..8].copy_from_slice(&e.time_ns.to_le_bytes());
                 to[8..10].copy_from_slice(&e.kind.to_le_bytes());
                 to[10..12].copy_from_slice(&e.code.to_le_bytes());
@@ -81,7 +86,7 @@ impl File for Input {
             return Err(Errno::EINVAL);
         }
         let mut events = Vec::new();
-        for r in buf.chunks_exact(RECORD) {
+        for r in buf.as_chunks::<RECORD>().0 {
             let kind = u16::from_le_bytes([r[8], r[9]]);
             if ![EV_SYN, EV_KEY, EV_REL, EV_ABS].contains(&kind) {
                 return Err(Errno::EINVAL);

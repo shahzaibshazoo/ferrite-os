@@ -144,13 +144,13 @@ pub fn write(level: Level, args: fmt::Arguments<'_>) {
         }
         l.save_header();
         if DIRECT.load(Ordering::Relaxed) {
-            send_direct(&l, start);
+            send_direct(&l, start, false);
         }
     }
     CHANGED.wake_all();
 }
 
-fn send_direct(l: &Log, mut from: u64) {
+fn send_direct(l: &Log, mut from: u64, panic: bool) {
     let mut buf = [0u8; 128];
     loop {
         let (at, n) = copy_from(l, from, &mut buf);
@@ -158,6 +158,7 @@ fn send_direct(l: &Log, mut from: u64) {
             break;
         }
         uart::send_all(&buf[..n]);
+        crate::dev::screen::console_write(&buf[..n], panic);
         from = at + n as u64;
     }
 }
@@ -221,6 +222,9 @@ pub fn start_console_thread() {
             let _port = uart::PORT.lock();
             loop {
                 let (n, next) = read(at, &mut buf);
+                if n > 0 {
+                    crate::dev::screen::console_write(&buf[..n], false);
+                }
                 for &b in &buf[..n] {
                     if b == b'\n' {
                         uart::send_patiently(b'\r');
@@ -248,7 +252,7 @@ pub fn write_panic(args: fmt::Arguments<'_>) {
     let _ = l.write_fmt(args);
     l.save_header();
     clean_dcache(l.text() as usize, SIZE);
-    send_direct(l, start);
+    send_direct(l, start, true);
 }
 
 /// Sends what the console thread has not sent yet.
@@ -258,5 +262,5 @@ pub fn flush_tail() {
     }
     // SAFETY: as in `write_panic`.
     let l = unsafe { &*LOG.data_ptr() };
-    send_direct(l, SENT.load(Ordering::Relaxed));
+    send_direct(l, SENT.load(Ordering::Relaxed), true);
 }

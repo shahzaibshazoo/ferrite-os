@@ -250,6 +250,9 @@ fn dispatch(number: usize, c: &Call) -> Result<usize> {
 }
 
 fn wait(c: &Call) -> Result<usize> {
+    if c.args[1] != 0 {
+        c.space().check_write(c.args[1], size_of::<i32>())?;
+    }
     let Some((pid, status)) = table::wait(c.process, c.int(0), c.args[2] as u32)? else {
         return Ok(0);
     };

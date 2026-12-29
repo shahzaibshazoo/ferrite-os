@@ -69,6 +69,9 @@ const CHECKS: &[(&str, fn() -> Check)] = &[
     ("shm-seeded", files::shm_seeded_ids),
     ("entropy-write", files::entropy_write),
     ("fb-mode-busy", files::fb_mode_busy),
+    ("fb-dev", files::fb_dev),
+    ("file-flags", files::file_flags),
+    ("dgram-msgsize", sockets::dgram_msgsize),
     ("local-stream", sockets::stream),
     ("local-poll", sockets::poll),
     ("local-close", sockets::close),
@@ -83,6 +86,7 @@ const CHECKS: &[(&str, fn() -> Check)] = &[
     ("hang-up", terminals::hang_up),
     ("ioctl-rights", terminals::ioctl_rights),
     ("ctty-rights", terminals::ctty_and_ro_ioctl),
+    ("pty-eof", terminals::pty_eof),
     ("tcp", inet::tcp),
     ("net-errors", inet::errors),
     ("net-load", inet::load),
@@ -122,6 +126,7 @@ fn main() -> i32 {
             "ctty" => terminals::ctty_child(wanted.get(1).map_or("", |s| s)),
             "winsize-leader" => terminals::winsize_leader_child(),
             "winsize-bg" => terminals::winsize_bg_child(),
+            "pty-eof" => terminals::pty_eof_child(),
             _ => 2,
         };
     }

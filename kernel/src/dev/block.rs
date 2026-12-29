@@ -2,15 +2,15 @@
 
 use crate::env::ENV;
 use crate::file::File;
-use crate::sync::{RawSleep, Sleep, SleepLock, WaitQueue};
+use crate::sync::{RawSleep, Sleep, SleepLock, SpinLock, WaitQueue};
 use crate::time::{now_ns, realtime};
 use crate::{dev, sched};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use fe_abi::fs::Stat;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use fe_abi::fs::{FileType, Stat};
 use fe_abi::{Errno, Result};
 use fe_ext2::Ext2;
 use fe_fat::{Fat, Scheme};
@@ -24,11 +24,18 @@ struct Volume {
     device: Arc<dyn BlockDevice>,
     /// The disk that a partition is on.
     disk: Option<Arc<Volume>>,
-    /// File systems in use here or on a partition of this disk.
-    in_use: AtomicUsize,
-    /// Taken by writes that do not cover whole blocks.
-    partial: SleepLock<()>,
+    /// True while this volume itself is mounted.
+    mounted: AtomicBool,
+    /// Number of mounted partitions on this disk (0 for partitions).
+    part_mounts: AtomicUsize,
+    /// Number of in-flight raw writes on this volume or (for disks) on its partitions.
+    raw_writers: AtomicUsize,
+    /// Serializes raw block writes on the disk so aligned and unaligned writes never race.
+    io_lock: SleepLock<()>,
 }
+
+/// Serializes mount claims and raw-write start/end transitions across volumes and their parent disk.
+static MOUNT_LOCK: SpinLock<()> = SpinLock::new(());
 
 /// What went to and came from a disk itself, below the cache.
 #[derive(Default)]
@@ -109,13 +116,26 @@ impl Volume {
             name: String::from(name),
             device,
             disk,
-            in_use: AtomicUsize::new(0),
-            partial: SleepLock::new(()),
+            mounted: AtomicBool::new(false),
+            part_mounts: AtomicUsize::new(0),
+            raw_writers: AtomicUsize::new(0),
+            io_lock: SleepLock::new(()),
         })
     }
 
     fn bytes(&self) -> u64 {
-        self.device.block_count() * self.device.block_size() as u64
+        self.device
+            .block_count()
+            .saturating_mul(self.device.block_size() as u64)
+    }
+
+    fn root(&self) -> &Volume {
+        self.disk.as_deref().unwrap_or(self)
+    }
+
+    fn is_mounted(&self) -> bool {
+        let _g = MOUNT_LOCK.lock();
+        self.mounted.load(Ordering::Relaxed) || self.part_mounts.load(Ordering::Relaxed) != 0
     }
 }
 
@@ -124,11 +144,26 @@ struct Claim(Arc<Volume>);
 
 impl Claim {
     fn new(v: &Arc<Volume>) -> Result<Arc<Claim>> {
-        v.in_use
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
-            .map_err(|_| Errno::EBUSY)?;
+        let _g = MOUNT_LOCK.lock();
+        if v.mounted.load(Ordering::Relaxed) {
+            return Err(Errno::EBUSY);
+        }
         if let Some(d) = &v.disk {
-            d.in_use.fetch_add(1, Ordering::AcqRel);
+            if d.mounted.load(Ordering::Relaxed)
+                || v.raw_writers.load(Ordering::Relaxed) != 0
+                || d.raw_writers.load(Ordering::Relaxed) != 0
+            {
+                return Err(Errno::EBUSY);
+            }
+            v.mounted.store(true, Ordering::Relaxed);
+            d.part_mounts.fetch_add(1, Ordering::Relaxed);
+        } else {
+            if v.part_mounts.load(Ordering::Relaxed) != 0
+                || v.raw_writers.load(Ordering::Relaxed) != 0
+            {
+                return Err(Errno::EBUSY);
+            }
+            v.mounted.store(true, Ordering::Relaxed);
         }
         Ok(Arc::new(Claim(v.clone())))
     }
@@ -136,9 +171,41 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.0.in_use.fetch_sub(1, Ordering::AcqRel);
+        let _g = MOUNT_LOCK.lock();
+        self.0.mounted.store(false, Ordering::Relaxed);
         if let Some(d) = &self.0.disk {
-            d.in_use.fetch_sub(1, Ordering::AcqRel);
+            d.part_mounts.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+struct RawWriteGuard<'a>(&'a Volume);
+
+impl<'a> RawWriteGuard<'a> {
+    fn enter(v: &'a Volume) -> Result<RawWriteGuard<'a>> {
+        let _g = MOUNT_LOCK.lock();
+        if v.mounted.load(Ordering::Relaxed) || v.part_mounts.load(Ordering::Relaxed) != 0 {
+            return Err(Errno::EBUSY);
+        }
+        if let Some(d) = &v.disk
+            && d.mounted.load(Ordering::Relaxed)
+        {
+            return Err(Errno::EBUSY);
+        }
+        v.raw_writers.fetch_add(1, Ordering::Relaxed);
+        if let Some(d) = &v.disk {
+            d.raw_writers.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(RawWriteGuard(v))
+    }
+}
+
+impl Drop for RawWriteGuard<'_> {
+    fn drop(&mut self) {
+        let _g = MOUNT_LOCK.lock();
+        self.0.raw_writers.fetch_sub(1, Ordering::Relaxed);
+        if let Some(d) = &self.0.disk {
+            d.raw_writers.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -171,9 +238,15 @@ impl RawFile {
     /// The whole blocks around a range: first block, offset of the range in them and a buffer of their size.
     fn around(&self, at: u64, len: usize) -> Result<(u64, usize, Vec<u8>)> {
         let size = self.0.device.block_size();
+        if size == 0 {
+            return Err(Errno::EIO);
+        }
         let first = at / size as u64;
         let skip = (at % size as u64) as usize;
-        let total = (skip + len).next_multiple_of(size);
+        let total = skip
+            .checked_add(len)
+            .and_then(|n| n.checked_next_multiple_of(size))
+            .ok_or(Errno::EINVAL)?;
         let mut buf = Vec::new();
         buf.try_reserve_exact(total).map_err(|_| Errno::ENOMEM)?;
         buf.resize(total, 0);
@@ -184,6 +257,9 @@ impl RawFile {
 impl File for RawFile {
     fn stat(&self) -> Result<Stat> {
         Ok(Stat {
+            kind: FileType::BlockDev,
+            mode: 0o600,
+            nlink: 1,
             size: self.0.bytes(),
             ..Stat::default()
         })
@@ -206,21 +282,16 @@ impl File for RawFile {
     }
 
     fn write(&self, at: &mut u64, buf: &[u8], _how: Sleep) -> Result<usize> {
-        if self.0.in_use.load(Ordering::Acquire) != 0 {
-            return Err(Errno::EBUSY);
-        }
+        let _io = self.0.root().io_lock.lock();
+        let _active = RawWriteGuard::enter(&self.0)?;
         let n = (buf.len() as u64).min(self.0.bytes().saturating_sub(*at)) as usize;
         if n == 0 {
             return Err(Errno::ENOSPC);
         }
         let (first, skip, mut blocks) = self.around(*at, n)?;
-        let _whole = if blocks.len() != n {
-            let guard = self.0.partial.lock();
+        if blocks.len() != n {
             self.0.device.read_blocks(first, &mut blocks)?;
-            Some(guard)
-        } else {
-            None
-        };
+        }
         blocks[skip..skip + n].copy_from_slice(&buf[..n]);
         self.0.device.write_blocks(first, &blocks)?;
         *at += n as u64;
@@ -251,6 +322,10 @@ fn publish(v: &Arc<Volume>) {
 
 /// Makes a disk known under a new name such as "usb0" and finds its partitions.
 pub fn add_disk(prefix: &str, device: Arc<dyn BlockDevice>, description: &str) -> Result<String> {
+    let bs = device.block_size();
+    if bs == 0 || !bs.is_power_of_two() {
+        return Err(Errno::EINVAL);
+    }
     // A share of the memory, so that small boards keep room for programs.
     let pages = crate::mm::frame::stats().0;
     let config = CacheConfig {
@@ -331,7 +406,7 @@ pub fn remove_disk(name: &str) {
     info!("disk: {name} is gone");
     for v in &disk.volumes {
         dev::remove(&v.name);
-        if v.disk.is_some() && v.in_use.load(Ordering::Acquire) != 0 {
+        if v.disk.is_some() && v.is_mounted() {
             warn!("disk: {} was still mounted", v.name);
         }
     }

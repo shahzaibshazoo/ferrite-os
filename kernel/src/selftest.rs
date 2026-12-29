@@ -17,7 +17,7 @@ const MS: u64 = 1_000_000;
 
 pub fn run() {
     crate::panic::set_wait(0);
-    let tests: [(&str, fn()); 27] = [
+    let tests: [(&str, fn()); 31] = [
         ("frames are given out once and merge again", frames),
         ("the heap keeps contents apart", heap_contents),
         ("device memory is aligned and uncached", device_memory),
@@ -71,6 +71,22 @@ pub fn run() {
         (
             "uart try_send serializes FIFO check and write across cores",
             uart_tx_lock,
+        ),
+        (
+            "poll set deduplicates queues and wakes cleanly",
+            poll_set_dedup,
+        ),
+        (
+            "per-user quotas bound areas, shm and threads",
+            per_user_quotas,
+        ),
+        (
+            "oom victim prefers unprivileged swarms over root",
+            oom_victim_priority,
+        ),
+        (
+            "hdmi console renders glyphs into pixel buffer",
+            hdmi_console_render,
         ),
     ];
     let mut n = 0;
@@ -1367,4 +1383,173 @@ fn governor_load() {
 
 fn uart_tx_lock() {
     crate::uart::selftest_tx_lock();
+}
+
+fn poll_set_dedup() {
+    let q1 = Arc::new(WaitQueue::new());
+    let q2 = Arc::new(WaitQueue::new());
+    let mut set =
+        PollSet::try_new([&*q1, &*q2, &*q1, &*q2, &*q1].into_iter()).expect("PollSet::try_new");
+    assert_eq!(set.len(), 2, "duplicate queues must be deduplicated");
+    let flag = Arc::new(AtomicBool::new(false));
+    let (q2_w, flag_w) = (q2.clone(), flag.clone());
+    let _ = sched::spawn("[poll-wake]", Class::Fair, move || {
+        sched::sleep_ns(10 * MS);
+        flag_w.store(true, Ordering::Release);
+        q2_w.wake_all();
+    })
+    .expect("spawn poll-wake");
+    set.wait_until(Sleep::until(now_ns() + 2_000 * MS), || {
+        flag.load(Ordering::Acquire)
+    })
+    .expect("poll set wake");
+}
+
+fn per_user_quotas() {
+    // 1. Per-UID mapped area cap across multiple address spaces.
+    let uid = 42424u32;
+    let s1 = AddressSpace::new_for(uid).expect("space 1");
+    let s2 = AddressSpace::new_for(uid).expect("space 2");
+    let s3 = AddressSpace::new_for(uid).expect("space 3");
+    let prot = Some(Prot {
+        write: true,
+        exec: false,
+    });
+    for _ in 0..4096 {
+        s1.map(None, PAGE_SIZE, prot, Backing::Anonymous)
+            .expect("map s1");
+    }
+    for _ in 0..4096 {
+        s2.map(None, PAGE_SIZE, prot, Backing::Anonymous)
+            .expect("map s2");
+    }
+    assert_eq!(
+        s3.map(None, PAGE_SIZE, prot, Backing::Anonymous),
+        Err(Errno::ENOMEM),
+        "non-root user exceeded MAX_USER_AREAS across spaces"
+    );
+    drop(s1);
+    drop(s2);
+    // Dropping releases the user quota cleanly.
+    s3.map(None, PAGE_SIZE, prot, Backing::Anonymous)
+        .expect("map after release");
+    drop(s3);
+
+    // 2. Per-UID SHM cap across multiple PIDs.
+    let mut slots = Vec::new();
+    for i in 0..crate::user::shm::MAX_PER_USER {
+        let pid = 70_000 + (i as i32 / 128);
+        slots.push(crate::user::shm::ShmSlot::reserve_for(pid, uid, PAGE_SIZE).expect("shm slot"));
+    }
+    assert_eq!(
+        crate::user::shm::ShmSlot::reserve_for(79_999, uid, PAGE_SIZE).err(),
+        Some(Errno::EMFILE),
+        "non-root user exceeded MAX_PER_USER shm objects"
+    );
+    drop(slots);
+
+    // 3. Per-UID thread slot cap.
+    let mut tslots = Vec::new();
+    for _ in 0..crate::sched::MAX_USER_THREADS {
+        tslots.push(
+            crate::sched::ThreadSlot::reserve_for(Some(uid), crate::sched::MAX_THREADS)
+                .expect("thread slot"),
+        );
+    }
+    assert_eq!(
+        crate::sched::ThreadSlot::reserve_for(Some(uid), crate::sched::MAX_THREADS,).err(),
+        Some(Errno::EAGAIN),
+        "non-root user exceeded MAX_USER_THREADS"
+    );
+    drop(tslots);
+    // Released cleanly.
+    let _ok = crate::sched::ThreadSlot::reserve_for(Some(uid), crate::sched::MAX_THREADS)
+        .expect("thread slot after release");
+}
+
+fn oom_victim_priority() {
+    use crate::sync::RawSleep;
+    use fe_vfs::{MountOptions, Vfs};
+    let vfs = Vfs::<RawSleep>::new(
+        crate::file::tree::memory_fs(0o755),
+        MountOptions::new("oom-test"),
+        crate::time::realtime,
+    )
+    .expect("oom test vfs");
+    let dir = Arc::new(vfs.root_dir().expect("root dir"));
+    let prot = Some(Prot {
+        write: true,
+        exec: false,
+    });
+    let init_sp = AddressSpace::new().expect("init space");
+    let root_sp = AddressSpace::new().expect("root space");
+    let user_sp = AddressSpace::new_for(1000).expect("user space");
+    // Give root process significantly more memory than the unprivileged process.
+    let r_va = root_sp
+        .map(None, 64 * PAGE_SIZE, prot, Backing::Anonymous)
+        .expect("root map");
+    let zeros = alloc::vec![1u8; 64 * PAGE_SIZE];
+    root_sp.write(r_va, &zeros).expect("root touch");
+    let u_va = user_sp
+        .map(None, 2 * PAGE_SIZE, prot, Backing::Anonymous)
+        .expect("user map");
+    user_sp
+        .write(u_va, &[2u8; 2 * PAGE_SIZE])
+        .expect("user touch");
+
+    let p_init = crate::user::Process::new_for_test_uid(1, 0, init_sp, dir.clone());
+    let p_root = crate::user::Process::new_for_test_uid(10, 0, root_sp, dir.clone());
+    let p_user = crate::user::Process::new_for_test_uid(20, 1000, user_sp, dir);
+    let victim =
+        crate::user::memory::choose_victim(&[p_init.clone(), p_root.clone(), p_user.clone()])
+            .expect("victim");
+    assert_eq!(
+        victim.pid, 20,
+        "OOM killer must prefer unprivileged user over root"
+    );
+    // Without unprivileged processes, root (non-PID-1) is picked, never PID 1.
+    let victim2 = crate::user::memory::choose_victim(&[p_init, p_root]).expect("victim2");
+    assert_eq!(victim2.pid, 10, "OOM killer must never pick PID 1");
+}
+
+fn hdmi_console_render() {
+    let width = 128u32;
+    let height = 32u32;
+    let stride = width * 4;
+    let mut pixels = alloc::vec![0u8; (stride * height) as usize];
+    let fg = 0x00FF_FFFFu32;
+    let bg = 0x0010_1418u32;
+    let fb = crate::dev::screen::ConsoleSurface {
+        base: pixels.as_mut_ptr(),
+        width,
+        height,
+        stride,
+        fg,
+        bg,
+    };
+    let mut col = 0u32;
+    let mut row = 0u32;
+    crate::dev::screen::render_text_to_fb(&fb, &mut col, &mut row, b"Ferrite\nOK");
+    assert_eq!(row, 1);
+    assert_eq!(col, 2);
+    // Verify foreground pixels were rendered on both row 0 ('F') and row 1 ('O').
+    let has_fg_in_band = |y0: u32, y1: u32| -> bool {
+        for y in y0..y1 {
+            for x in 0..width {
+                let off = (y * stride + x * 4) as usize;
+                let px = u32::from_le_bytes([
+                    pixels[off],
+                    pixels[off + 1],
+                    pixels[off + 2],
+                    pixels[off + 3],
+                ]);
+                if px == fg {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    assert!(has_fg_in_band(0, 8), "row 0 should contain glyph pixels");
+    assert!(has_fg_in_band(8, 16), "row 1 should contain glyph pixels");
 }

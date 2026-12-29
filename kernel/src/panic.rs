@@ -161,8 +161,18 @@ fn restart() -> ! {
     // Time to read the message on a screen.
     let seconds = SECONDS.load(Ordering::Relaxed);
     log::write_panic(format_args!("restart in {seconds} seconds\n"));
-    for _ in 0..seconds {
-        delay_ns(1_000_000_000);
+    if seconds > 0 {
+        let deadline = now_ns().saturating_add(seconds.saturating_mul(1_000_000_000));
+        while now_ns() < deadline {
+            // 4 short blinks on the green ACT LED (GPIO 42) signal a kernel panic.
+            crate::dev::board::act_led_blink(4, |us| {
+                let left = deadline.saturating_sub(now_ns());
+                let step = us.saturating_mul(1000).min(left);
+                if step > 0 {
+                    delay_ns(step);
+                }
+            });
+        }
     }
     reset()
 }

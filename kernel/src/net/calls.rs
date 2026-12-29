@@ -50,13 +50,14 @@ pub fn accept(c: &Call) -> Result<usize> {
     if flags & !(open::NONBLOCK | open::CLOEXEC) != 0 {
         return Err(Errno::EINVAL);
     }
+    if c.args[1] != 0 {
+        c.space().check_write(c.args[1], size_of::<SockAddr>())?;
+    }
+    let slot = c.process.files.reserve()?;
     let (object, peer) = file.socket()?.accept(file.how())?;
     put_address(c, 1, &peer)?;
     let new = OpenFile::new(object, open::READ | open::WRITE | flags & open::NONBLOCK);
-    c.process
-        .files
-        .add(new, flags & open::CLOEXEC != 0)
-        .map(|fd| fd as usize)
+    Ok(slot.fill(new, flags & open::CLOEXEC != 0) as usize)
 }
 
 pub fn connect(c: &Call) -> Result<usize> {
@@ -81,10 +82,18 @@ pub fn send(c: &Call) -> Result<usize> {
     }
     let mut done = 0;
     loop {
-        let data = c
+        let data = match c
             .space()
-            .read_vec(c.args[1] + done, (len - done).min(MAX_DATA), MAX_DATA)?;
+            .read_vec(c.args[1] + done, (len - done).min(MAX_DATA), MAX_DATA)
+        {
+            Ok(d) => d,
+            Err(_) if done > 0 => return Ok(done),
+            Err(e) => return Err(e),
+        };
         match socket.send(&data, to.as_ref(), file.how()) {
+            Ok(0) if stream && len > done => {
+                return if done > 0 { Ok(done) } else { Err(Errno::EIO) };
+            }
             Ok(n) => done += n,
             Err(_) if done > 0 => return Ok(done),
             Err(e) => {

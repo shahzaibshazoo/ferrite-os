@@ -43,7 +43,6 @@ pub mod class {
     pub const UNKNOWN: u64 = 0x00;
     pub const ILLEGAL_STATE: u64 = 0x0E;
     pub const SVC64: u64 = 0x15;
-    pub const SYSTEM_REGISTER: u64 = 0x18;
     pub const CODE_ABORT_USER: u64 = 0x20;
     pub const CODE_ABORT_KERNEL: u64 = 0x21;
     pub const PC_ALIGNMENT: u64 = 0x22;

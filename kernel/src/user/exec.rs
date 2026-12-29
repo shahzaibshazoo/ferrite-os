@@ -54,7 +54,7 @@ fn read_exact(node: &Node, mut at: u64, mut buf: &mut [u8]) -> Result<()> {
 }
 
 /// Maps a program into a new address space and returns it with the address of the first instruction.
-fn load(node: &Node) -> Result<(Arc<AddressSpace>, usize)> {
+fn load(node: &Node, owner_uid: u32) -> Result<(Arc<AddressSpace>, usize)> {
     let mut head = [0; 64];
     read_exact(node, 0, &mut head)?;
     // 64 bit, little endian, version 1
@@ -75,9 +75,9 @@ fn load(node: &Node) -> Result<(Arc<AddressSpace>, usize)> {
 
     let size = node.stat()?.size;
     let ramdisk = tree::ramdisk_data(node);
-    let space = AddressSpace::new()?;
+    let space = AddressSpace::new_for(owner_uid)?;
     let mut entry_ok = false;
-    for h in table.chunks_exact(56) {
+    for h in table.as_chunks::<56>().0 {
         let kind = field::<4>(h, 0)? as u32;
         let flags = field::<4>(h, 4)?;
         let offset = field::<8>(h, 8)?;
@@ -232,7 +232,7 @@ fn open_program(plan: &mut Plan) -> Result<Node> {
 /// Creates the process with its first thread, which does not run yet.
 fn create(pid: sched::ReservedId, mut plan: Plan) -> Result<(Arc<Process>, Arc<sched::Thread>)> {
     let node = open_program(&mut plan)?;
-    let (space, entry) = load(&node)?;
+    let (space, entry) = load(&node, plan.identity.real_uid)?;
     let stack = push_arguments(&space, &plan.args, &plan.env)?;
     let stat = node.stat()?;
     if !node.nosuid() {
@@ -304,7 +304,7 @@ fn strings(c: &Call, list: usize, count: usize, bytes: &mut usize) -> Result<Vec
         .space()
         .read_vec(list, count * size_of::<Str>(), usize::MAX)?;
     let mut out = Vec::new();
-    for pair in raw.chunks_exact(size_of::<Str>()) {
+    for pair in raw.as_chunks::<{ size_of::<Str>() }>().0 {
         let at = field::<8>(pair, 0)? as usize;
         let len = field::<8>(pair, 8)? as usize;
         *bytes = bytes.saturating_add(len);
@@ -363,7 +363,7 @@ pub fn spawn(c: &Call) -> Result<usize> {
     let raw = c
         .space()
         .read_vec(a.fds as usize, a.fd_count * size_of::<FdMap>(), usize::MAX)?;
-    for pair in raw.chunks_exact(size_of::<FdMap>()) {
+    for pair in raw.as_chunks::<{ size_of::<FdMap>() }>().0 {
         let parent = field::<4>(pair, 0)? as i32;
         let child = field::<4>(pair, 4)? as i32;
         files.put(child, me.files.get(parent)?, false)?;
@@ -377,15 +377,12 @@ pub fn spawn(c: &Call) -> Result<usize> {
     };
     let terminal = if a.ctty >= 0 {
         let file = files.get(a.ctty)?;
-        let object = file.object().clone();
-        if object.terminal().is_none() {
-            return Err(Errno::ENOTTY);
-        }
+        let tty = file.object().controlling_terminal().ok_or(Errno::ENOTTY)?;
         // Acquiring a controlling terminal grants /dev/tty access to the session, so both
         // read and write access on the passed descriptor are required.
         file.need(open::READ).map_err(|_| Errno::EACCES)?;
         file.need(open::WRITE).map_err(|_| Errno::EACCES)?;
-        Some(object)
+        Some(tty)
     } else {
         None
     };
@@ -409,6 +406,18 @@ pub fn spawn(c: &Call) -> Result<usize> {
         table::group_of(me.pid).ok_or(Errno::ESRCH)?
     };
 
+    if a.flags & SPAWN_FOREGROUND != 0 && !new_session {
+        let caller_group = table::group_of(me.pid).ok_or(Errno::ESRCH)?;
+        let check_group = if a.flags & SPAWN_NEW_PGROUP != 0 {
+            caller_group
+        } else {
+            group
+        };
+        if let Some(tty) = session.terminal() {
+            tty.may_set_foreground(session.id, check_group)?;
+        }
+    }
+
     let plan = Plan {
         path,
         args,
@@ -421,19 +430,16 @@ pub fn spawn(c: &Call) -> Result<usize> {
         nice: me.nice(),
     };
     let (process, thread) = create(pid, plan)?;
-    if let Some(object) = terminal {
-        if let Some(tty) = object.terminal()
-            && let Err(e) = tty.acquire(session.id, group)
-        {
+    if let Some(tty) = terminal {
+        if let Err(e) = tty.acquire(session.id, group) {
             sched::discard(thread);
             return Err(e);
         }
-        session.set_terminal(Some(object));
+        session.set_terminal(Some(tty));
     }
     slot.insert(process, me.pid, group, session.clone());
     if a.flags & SPAWN_FOREGROUND != 0
-        && let Some(object) = session.terminal()
-        && let Some(tty) = object.terminal()
+        && let Some(tty) = session.terminal()
     {
         tty.set_foreground(group);
     }

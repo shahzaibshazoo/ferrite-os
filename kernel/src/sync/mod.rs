@@ -14,7 +14,6 @@ pub use wait::{KeyedQueues, PollSet, Sleep, WaitQueue};
 
 /// Masks interrupts while held. For short sections and for data that interrupt handlers use.
 pub type SpinLock<T> = lock_api::Mutex<RawSpin, T>;
-pub type SpinGuard<'a, T> = lock_api::MutexGuard<'a, RawSpin, T>;
 /// Lets the thread sleep while it waits. For longer sections, for example around disk access.
 pub type SleepLock<T> = lock_api::Mutex<RawSleep, T>;
 

@@ -6,7 +6,6 @@
 use super::SpinLock;
 use crate::arch::timer::now_ns;
 use crate::sched::{self, Thread};
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::marker::PhantomPinned;
 use core::ptr::null_mut;
@@ -265,16 +264,44 @@ impl WaitQueue {
 }
 
 /// Waits on several queues at once, for `poll`.
+///
+/// The backing buffer of `entries` is never grown or reallocated after construction so every
+/// embedded `Waiter` keeps a stable address until `Drop` removes it from its queue.
 pub struct PollSet<'a> {
-    entries: Vec<(&'a WaitQueue, Box<Waiter>)>,
+    entries: Vec<(&'a WaitQueue, Waiter)>,
 }
 
 impl<'a> PollSet<'a> {
-    pub fn new(queues: impl Iterator<Item = &'a WaitQueue>) -> PollSet<'a> {
-        let me = sched::current();
-        PollSet {
-            entries: queues.map(|q| (q, Box::new(Waiter::new(me)))).collect(),
+    pub fn try_new(queues: impl Iterator<Item = &'a WaitQueue>) -> Result<PollSet<'a>> {
+        let mut unique: Vec<&'a WaitQueue> = Vec::new();
+        for q in queues {
+            let addr = q as *const WaitQueue as usize;
+            if let Err(pos) =
+                unique.binary_search_by_key(&addr, |&u| u as *const WaitQueue as usize)
+            {
+                unique.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+                unique.insert(pos, q);
+            }
         }
+        let me = sched::current();
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(unique.len())
+            .map_err(|_| Errno::ENOMEM)?;
+        for q in unique {
+            entries.push((q, Waiter::new(me)));
+        }
+        Ok(PollSet { entries })
+    }
+
+    pub fn new(queues: impl Iterator<Item = &'a WaitQueue>) -> PollSet<'a> {
+        Self::try_new(queues).expect("out of memory in PollSet::new")
+    }
+
+    /// Number of deduplicated wait queues registered in this set.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn len(&self) -> usize {
+        self.entries.len()
     }
 
     /// Like [`WaitQueue::wait_until`], woken by any of the queues.
@@ -286,8 +313,8 @@ impl<'a> PollSet<'a> {
         let result = loop {
             sched::prepare_to_sleep(how.interruptible);
             for (q, w) in &mut self.entries {
-                // SAFETY: the boxes stay in place, and `drop` removes them.
-                unsafe { q.add(&raw mut **w) };
+                // SAFETY: `entries` is never reallocated after construction and `Drop` removes every waiter.
+                unsafe { q.add(&raw mut *w) };
             }
             fence(Ordering::SeqCst);
             if ready() {
@@ -304,7 +331,7 @@ impl<'a> PollSet<'a> {
         sched::stay_awake();
         for (q, w) in &mut self.entries {
             // SAFETY: added above.
-            if !unsafe { q.remove(&raw mut **w) } {
+            if !unsafe { q.remove(&raw mut *w) } {
                 // The wake-up may have been meant for one thread only. Others check for themselves.
                 q.wake_one();
             }
@@ -317,7 +344,7 @@ impl Drop for PollSet<'_> {
     fn drop(&mut self) {
         for (q, w) in &mut self.entries {
             // SAFETY: removing a waiter that is not queued does nothing.
-            unsafe { q.remove(&raw mut **w) };
+            unsafe { q.remove(&raw mut *w) };
         }
     }
 }

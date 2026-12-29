@@ -22,7 +22,9 @@ use core::ptr::null;
 use core::sync::atomic::{AtomicBool, Ordering};
 use queue::{List, Sorted};
 pub use thread::{Class, ReservedId, Thread, discard, for_each, new_user, reserve_id, spawn};
-pub(crate) use thread::{MAX_THREADS, ThreadSlot, reserve_specific_id, swap_next_id};
+pub(crate) use thread::{
+    MAX_THREADS, MAX_USER_THREADS, ThreadSlot, reserve_specific_id, swap_next_id,
+};
 use thread::{state, unregister};
 
 /// Kernel stacks are 32 KiB.
@@ -380,7 +382,7 @@ fn reschedule(preempt: bool) {
         }
         if let Some(u) = next.user_part() {
             // The registers may still be there when only kernel threads ran in between.
-            if s.cpus[cpu].fp_owner != next as *const Thread || u.fp_cpu.get() != cpu {
+            if !core::ptr::eq(s.cpus[cpu].fp_owner, next) || u.fp_cpu.get() != cpu {
                 fp_restore(u.fp.get());
                 s.cpus[cpu].fp_owner = next;
             }
@@ -536,12 +538,6 @@ pub fn start(t: &Thread) {
         s.enqueue(t);
         s.kick(t);
     }
-}
-
-pub fn nice(t: &Thread) -> i32 {
-    let _s = SCHED.lock();
-    // SAFETY: lock held, thread alive.
-    unsafe { (*t.sched.get()).nice }
 }
 
 pub fn set_nice(t: &Thread, nice: i32) {

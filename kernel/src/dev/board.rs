@@ -8,7 +8,8 @@ use crate::{irq, random, sched};
 use core::sync::atomic::{AtomicU32, Ordering};
 use fe_abi::sys::SysInfo;
 use fe_bcm::{
-    BoardRevision, ClockId, CpuClock, Firmware, Governor, Mailbox, Rng, Thermal, Watchdog,
+    ActivityLed, BoardRevision, ClockId, CpuClock, Firmware, Governor, Mailbox, Rng, Thermal,
+    Watchdog,
 };
 use fe_hal::{Env, Level, RawMmio};
 
@@ -45,6 +46,19 @@ pub fn watchdog() -> Option<&'static Watchdog<RawMmio, RawSpin>> {
 /// True in QEMU, whose firmware reports no serial number.
 pub fn is_emulated() -> bool {
     BOARD.get().is_some_and(|b| b.serial == 0)
+}
+
+/// Physical base of the BCM2711 GPIO block (used by the green ACT LED on GPIO 42).
+const GPIO_BASE: u64 = 0xFE20_0000;
+
+/// Drives the green activity LED (GPIO 42) without taking any lock.
+pub fn act_led_set(on: bool) {
+    ActivityLed::new(window(GPIO_BASE)).set(on);
+}
+
+/// Blinks the green activity LED `count` times (safe from panic context, no locks).
+pub fn act_led_blink(count: u32, delay_us: impl FnMut(u64)) {
+    ActivityLed::new(window(GPIO_BASE)).blink_code(count, delay_us);
 }
 
 /// In a thread, before anything that needs the firmware or random numbers.

@@ -3,7 +3,7 @@
 //! The kernel table is built once at boot and never changes. Each program has a table of its own.
 
 use super::{PAGE_SIZE, frame, phys_to_virt, virt_to_phys};
-use crate::arch::{dmb_ishst, dsb_ish, flush_own_tlb, install_kernel_table, isb, write_reg};
+use crate::arch::{dsb_ish, dsb_ishst, flush_own_tlb, install_kernel_table, isb, write_reg};
 use crate::boot::Region;
 use crate::sync::SpinLock;
 use core::arch::asm;
@@ -36,6 +36,7 @@ pub const KERNEL_DEVICE: u64 = KERNEL_DATA | DEVICE;
 pub struct Table([AtomicU64; 512]);
 
 impl Table {
+    #[allow(clippy::declare_interior_mutable_const)]
     const EMPTY: Table = Table([const { AtomicU64::new(0) }; 512]);
 }
 
@@ -300,7 +301,7 @@ impl UserTable {
         };
         debug_assert!(e.load(Ordering::Relaxed) & VALID == 0);
         // Another core may find the entry at once. It must not see what the page contained before.
-        dmb_ishst();
+        dsb_ishst();
         e.store(page_entry(phys, prot, kind), Ordering::Relaxed);
         true
     }

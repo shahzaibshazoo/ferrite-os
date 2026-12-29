@@ -14,14 +14,16 @@ use fe_abi::fs::{FileType, POLLHUP, POLLIN, POLLOUT, Stat};
 use fe_abi::net::*;
 use fe_abi::{Errno, Result};
 
-/// Names in use. The listener is missing between BIND and LISTEN.
-static NAMES: SpinLock<BTreeMap<String, Option<Arc<Listener>>>> = SpinLock::new(BTreeMap::new());
+/// Names in use: owner real UID and optional listener (missing between BIND and LISTEN).
+type NameEntry = (u32, Option<Arc<Listener>>);
+static NAMES: SpinLock<BTreeMap<String, NameEntry>> = SpinLock::new(BTreeMap::new());
 /// Names that root has used. Nobody else gets them, or a program could pose as a system service
 /// while that restarts. Only root can make this grow.
 static SYSTEM_NAMES: SpinLock<BTreeSet<String>> = SpinLock::new(BTreeSet::new());
 
-/// Names that one user can have at the same time.
-const MAX_NAMES: usize = 1024;
+/// Total non-root names and per-UID cap.
+const MAX_NAMES: usize = 2048;
+const MAX_USER_NAMES: usize = 128;
 
 /// A name in use, free again when this is dropped.
 struct Name(String);
@@ -30,7 +32,7 @@ impl Drop for Name {
     fn drop(&mut self) {
         // The listener is dropped after the lock is released.
         let gone = NAMES.lock().remove(&self.0);
-        if let Some(Some(l)) = gone {
+        if let Some((_, Some(l))) = gone {
             l.close();
         }
     }
@@ -147,7 +149,7 @@ impl LocalSocket {
             return how;
         }
         Sleep {
-            deadline: now_ns().saturating_add(ms * 1_000_000),
+            deadline: now_ns().saturating_add(ms.saturating_mul(1_000_000)),
             ..how
         }
     }
@@ -160,6 +162,7 @@ impl Socket for LocalSocket {
 
     fn bind(&self, address: &SockAddr) -> Result<()> {
         let text = String::from(name_of(address)?);
+        let owner = user::current().map_or(0, |p| p.identity().real_uid);
         let root = uid() == 0;
         let mut own = self.name.try_lock().ok_or(Errno::EALREADY)?;
         if own.is_some() || self.role.get().is_some() {
@@ -173,10 +176,13 @@ impl Socket for LocalSocket {
             if names.contains_key(&text) {
                 return Err(Errno::EADDRINUSE);
             }
-            if names.len() >= MAX_NAMES && !root {
-                return Err(Errno::ENOBUFS);
+            if !root {
+                let user_count = names.values().filter(|(u, _)| *u == owner).count();
+                if user_count >= MAX_USER_NAMES || names.len() >= MAX_NAMES {
+                    return Err(Errno::ENOBUFS);
+                }
             }
-            names.insert(text.clone(), None);
+            names.insert(text.clone(), (owner, None));
         }
         if root {
             SYSTEM_NAMES.lock().insert(text.clone());
@@ -209,7 +215,7 @@ impl Socket for LocalSocket {
             room: WaitQueue::new(),
         });
         self.role.set(Role::Listener(listener.clone()));
-        if let Some(entry) = NAMES.lock().get_mut(&name.0) {
+        if let Some((_, entry)) = NAMES.lock().get_mut(&name.0) {
             *entry = Some(listener);
         }
         Ok(())
@@ -235,7 +241,7 @@ impl Socket for LocalSocket {
         if self.role.get().is_some() {
             return Err(Errno::EISCONN);
         }
-        let listener = NAMES.lock().get(to).cloned().flatten();
+        let listener = NAMES.lock().get(to).and_then(|(_, l)| l.clone());
         let listener = listener.ok_or(Errno::ECONNREFUSED)?;
         let local = own
             .as_ref()

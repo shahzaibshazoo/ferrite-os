@@ -25,6 +25,7 @@ use fe_vfs::{Entry, Perm};
 /// Bytes handled at a time with interrupts masked.
 const PIECE: usize = 1024;
 const MAX_TERMINALS: usize = 256;
+const MAX_USER_TERMINALS: usize = 64;
 
 /// One terminal with the queues of those who wait for it.
 struct Line {
@@ -40,8 +41,8 @@ struct Line {
 }
 
 static CONSOLE: Once<Arc<Line>> = Once::new();
-/// Numbers of pseudo terminals in use.
-static NUMBERS: SpinLock<Vec<bool>> = SpinLock::new(Vec::new());
+/// Numbers of pseudo terminals in use, storing the owner's real UID.
+static NUMBERS: SpinLock<Vec<Option<u32>>> = SpinLock::new(Vec::new());
 
 /// The program that runs now, as the line discipline sees it. None for kernel threads.
 fn caller() -> Option<Caller> {
@@ -100,13 +101,6 @@ impl Line {
             created: realtime(),
             owner,
         }))
-    }
-
-    /// Runs one step of the line discipline and does afterwards what it asks for.
-    fn step<T>(&self, work: impl FnOnce(&mut Pty) -> Outcome<T>) -> T {
-        let Outcome { value, effects } = work(&mut self.pty.lock());
-        self.apply(&effects);
-        value
     }
 
     /// Called without the lock.
@@ -324,8 +318,62 @@ impl Drop for Line {
         if let Some(n) = self.number
             && let Some(used) = NUMBERS.lock().get_mut(n as usize)
         {
-            *used = false;
+            *used = None;
         }
+    }
+}
+
+impl Terminal for Line {
+    fn acquire(&self, session: i32, group: i32) -> Result<()> {
+        self.pty.lock().acquire(session, group)
+    }
+    fn release(&self, session: i32) {
+        self.pty.lock().release(session);
+    }
+    fn foreground(&self) -> i32 {
+        self.pty.lock().foreground()
+    }
+    fn set_foreground(&self, group: i32) {
+        self.pty.lock().set_foreground(group);
+        self.readers.wake_all();
+    }
+    fn open_controlling(&self) -> Result<Arc<dyn File>> {
+        Err(Errno::ENXIO)
+    }
+    fn may_set_foreground(&self, session: i32, group: i32) -> Result<()> {
+        let who = caller();
+        let tty_session = self.pty.lock().tty().session();
+        if tty_session == 0 || tty_session != session || who.is_none_or(|w| w.session != session) {
+            return Err(Errno::ENOTTY);
+        }
+        if !table::group_in_session(group, session) {
+            return Err(Errno::EPERM);
+        }
+        self.may_change(who)
+    }
+}
+
+/// Controlling-terminal handle stored in a `Session` without pinning an open slave description.
+struct ControllingLine(Arc<Line>);
+
+impl Terminal for ControllingLine {
+    fn acquire(&self, session: i32, group: i32) -> Result<()> {
+        self.0.acquire(session, group)
+    }
+    fn release(&self, session: i32) {
+        self.0.release(session);
+    }
+    fn foreground(&self) -> i32 {
+        self.0.foreground()
+    }
+    fn set_foreground(&self, group: i32) {
+        self.0.set_foreground(group);
+    }
+    fn open_controlling(&self) -> Result<Arc<dyn File>> {
+        self.0.open()
+    }
+    fn may_set_foreground(&self, session: i32, group: i32) -> Result<()> {
+        self.0.may_set_foreground(session, group)
     }
 }
 
@@ -364,24 +412,8 @@ impl File for TerminalEnd {
     fn queues(&self) -> [Option<&WaitQueue>; 3] {
         [Some(&self.0.readers), Some(&self.0.writers), None]
     }
-    fn terminal(&self) -> Option<&dyn Terminal> {
-        Some(self)
-    }
-}
-
-impl Terminal for TerminalEnd {
-    fn acquire(&self, session: i32, group: i32) -> Result<()> {
-        self.0.pty.lock().acquire(session, group)
-    }
-    fn release(&self, session: i32) {
-        self.0.pty.lock().release(session);
-    }
-    fn foreground(&self) -> i32 {
-        self.0.pty.lock().foreground()
-    }
-    fn set_foreground(&self, group: i32) {
-        self.0.pty.lock().set_foreground(group);
-        self.0.readers.wake_all();
+    fn controlling_terminal(&self) -> Option<Arc<dyn Terminal>> {
+        Some(Arc::new(ControllingLine(self.0.clone())))
     }
 }
 
@@ -438,20 +470,27 @@ fn new_pair() -> Result<Arc<MasterEnd>> {
     });
     let number = {
         let mut used = NUMBERS.lock();
-        let i = used.iter().position(|u| !u).unwrap_or(used.len());
+        if owner.0 != 0 {
+            let owned = used.iter().filter(|u| **u == Some(owner.0)).count();
+            if owned >= MAX_USER_TERMINALS {
+                return Err(Errno::ENOSPC);
+            }
+        }
+        let i = used.iter().position(Option::is_none).unwrap_or(used.len());
         if i == MAX_TERMINALS {
             return Err(Errno::ENOSPC);
         }
         if i == used.len() {
-            used.push(true);
+            used.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+            used.push(Some(owner.0));
         } else {
-            used[i] = true;
+            used[i] = Some(owner.0);
         }
         i as u32
     };
     // From here on the number is given back when the line is dropped.
     let line = Line::new(Some(number), owner).inspect_err(|_| {
-        NUMBERS.lock()[number as usize] = false;
+        NUMBERS.lock()[number as usize] = None;
     })?;
     let master = Arc::new(MasterEnd(line.clone()));
     let end = Arc::downgrade(&line);
@@ -503,11 +542,18 @@ fn send_output(line: &Line) {
             pty.master_bytes_ready() > 0 && !pty.tty().is_stopped()
         });
         // Taken first, so that `drain` can tell when the last bytes have left.
-        let _port = uart::PORT.lock();
-        let r = line.pty.lock().master_read(&mut buf);
-        if let Ok(o) = r {
-            line.apply(&o.effects);
-            buf[..o.value].iter().for_each(|&b| uart::send_patiently(b));
+        let effects = {
+            let _port = uart::PORT.lock();
+            let r = line.pty.lock().master_read(&mut buf);
+            if let Ok(o) = r {
+                buf[..o.value].iter().for_each(|&b| uart::send_patiently(b));
+                Some(o.effects)
+            } else {
+                None
+            }
+        };
+        if let Some(effects) = effects {
+            line.apply(&effects);
         }
     }
 }
@@ -541,9 +587,10 @@ pub fn init() -> Result<()> {
     })?;
     // The terminal that the program belongs to, whatever its number is.
     dev::add("tty", Perm::new(0o666), |_| {
-        user::current()
+        let tty = user::current()
             .and_then(|p| table::session_of(p.pid)?.terminal())
-            .ok_or(Errno::ENXIO)
+            .ok_or(Errno::ENXIO)?;
+        tty.open_controlling()
     })?;
     let line = Line::new(None, (0, 0))?;
     CONSOLE.set(line.clone());

@@ -18,10 +18,19 @@ unsafe impl lock_api::RawMutex for RawSleep {
     type GuardMarker = lock_api::GuardNoSend;
 
     fn lock(&self) {
-        if !self.try_lock() {
-            // Cannot fail without a deadline and without interruption.
-            let _ = self.queue.wait_until(Sleep::FOREVER, || self.try_lock());
+        if self.try_lock() {
+            return;
         }
+        // Short adaptive spin avoids sleep/wake queue churn on brief critical sections and
+        // prevents lock convoy stalls under host preemption in QEMU.
+        for _ in 0..64 {
+            if !self.locked.load(Ordering::Relaxed) && self.try_lock() {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        // Cannot fail without a deadline and without interruption.
+        let _ = self.queue.wait_until(Sleep::FOREVER, || self.try_lock());
     }
 
     fn try_lock(&self) -> bool {

@@ -28,30 +28,21 @@ Add a test for each fix: a check in `user/ktest` with its name in a group of `ke
 | 14 | fixed (minor) | `kernel/src/user/shm.rs`, `create` | Shared memory ids used unseeded randomness | Fixed: reserves per-process object count and half-RAM page limit atomically via `ShmSlot` and uses `random::fill_seeded(&mut raw)?`. Tested by selftest `shared memory reserves limits atomically and waits for entropy` and ktest `shm-seeded` |
 | 15 | fixed (minor) | `kernel/src/uart.rs`, `kernel/src/panic.rs` | Concurrent `try_send` calls across cores could race between `FR_TX_FULL` and `DR` write and drop characters on real PL011 hardware | Fixed: serializes `FR_TX_FULL` check, `DR` write, `dsb_st()`, and `Device-nGnRE` `FR` readback under leaf spin lock `TX`, while bypassing the lock only on the panicking core (`panic::is_current_cpu_panicking()`). Verified in QEMU by 4-core SMP mock 16-byte PL011 TX FIFO, readback-order, and panic-owner checks in selftest `uart try_send serializes FIFO check and write across cores` (real BCM2711 PL011 hardware not yet tested on a physical board) |
 
-Not reviewed yet: whether the kernel keeps all promises of `crates/fe-abi`, and everything that was written after the copy for the review
-was made (terminals, IPv4 sockets, disks, the memory policy, the new scheduler queues).
+## 2. Second review (newer kernel subsystems) and Track 40 fixes
 
-## 2. A test that times out on a busy computer
+All newer kernel subsystems (terminals, IPv4 and local sockets, block/SD devices, memory policy and quotas, wait/poll sets, and page-table barriers) were audited and hardened:
 
-The test "sleeping locks exclude across cores" takes about 0.35 s on a quiet laptop and passes. When other work kept the laptop busy, it
-ran into its limit of 30 s in five of six runs. In the sixth it passed after 24 s. So it is slow then, it does not hang.
+* **Device table & PTY lifecycle:** `kernel/src/dev/mod.rs` replaces the append-only device vector with a generation-tagged `DeviceTable` reusing freed slots in O(1). `Session` in `kernel/src/user/table.rs` holds a `ControllingLine` (`Arc<dyn Terminal>`) rather than pinning `TerminalEnd`, so closing all slave descriptors immediately delivers `POLLHUP`/`EIO` to the master while `/dev/tty` still opens a fresh tracked `TerminalEnd` (tested by ktest `pty-eof`). `send_output` releases `uart::PORT` before applying line effects, and non-root PTY creation is capped at 64 per UID.
+* **Syscall & descriptor checks:** `FTRUNCATE` requires `open::WRITE`, `READDIR` requires `open::READ`, `open::APPEND` positions writes at EOF, `WAITPID` validates the status pointer before reaping, datagram `WRITE` rejects payloads above 64 KiB with `EMSGSIZE` (tested by ktests `file-flags` and `dgram-msgsize`), `accept` validates the peer pointer and reserves an FD before dequeuing, `SETPGID` rejects unprivileged parent changes on setuid children, and `SPAWN_FOREGROUND` checks `may_set_foreground` before child creation.
+* **Block devices & SD recovery:** `kernel/src/dev/block.rs` serializes whole-disk and partition mounts plus raw device writes under `MOUNT_LOCK` and per-disk `io_lock`, validates power-of-two sector sizes, uses checked offset arithmetic, and reports byte sizes via `fstat`. `kernel/src/dev/sd.rs` retries transient `add_disk` errors instead of exiting `[sd]`.
+* **Memory barriers, W^X, OOM & per-UID quotas:** `kernel/src/mm/paging.rs` uses `dsb ishst` before installing valid PTEs. `AddressSpace::protect_some` strips `WRITE` and flushes TLBs across cores before `sync_icache` on `RW -> RX`. `make_room` releases `ROOM` before sleeping and prioritizes unprivileged swarms over root processes (selftest `oom victim prefers unprivileged swarms over root`). Non-root per-UID caps bound mapped areas (`8192`), shared memory (`512` objects and quarter of RAM), threads (`512`), PTYs (`64`), and local socket names (`128`) (selftest `per-user quotas bound areas, shm and threads`). `PollSet::try_new` deduplicates wait queues without per-waiter heap boxes (selftest `poll set deduplicates queues and wakes cleanly`).
+* **Sleeping lock contention:** `kernel/src/sync/sleep.rs` adds a 64-iteration adaptive spin checking `locked` before sleeping. Verified in QEMU with three consecutive `kernel/tools/run.sh "selftest=lock panic=0 mem=384" 60` runs: `sleeping locks exclude across cores` finished in 953 ms, 932 ms, and 950 ms.
+* **Zero compiler/clippy warnings:** All unused-code and clippy warnings are resolved (`cargo clippy --offline --release --target aarch64-unknown-none-softfloat -p kernel -- -D warnings` passes cleanly).
 
-* The kernel of commit `67eef34`, from before the review fixes, fails in the same way. So those fixes are not the cause.
-* In one run that failed there were about 5000 switches in 32 s. Two of the twelve threads were done, the others had used 9 to 11 s each.
-* Likely cause, not proven: spin locks serve the cores strictly in order. When the laptop takes the emulated core away whose turn it is, all others
-  spin until it comes back. Real cores are never taken away like this.
-* To prove it: run with `profile=1000`, see `kernel/tools/profile.py`. Then decide between a short spin before sleeping in `sync/sleep.rs` and a longer limit in the test.
+## 3. Status of items previously open
 
-Try it with `kernel/tools/run.sh "selftest=lock panic=0 mem=384" 60`. `selftest=<word>` runs only the tests with that word in the name.
-
-## 3. Still to write
-
-1. **USB.** Wired in `kernel/src/dev/usb/` (`pcie.rs`, `sink.rs`, `mod.rs`) using `fe-pcie`, `fe-xhci` and `fe-usb`.
-   PCIe bring-up calls `mailbox.notify_xhci_reset` for the VL805, restricts BAR MMIO to 32-bit accesses guarded by `pcie.link_up()`, keeps the DMA pool below 960 MiB (`0x3C00_0000`), stops xHCI on shutdown, and exposes `/proc/pci`, `/proc/usb`, and `/proc/bus/usb/devices`.
-   HID keyboard and pointer events feed `dev::input::report` (`/dev/input`) and mass storage mounts via `dev::block::add_disk("usb", ..)` / `remove_disk` (`/dev/usb0`, `/dev/usb0p1`, `/dev/usb0p2`).
-   Tested in QEMU (`raspi4b` with `qemu-xhci`, `usb-kbd`, `usb-tablet`, `usb-storage`) by `kernel/tools/test.sh usb` (`usb-enum`, `usb-hid`, `usb-storage`, `usb-hotplug`, plus `fsck.vfat` and `e2fsck`). Still untested on a real Raspberry Pi 4 (VL805 firmware load, CLKREQ# mode, internal USB 2 hub, Cortex-A72 DMA coherency).
-2. **`/dev/fb0`.** The system calls for the screen exist, the device node does not.
-3. **Pins, buses and AI**, see [pins-and-ai.md](pins-and-ai.md).
-4. The number "new page" of the test group `speed` means nothing at the moment.
-5. A second review, for everything named under 1.
-6. The compiler gives 9 warnings, mostly for functions that nothing uses yet. `DESIGN.md` allows none.
+1. **USB.** Wired in `kernel/src/dev/usb/` (`pcie.rs`, `sink.rs`, `mod.rs`) using `fe-pcie`, `fe-xhci` and `fe-usb`. Tested in QEMU (`raspi4b`) by `kernel/tools/test.sh usb` (`usb-enum`, `usb-hid`, `usb-storage`, `usb-hotplug`, plus `fsck.vfat` and `e2fsck`). Still untested on a real Raspberry Pi 4.
+2. **`/dev/fb0` and `/proc/net_mem`.** Implemented in `kernel/src/dev/screen.rs` (`Perm::owned(0o660, 0, GID_VIDEO)`, raw read/write, dynamic `fstat` size) and `kernel/src/file/proc.rs`. Verified in QEMU by ktest `fb-dev`.
+3. **`speed` benchmark `"new page"`.** Fixed in `user/ktest/src/speed.rs` to allocate fresh 1 MiB anonymous mappings via raw `MMAP`, fault every 4 KiB page via volatile writes, and `MUNMAP` each round (measured 8.9 us/page in QEMU).
+4. **Real-board diagnostics.** Lock-free HDMI boot/panic text console (`dev/screen.rs`, selftest `hdmi console renders glyphs into pixel buffer`), green ACT LED GPIO 42 boot stages and panic blink codes (`dev/board.rs`, `panic.rs`, `main.rs`), and UDP port 6666 log broadcast (`net/inet.rs`, active on real hardware or with `netlog` boot flag). Still untested on a physical Raspberry Pi 4.
+5. **Pins, buses and AI**, see [pins-and-ai.md](pins-and-ai.md).

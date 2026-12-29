@@ -138,7 +138,7 @@ impl InetSocket {
             return how;
         }
         Sleep {
-            deadline: now_ns().saturating_add(ms * 1_000_000),
+            deadline: now_ns().saturating_add(ms.saturating_mul(1_000_000)),
             ..how
         }
     }
@@ -146,8 +146,8 @@ impl InetSocket {
 
 impl Drop for InetSocket {
     fn drop(&mut self) {
-        let _ = stack().close(self.id);
         SOCKETS.lock().remove(&self.id.raw());
+        let _ = stack().close(self.id);
     }
 }
 
@@ -220,7 +220,8 @@ impl Socket for InetSocket {
     fn set_option(&self, option: u32, value: usize) -> Result<()> {
         stack().set_option(self.id, option, value)?;
         if option == SO_RCVTIMEO {
-            self.receive_ms.store(value as u64, Ordering::Relaxed);
+            self.receive_ms
+                .store((value as u64).min(u32::MAX as u64), Ordering::Relaxed);
         }
         Ok(())
     }
@@ -330,6 +331,9 @@ fn run() {
     };
     STACK.set(s);
     READY.wake_all();
+    if !dev::board::is_emulated() || boot_info().has_flag("netlog") {
+        start_netlog();
+    }
     let s = stack();
     if has_card {
         irq::register(fe_genet::IRQ_DEFAULT, 1, || {
@@ -347,6 +351,42 @@ fn run() {
         }
         let how = Sleep::until(next.saturating_mul(1000));
         let _ = WAKE.wait_until(how, || WORK.swap(false, Ordering::SeqCst));
+    }
+}
+
+/// Broadcasts kernel log lines over UDP port 6666 on real boards or when `netlog` is set.
+fn start_netlog() {
+    const NETLOG_PORT: u16 = 6666;
+    if sched::spawn("[netlog]", sched::Class::Fair, || {
+        let Ok(id) = stack().socket(SOCK_DGRAM) else {
+            return;
+        };
+        if stack().set_option(id, SO_BROADCAST, 1).is_err() {
+            let _ = stack().close(id);
+            return;
+        }
+        let target = SockAddr::inet([255, 255, 255, 255], NETLOG_PORT);
+        let mut at = crate::log::start();
+        let mut buf = [0u8; 1024];
+        loop {
+            let _ = crate::log::queue().wait_until(Sleep::FOREVER, || crate::log::end() > at);
+            let (n, next) = crate::log::read(at, &mut buf);
+            if n == 0 {
+                at = next;
+                continue;
+            }
+            match stack().send_to(id, &buf[..n], Some(&target)) {
+                Ok(_) => at = next,
+                Err(_) => {
+                    // Interface not configured yet or TX queue full; back off briefly.
+                    sched::sleep_ns(250_000_000);
+                }
+            }
+        }
+    })
+    .is_err()
+    {
+        warn!("net: no memory for the netlog thread");
     }
 }
 

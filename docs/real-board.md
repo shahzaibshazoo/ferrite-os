@@ -34,7 +34,10 @@ The boot partition also needs `setup.conf` with a user and a password hash or an
 
 * The log of the start before survives a warm restart in `/proc/last_log`.
 * The serial port is on pins 8 (transmit) and 10 (receive), 115200 baud.
-* Planned, not written: blink codes of the green light, the log on HDMI, the log as UDP broadcast on port 6666, the log as a file on the boot partition.
+* **Green ACT LED (GPIO 42):** turns solid ON once the kernel MMU and linear map are up (`kmain`), turns OFF when handing off to `/bin/init`, and blinks a 4-flash repeating code during the panic restart countdown (`panic=<seconds>` with `seconds > 0`). Implemented via `fe_bcm::ActivityLed`, not yet observed on a physical board.
+* **HDMI boot and panic console:** when the firmware reports a connected monitor, kernel log lines render directly into the framebuffer using an 8x8 bitmap font until userspace maps the screen (`FB_MAP`) or writes `/dev/fb0`. On a kernel panic, rendering is forced in red text without taking any locks. Tested in QEMU against an in-memory buffer (`selftest: hdmi console renders glyphs into pixel buffer`), not yet observed on physical HDMI output.
+* **UDP log broadcast (port 6666):** once the network stack initializes on a real board (non-zero serial number) or when `netlog` is on the kernel command line, `[netlog]` broadcasts kernel log chunks to `255.255.255.255:6666`.
+* Planned, not written: saving the kernel log as a file on the boot partition.
 
 ## What only the board can show
 

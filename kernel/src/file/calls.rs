@@ -118,7 +118,11 @@ pub(crate) fn write_with(
     if at.is_some() && !positioned {
         return Err(Errno::ESPIPE);
     }
+    if object.socket().is_some_and(|s| !s.is_stream()) && len > CHUNK {
+        return Err(Errno::EMSGSIZE);
+    }
     let mut buf = buffer(len.min(CHUNK))?;
+    let append = positioned && at.is_none() && (file.flags() & open::APPEND != 0);
     let mut shared = (positioned && at.is_none()).then(|| file.position.lock());
     let mut own = at.unwrap_or(0);
     let at = match &mut shared {
@@ -131,6 +135,15 @@ pub(crate) fn write_with(
         let mut result = fetch(done, &mut buf[..n]);
         let mut sent = 0;
         while sent < n && result.is_ok() {
+            if append {
+                match object.size() {
+                    Ok(end) => *at = end,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
             match object.write(at, &buf[sent..n], file.how()) {
                 Ok(0) => result = Err(Errno::EIO),
                 Ok(k) => sent += k,
@@ -227,6 +240,7 @@ pub fn stat_open(c: &Call) -> Result<usize> {
 /// READDIR
 pub fn read_dir(c: &Call) -> Result<usize> {
     let file = c.file(0)?;
+    file.need(open::READ)?;
     let mut buf = buffer(c.args[2].min(CHUNK))?;
     let mut at = file.position.lock();
     let mut next = *at;
@@ -303,6 +317,7 @@ pub fn read_link(c: &Call) -> Result<usize> {
 
 pub fn truncate(c: &Call) -> Result<usize> {
     let file = c.file(0)?;
+    file.need(open::WRITE)?;
     file.object().truncate(c.args[1] as u64).map(|()| 0)
 }
 
@@ -425,7 +440,8 @@ pub fn poll(c: &Call) -> Result<usize> {
         return Err(Errno::EINVAL);
     }
     let how = Sleep::for_user(c.args[2] as u64);
-    let mut list = Vec::with_capacity(count);
+    let mut list = Vec::new();
+    list.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
     for i in 0..count {
         let e: PollFd = c.space().get(c.args[0] + i * size_of::<PollFd>())?;
         let file = if e.fd < 0 {
@@ -440,8 +456,9 @@ pub fn poll(c: &Call) -> Result<usize> {
         .filter_map(|(_, f)| f.as_ref())
         .flat_map(|f| f.object().queues())
         .flatten();
-    let mut set = PollSet::new(queues);
-    let mut found = Vec::with_capacity(count);
+    let mut set = PollSet::try_new(queues)?;
+    let mut found = Vec::new();
+    found.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
     let result = set.wait_until(how, || {
         found.clear();
         found.extend(list.iter().map(|(e, f)| match f {

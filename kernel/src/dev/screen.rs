@@ -2,15 +2,19 @@
 
 use super::board;
 use crate::arch::dsb_st;
-use crate::mm::PAGE_SIZE;
+use crate::file::File;
 use crate::mm::paging::Prot;
 use crate::mm::space::{AddressSpace, Backing, MappingCount, SharedMemory};
-use crate::sync::SleepLock;
+use crate::mm::{PAGE_SIZE, phys_to_virt};
+use crate::sync::{Sleep, SleepLock};
 use crate::user::calls::Call;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use fe_abi::fs::{FileType, Stat};
 use fe_abi::sys::{FbInfo, GID_VIDEO};
 use fe_abi::{Errno, Result};
 use fe_bcm::{ChannelOrder, Display, FrameBuffer, ModeRequest, Size};
+use fe_vfs::Perm;
 
 const DEFAULT: Size = Size {
     width: 1280,
@@ -40,6 +44,265 @@ struct Screen {
 }
 
 static SCREEN: SleepLock<Option<Screen>> = SleepLock::new(None);
+
+/// Lock-free snapshot of the firmware framebuffer for boot and panic HDMI text output.
+static CONSOLE_BASE: AtomicUsize = AtomicUsize::new(0);
+static CONSOLE_WIDTH: AtomicU32 = AtomicU32::new(0);
+static CONSOLE_HEIGHT: AtomicU32 = AtomicU32::new(0);
+static CONSOLE_STRIDE: AtomicU32 = AtomicU32::new(0);
+static CONSOLE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CONSOLE_COL: AtomicU32 = AtomicU32::new(0);
+static CONSOLE_ROW: AtomicU32 = AtomicU32::new(0);
+
+/// Minimal 8x8 ASCII bitmap font (0x20..=0x7E) for HDMI boot and panic messages.
+const FONT_W: u32 = 8;
+const FONT_H: u32 = 8;
+
+fn glyph_row(ch: u8, row: usize) -> u8 {
+    // Compact 5x7 glyphs centered in 8x8 cells, covering ASCII 0x20..=0x7E.
+    const GLYPHS: [[u8; 7]; 95] = [
+        [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // ' '
+        [0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18], // '!'
+        [0x6C, 0x6C, 0x24, 0x00, 0x00, 0x00, 0x00], // '"'
+        [0x6C, 0xFE, 0x6C, 0x6C, 0xFE, 0x6C, 0x00], // '#'
+        [0x18, 0x3E, 0x60, 0x3C, 0x06, 0x7C, 0x18], // '$'
+        [0x62, 0x64, 0x08, 0x10, 0x26, 0x46, 0x00], // '%'
+        [0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76], // '&'
+        [0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00], // '''
+        [0x0C, 0x18, 0x30, 0x30, 0x30, 0x18, 0x0C], // '('
+        [0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x18, 0x30], // ')'
+        [0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00], // '*'
+        [0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00], // '+'
+        [0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30], // ','
+        [0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00], // '-'
+        [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18], // '.'
+        [0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x00], // '/'
+        [0x3C, 0x66, 0x6E, 0x76, 0x66, 0x66, 0x3C], // '0'
+        [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E], // '1'
+        [0x3C, 0x66, 0x06, 0x1C, 0x30, 0x60, 0x7E], // '2'
+        [0x3C, 0x66, 0x06, 0x1C, 0x06, 0x66, 0x3C], // '3'
+        [0x0C, 0x1C, 0x3C, 0x6C, 0x7E, 0x0C, 0x0C], // '4'
+        [0x7E, 0x60, 0x7C, 0x06, 0x06, 0x66, 0x3C], // '5'
+        [0x3C, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x3C], // '6'
+        [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x30, 0x30], // '7'
+        [0x3C, 0x66, 0x66, 0x3C, 0x66, 0x66, 0x3C], // '8'
+        [0x3C, 0x66, 0x66, 0x3E, 0x06, 0x0C, 0x38], // '9'
+        [0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00], // ':'
+        [0x00, 0x18, 0x18, 0x00, 0x18, 0x18, 0x30], // ';'
+        [0x06, 0x0C, 0x18, 0x30, 0x18, 0x0C, 0x06], // '<'
+        [0x00, 0x00, 0x7E, 0x00, 0x7E, 0x00, 0x00], // '='
+        [0x60, 0x30, 0x18, 0x0C, 0x18, 0x30, 0x60], // '>'
+        [0x3C, 0x66, 0x0C, 0x18, 0x18, 0x00, 0x18], // '?'
+        [0x3C, 0x66, 0x6E, 0x6A, 0x6E, 0x60, 0x3C], // '@'
+        [0x18, 0x3C, 0x66, 0x66, 0x7E, 0x66, 0x66], // 'A'
+        [0x7C, 0x66, 0x66, 0x7C, 0x66, 0x66, 0x7C], // 'B'
+        [0x3C, 0x66, 0x60, 0x60, 0x60, 0x66, 0x3C], // 'C'
+        [0x78, 0x6C, 0x66, 0x66, 0x66, 0x6C, 0x78], // 'D'
+        [0x7E, 0x60, 0x60, 0x7C, 0x60, 0x60, 0x7E], // 'E'
+        [0x7E, 0x60, 0x60, 0x7C, 0x60, 0x60, 0x60], // 'F'
+        [0x3C, 0x66, 0x60, 0x6E, 0x66, 0x66, 0x3E], // 'G'
+        [0x66, 0x66, 0x66, 0x7E, 0x66, 0x66, 0x66], // 'H'
+        [0x3C, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C], // 'I'
+        [0x1E, 0x0C, 0x0C, 0x0C, 0x6C, 0x6C, 0x38], // 'J'
+        [0x66, 0x6C, 0x78, 0x70, 0x78, 0x6C, 0x66], // 'K'
+        [0x60, 0x60, 0x60, 0x60, 0x60, 0x60, 0x7E], // 'L'
+        [0x63, 0x77, 0x7F, 0x6B, 0x63, 0x63, 0x63], // 'M'
+        [0x66, 0x76, 0x7E, 0x7E, 0x6E, 0x66, 0x66], // 'N'
+        [0x3C, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C], // 'O'
+        [0x7C, 0x66, 0x66, 0x7C, 0x60, 0x60, 0x60], // 'P'
+        [0x3C, 0x66, 0x66, 0x66, 0x6A, 0x6C, 0x36], // 'Q'
+        [0x7C, 0x66, 0x66, 0x7C, 0x6C, 0x66, 0x66], // 'R'
+        [0x3C, 0x66, 0x60, 0x3C, 0x06, 0x66, 0x3C], // 'S'
+        [0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18], // 'T'
+        [0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x3C], // 'U'
+        [0x66, 0x66, 0x66, 0x66, 0x66, 0x3C, 0x18], // 'V'
+        [0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63], // 'W'
+        [0x66, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0x66], // 'X'
+        [0x66, 0x66, 0x66, 0x3C, 0x18, 0x18, 0x18], // 'Y'
+        [0x7E, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x7E], // 'Z'
+        [0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C], // '['
+        [0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x00], // '\'
+        [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C], // ']'
+        [0x18, 0x3C, 0x66, 0x00, 0x00, 0x00, 0x00], // '^'
+        [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7E], // '_'
+        [0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00], // '`'
+        [0x00, 0x00, 0x3C, 0x06, 0x3E, 0x66, 0x3E], // 'a'
+        [0x60, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x7C], // 'b'
+        [0x00, 0x00, 0x3C, 0x60, 0x60, 0x60, 0x3C], // 'c'
+        [0x06, 0x06, 0x3E, 0x66, 0x66, 0x66, 0x3E], // 'd'
+        [0x00, 0x00, 0x3C, 0x66, 0x7E, 0x60, 0x3C], // 'e'
+        [0x1C, 0x30, 0x7C, 0x30, 0x30, 0x30, 0x30], // 'f'
+        [0x00, 0x00, 0x3E, 0x66, 0x66, 0x3E, 0x06], // 'g'
+        [0x60, 0x60, 0x7C, 0x66, 0x66, 0x66, 0x66], // 'h'
+        [0x18, 0x00, 0x38, 0x18, 0x18, 0x18, 0x3C], // 'i'
+        [0x0C, 0x00, 0x1C, 0x0C, 0x0C, 0x6C, 0x38], // 'j'
+        [0x60, 0x60, 0x66, 0x6C, 0x78, 0x6C, 0x66], // 'k'
+        [0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C], // 'l'
+        [0x00, 0x00, 0x66, 0x7F, 0x6B, 0x63, 0x63], // 'm'
+        [0x00, 0x00, 0x7C, 0x66, 0x66, 0x66, 0x66], // 'n'
+        [0x00, 0x00, 0x3C, 0x66, 0x66, 0x66, 0x3C], // 'o'
+        [0x00, 0x00, 0x7C, 0x66, 0x66, 0x7C, 0x60], // 'p'
+        [0x00, 0x00, 0x3E, 0x66, 0x66, 0x3E, 0x06], // 'q'
+        [0x00, 0x00, 0x7C, 0x66, 0x60, 0x60, 0x60], // 'r'
+        [0x00, 0x00, 0x3E, 0x60, 0x3C, 0x06, 0x7C], // 's'
+        [0x30, 0x30, 0x7C, 0x30, 0x30, 0x30, 0x1C], // 't'
+        [0x00, 0x00, 0x66, 0x66, 0x66, 0x66, 0x3E], // 'u'
+        [0x00, 0x00, 0x66, 0x66, 0x66, 0x3C, 0x18], // 'v'
+        [0x00, 0x00, 0x63, 0x63, 0x6B, 0x7F, 0x36], // 'w'
+        [0x00, 0x00, 0x66, 0x3C, 0x18, 0x3C, 0x66], // 'x'
+        [0x00, 0x00, 0x66, 0x66, 0x66, 0x3E, 0x0C], // 'y'
+        [0x00, 0x00, 0x7E, 0x0C, 0x18, 0x30, 0x7E], // 'z'
+        [0x0E, 0x18, 0x18, 0x70, 0x18, 0x18, 0x0E], // '{'
+        [0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x18], // '|'
+        [0x70, 0x18, 0x18, 0x0E, 0x18, 0x18, 0x70], // '}'
+        [0x32, 0x4C, 0x00, 0x00, 0x00, 0x00, 0x00], // '~'
+    ];
+    if row >= 7 {
+        return 0;
+    }
+    let idx = if (0x20..=0x7E).contains(&ch) {
+        (ch - 0x20) as usize
+    } else {
+        (b'?' - 0x20) as usize
+    };
+    GLYPHS[idx][row]
+}
+
+fn draw_cell(base: *mut u8, stride: u32, col: u32, row: u32, ch: u8, fg: u32, bg: u32) {
+    let px = col * FONT_W;
+    let py = row * FONT_H;
+    for gy in 0..FONT_H {
+        let bits = glyph_row(ch, gy as usize);
+        let line_off = (py + gy) as usize * stride as usize + px as usize * 4;
+        for gx in 0..FONT_W {
+            let color = if (bits & (0x80 >> gx)) != 0 { fg } else { bg };
+            // SAFETY: caller guarantees (col, row) is within (width/8, height/8) of `base`.
+            unsafe {
+                (base.add(line_off + gx as usize * 4) as *mut u32).write_volatile(color);
+            }
+        }
+    }
+}
+
+fn clear_row(base: *mut u8, width: u32, stride: u32, row: u32, bg: u32) {
+    let py = row * FONT_H;
+    for gy in 0..FONT_H {
+        let line_off = (py + gy) as usize * stride as usize;
+        for px in 0..width {
+            // SAFETY: caller guarantees row is within height/8 of `base`.
+            unsafe {
+                (base.add(line_off + px as usize * 4) as *mut u32).write_volatile(bg);
+            }
+        }
+    }
+}
+
+pub(crate) struct ConsoleSurface {
+    pub base: *mut u8,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub fg: u32,
+    pub bg: u32,
+}
+
+/// Renders `text` into a 32-bit XRGB/ARGB pixel buffer at `(col, row)`, returning updated `(col, row)`.
+pub(crate) fn render_text_to_fb(fb: &ConsoleSurface, col: &mut u32, row: &mut u32, text: &[u8]) {
+    let cols = fb.width / FONT_W;
+    let rows = fb.height / FONT_H;
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    for &b in text {
+        match b {
+            b'\r' => *col = 0,
+            b'\n' => {
+                *col = 0;
+                *row = (*row + 1) % rows;
+                clear_row(fb.base, fb.width, fb.stride, *row, fb.bg);
+            }
+            b'\t' => {
+                let next = (*col + 4) & !3;
+                while *col < next && *col < cols {
+                    draw_cell(fb.base, fb.stride, *col, *row, b' ', fb.fg, fb.bg);
+                    *col += 1;
+                }
+            }
+            _ => {
+                if *col >= cols {
+                    *col = 0;
+                    *row = (*row + 1) % rows;
+                    clear_row(fb.base, fb.width, fb.stride, *row, fb.bg);
+                }
+                draw_cell(fb.base, fb.stride, *col, *row, b, fb.fg, fb.bg);
+                *col += 1;
+            }
+        }
+    }
+}
+
+fn publish_console_fb(screen: Option<&Screen>, enable: bool) {
+    match screen {
+        Some(s) => match s.memory {
+            Memory::Firmware(phys) => {
+                CONSOLE_WIDTH.store(s.info.width, Ordering::Relaxed);
+                CONSOLE_HEIGHT.store(s.info.height, Ordering::Relaxed);
+                CONSOLE_STRIDE.store(s.info.stride, Ordering::Relaxed);
+                CONSOLE_BASE.store(phys_to_virt(phys), Ordering::Release);
+                if enable {
+                    CONSOLE_COL.store(0, Ordering::Relaxed);
+                    CONSOLE_ROW.store(0, Ordering::Relaxed);
+                    CONSOLE_ACTIVE.store(true, Ordering::Release);
+                }
+            }
+            Memory::FirmwareLost | Memory::Ordinary(_) => {
+                CONSOLE_ACTIVE.store(false, Ordering::Release);
+                CONSOLE_BASE.store(0, Ordering::Release);
+            }
+        },
+        None => {
+            CONSOLE_ACTIVE.store(false, Ordering::Release);
+            CONSOLE_BASE.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Writes kernel log text to the firmware HDMI framebuffer during early boot or on panic.
+/// Lock-free and safe to call from the panic handler after other cores have stopped.
+pub fn console_write(bytes: &[u8], force_panic: bool) {
+    if bytes.is_empty() {
+        return;
+    }
+    if !force_panic && !CONSOLE_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let base = CONSOLE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    let width = CONSOLE_WIDTH.load(Ordering::Relaxed);
+    let height = CONSOLE_HEIGHT.load(Ordering::Relaxed);
+    let stride = CONSOLE_STRIDE.load(Ordering::Relaxed);
+    let mut col = CONSOLE_COL.load(Ordering::Relaxed);
+    let mut row = CONSOLE_ROW.load(Ordering::Relaxed);
+    let (fg, bg) = if force_panic {
+        (0x00FF_5555, 0x0018_0808)
+    } else {
+        (0x00E6_EDF3, 0x0010_1418)
+    };
+    let fb = ConsoleSurface {
+        base: base as *mut u8,
+        width,
+        height,
+        stride,
+        fg,
+        bg,
+    };
+    render_text_to_fb(&fb, &mut col, &mut row, bytes);
+    CONSOLE_COL.store(col, Ordering::Relaxed);
+    CONSOLE_ROW.store(row, Ordering::Relaxed);
+    dsb_st();
+}
 
 fn validate_firmware_fb(fb: FrameBuffer) -> Option<FrameBuffer> {
     if fb.base == 0 || !fb.base.is_multiple_of(PAGE_SIZE as u64) {
@@ -219,6 +482,7 @@ fn change_mode_locked(
                         // Do not keep a dangling physical address; mark unmappable until a
                         // subsequent `set_mode` succeeds.
                         s.memory = Memory::FirmwareLost;
+                        publish_console_fb(None, false);
                     }
                     return Err(Errno::EIO);
                 }
@@ -228,6 +492,7 @@ fn change_mode_locked(
     };
     let info = new.info;
     let old = slot.replace(new);
+    publish_console_fb(slot.as_ref(), false);
     Ok((info, old))
 }
 
@@ -257,6 +522,85 @@ fn first_size() -> Size {
     }
 }
 
+/// Device node `/dev/fb0` providing raw read/write access to the active screen buffer.
+struct FbDevice;
+
+impl File for FbDevice {
+    fn stat(&self) -> Result<Stat> {
+        let guard = SCREEN.lock();
+        let s = guard.as_ref().ok_or(Errno::ENODEV)?;
+        if matches!(s.memory, Memory::FirmwareLost) {
+            return Err(Errno::ENODEV);
+        }
+        Ok(Stat {
+            mode: 0o660,
+            uid: 0,
+            gid: GID_VIDEO,
+            nlink: 1,
+            size: s.info.size,
+            kind: FileType::CharDev,
+            ..Stat::default()
+        })
+    }
+
+    fn size(&self) -> Result<u64> {
+        let guard = SCREEN.lock();
+        let s = guard.as_ref().ok_or(Errno::ENODEV)?;
+        if matches!(s.memory, Memory::FirmwareLost) {
+            return Err(Errno::ENODEV);
+        }
+        Ok(s.info.size)
+    }
+
+    fn read(&self, at: &mut u64, buf: &mut [u8], _how: Sleep) -> Result<usize> {
+        let guard = SCREEN.lock();
+        let s = guard.as_ref().ok_or(Errno::ENODEV)?;
+        let total = s.info.size as usize;
+        let offset = usize::try_from(*at).unwrap_or(total);
+        if offset >= total {
+            return Ok(0);
+        }
+        let n = buf.len().min(total - offset);
+        let read = match &s.memory {
+            Memory::Firmware(phys) => {
+                let src = (phys_to_virt(*phys) + offset) as *const u8;
+                // SAFETY: `offset + n <= s.info.size` and `s.memory` is held under `SCREEN`.
+                unsafe { core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), n) };
+                n
+            }
+            Memory::FirmwareLost => return Err(Errno::ENODEV),
+            Memory::Ordinary(m) => m.read_at(offset, &mut buf[..n]),
+        };
+        *at = at.saturating_add(read as u64);
+        Ok(read)
+    }
+
+    fn write(&self, at: &mut u64, buf: &[u8], _how: Sleep) -> Result<usize> {
+        let guard = SCREEN.lock();
+        let s = guard.as_ref().ok_or(Errno::ENODEV)?;
+        let total = s.info.size as usize;
+        let offset = usize::try_from(*at).unwrap_or(total);
+        if offset >= total {
+            return Ok(0);
+        }
+        let n = buf.len().min(total - offset);
+        let written = match &s.memory {
+            Memory::Firmware(phys) => {
+                CONSOLE_ACTIVE.store(false, Ordering::Release);
+                let dst = (phys_to_virt(*phys) + offset) as *mut u8;
+                // SAFETY: `offset + n <= s.info.size` and `s.memory` is held under `SCREEN`.
+                unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n) };
+                dsb_st();
+                n
+            }
+            Memory::FirmwareLost => return Err(Errno::ENODEV),
+            Memory::Ordinary(m) => m.write_at(offset, &buf[..n]),
+        };
+        *at = at.saturating_add(written as u64);
+        Ok(written)
+    }
+}
+
 pub fn init() {
     match open_mode(first_size()) {
         Ok(s) => {
@@ -270,7 +614,13 @@ pub fn init() {
                     ""
                 }
             );
+            publish_console_fb(Some(&s), true);
             *SCREEN.lock() = Some(s);
+            if let Err(e) = super::add("fb0", Perm::owned(0o660, 0, GID_VIDEO), |_| {
+                Ok(Arc::new(FbDevice))
+            }) {
+                warn!("screen: /dev/fb0: {}", e.message());
+            }
         }
         Err(e) => error!("screen: {}", e.message()),
     }
@@ -303,7 +653,10 @@ pub fn map(c: &Call) -> Result<usize> {
     allowed(c)?;
     let s = SCREEN.lock();
     let s = s.as_ref().ok_or(Errno::ENODEV)?;
-    map_screen(c.space(), s)
+    let at = map_screen(c.space(), s)?;
+    // Hand display ownership to userspace; panic output still forces rendering.
+    CONSOLE_ACTIVE.store(false, Ordering::Release);
+    Ok(at)
 }
 
 /// FB_SETMODE. Refuses with EBUSY while any process holds a mapping of the current buffer.

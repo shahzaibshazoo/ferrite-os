@@ -7,6 +7,7 @@ use crate::mm::space::{Backing, shared_bytes};
 use crate::mm::{PAGE_SIZE, frame};
 use crate::sched;
 use crate::sync::SleepLock;
+use alloc::collections::BTreeMap;
 use fe_abi::process::{PROT_EXEC, PROT_READ, PROT_WRITE, SIGKILL, WaitStatus};
 use fe_abi::{Errno, Result, USER_END};
 
@@ -62,30 +63,62 @@ fn weight(p: &Process) -> usize {
 /// negative nice value belong to the system and come last, the first process is never chosen.
 ///
 /// Called at the edge to user mode, where no locks are held. Returns whether there is memory again.
+/// Picks the process to end when memory runs out. Unprivileged users come before root so a
+/// multi-process unprivileged swarm cannot force a root daemon out, system processes with negative
+/// nice values come last within their privilege class, and PID 1 is never chosen.
+pub(crate) fn choose_victim(
+    all: &[alloc::sync::Arc<Process>],
+) -> Option<alloc::sync::Arc<Process>> {
+    let mut uid_weight: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut weights: alloc::vec::Vec<(usize, u32, usize)> = alloc::vec::Vec::new();
+    for (idx, p) in all.iter().enumerate() {
+        let uid = p.identity().real_uid;
+        let w = weight(p);
+        *uid_weight.entry(uid).or_insert(0) =
+            uid_weight.get(&uid).copied().unwrap_or(0).saturating_add(w);
+        weights.push((idx, uid, w));
+    }
+    weights
+        .into_iter()
+        .filter(|&(idx, _, _)| all[idx].pid != 1)
+        .max_by_key(|&(idx, uid, w)| {
+            let p = &all[idx];
+            (
+                uid != 0,
+                p.nice() >= 0,
+                uid_weight.get(&uid).copied().unwrap_or(w),
+                w,
+            )
+        })
+        .map(|(idx, _, _)| all[idx].clone())
+}
+
 pub fn make_room(me: &Process) -> bool {
-    let _one = ROOM.lock();
     for _ in 0..5 {
-        if !frame::is_short() {
-            return true;
+        if me.is_ending() {
+            return false;
         }
-        let all = table::all();
-        if !all.iter().any(|p| p.is_ending()) {
-            let Some(p) = all
-                .iter()
-                .filter(|p| p.pid != 1)
-                .max_by_key(|p| (p.nice() >= 0, weight(p)))
-            else {
-                return false;
-            };
-            warn!(
-                "out of memory: ending {} ({}), which uses {} MiB",
-                p.name,
-                p.pid,
-                weight(p) >> 20
-            );
-            p.begin_end(WaitStatus::Killed(SIGKILL));
+        {
+            let _one = ROOM.lock();
+            if !frame::is_short() {
+                return true;
+            }
+            let all = table::all();
+            if !all.iter().any(|p| p.is_ending()) {
+                let Some(p) = choose_victim(&all) else {
+                    return false;
+                };
+                warn!(
+                    "out of memory: ending {} ({}), which uses {} MiB",
+                    p.name,
+                    p.pid,
+                    weight(&p) >> 20
+                );
+                p.begin_end(WaitStatus::Killed(SIGKILL));
+            }
         }
-        drop(all);
+        // Wait without holding ROOM so a chosen victim can observe `me.is_ending()` and release its
+        // frames instead of deadlocking behind ROOM.
         for _ in 0..500 {
             if me.is_ending() {
                 // Its own memory comes back only after this thread has ended.
