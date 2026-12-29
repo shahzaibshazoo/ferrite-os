@@ -662,7 +662,11 @@ pub fn wait_for_ssh_banner(port: u16, timeout: Duration) -> Result<String, Xtask
                 let mut buf = [0u8; 256];
                 match stream.read(&mut buf) {
                     Ok(n) if n > 0 => {
-                        let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                        let line_bytes = buf[..n]
+                            .split(|&b| b == b'\r' || b == b'\n')
+                            .next()
+                            .unwrap_or(&buf[..n]);
+                        let banner = String::from_utf8_lossy(line_bytes).trim().to_string();
                         if banner.starts_with("SSH-") {
                             return Ok(banner);
                         }

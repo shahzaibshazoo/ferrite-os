@@ -4,6 +4,12 @@
 rustflags = [
   "-C", "target-cpu=cortex-a72",
   "-C", "target-feature=-aes,-sha2",
+  "--cfg", "aes_backend=\"soft\"",
+  "--cfg", "polyval_backend=\"soft\"",
+  "--cfg", "sha2_backend=\"soft\"",
+  "--cfg", "sha1_backend=\"soft\"",
+  "--cfg", "md5_backend=\"soft\"",
+  "--cfg", "keccak_backend=\"soft\"",
   "-C", "link-arg=-Tuser/user.ld",
   "-C", "relocation-model=static",
 ]

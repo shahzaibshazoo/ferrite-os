@@ -1452,12 +1452,19 @@ impl QemuSession {
         stdin.flush().map_err(|e| XtaskError::io("serial flush", e))
     }
 
-    /// Writes a line terminated by `\n` to the guest serial stdin.
+    /// Writes a line terminated by `\n` to the guest serial stdin, paced to avoid PL011 RX FIFO overruns.
     pub fn send_line(&mut self, line: &str) -> Result<(), XtaskError> {
         let mut bytes = Vec::with_capacity(line.len() + 1);
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
-        self.write_bytes(&bytes)
+        if bytes.len() <= 16 {
+            return self.write_bytes(&bytes);
+        }
+        for chunk in bytes.chunks(12) {
+            self.write_bytes(chunk)?;
+            thread::sleep(Duration::from_millis(8));
+        }
+        Ok(())
     }
 
     /// Closes guest serial stdin (sending EOF).
