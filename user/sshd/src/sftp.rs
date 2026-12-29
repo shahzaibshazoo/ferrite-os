@@ -380,8 +380,22 @@ struct DirItem {
 }
 
 struct OpenDir {
-    entries: Vec<DirItem>,
-    cursor: usize,
+    path: String,
+    dev: u32,
+    ino: u64,
+    iter: fs::ReadDir,
+    pending_dots: VecDeque<DirItem>,
+    done: bool,
+}
+
+impl OpenDir {
+    fn verified_stat(&self) -> Result<Stat, Errno> {
+        let meta = fs::symlink_metadata(&self.path)?;
+        if meta.is_symlink() || !meta.is_dir() || meta.dev() != self.dev || meta.ino() != self.ino {
+            return Err(Errno::EACCES);
+        }
+        Ok(*meta.stat())
+    }
 }
 
 enum Handle {
@@ -495,21 +509,67 @@ impl SftpSession {
         Ok(joined)
     }
 
-    /// Canonicalize the parent of `target` and attach its leaf name so the
-    /// resulting path has no relative segments or intermediate symlinks.
-    fn canonical_target_path(&self, raw: &str) -> Result<String, Errno> {
+    /// Resolve intermediate path components and symlinks on disk before
+    /// collapsing `..`, returning a canonical target path whose parent exists.
+    fn canonical_target_path(&self, raw: &str, follow_last: bool) -> Result<String, Errno> {
+        const MAX_SYMLINKS: usize = 40;
         let joined = self.resolve_path(raw)?;
-        if let Ok(canon) = fs::canonicalize(&joined) {
-            return Ok(canon);
+        let full = if path::is_absolute(&joined) {
+            joined
+        } else {
+            path::join(&env::current_dir()?, &joined)
+        };
+        let trailing_slash = full.len() > 1 && full.ends_with('/');
+        let mut todo: VecDeque<String> = full
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+            .collect();
+        let mut done = String::from("/");
+        let mut links = 0usize;
+
+        while let Some(name) = todo.pop_front() {
+            match name.as_str() {
+                "" | "." => {}
+                ".." => {
+                    // `done` has already resolved all symlinks, so parent is exact.
+                    done = path::parent(&done).unwrap_or("/").to_string();
+                }
+                _ => {
+                    let next = path::join(&done, &name);
+                    let is_last = todo.is_empty() && !trailing_slash;
+                    match fs::symlink_metadata(&next) {
+                        Ok(meta) if meta.is_symlink() => {
+                            if is_last && !follow_last {
+                                return Ok(next);
+                            }
+                            links += 1;
+                            if links > MAX_SYMLINKS {
+                                return Err(Errno::ELOOP);
+                            }
+                            let target = fs::read_link(&next)?;
+                            if path::is_absolute(&target) {
+                                done = String::from("/");
+                            }
+                            for part in target.split('/').filter(|c| !c.is_empty()).rev() {
+                                todo.push_front(part.to_string());
+                            }
+                        }
+                        Ok(meta) => {
+                            if (!todo.is_empty() || trailing_slash) && !meta.is_dir() {
+                                return Err(Errno::ENOTDIR);
+                            }
+                            done = next;
+                        }
+                        Err(Errno::ENOENT) if is_last => {
+                            return Ok(next);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
         }
-        let clean = path::normalize(&joined);
-        let parent = path::parent(&clean).unwrap_or("/");
-        let leaf = path::file_name(&clean).ok_or(Errno::EINVAL)?;
-        if leaf == "." || leaf == ".." {
-            return Err(Errno::EINVAL);
-        }
-        let canon_parent = fs::canonicalize(parent)?;
-        Ok(path::join(&canon_parent, leaf))
+        Ok(done)
     }
 
     fn op_open(&mut self, id: u32, r: &mut WireReader<'_>) -> Vec<u8> {
@@ -517,11 +577,6 @@ impl SftpSession {
         else {
             return status_packet(id, SSH_FX_BAD_MESSAGE, "Malformed OPEN request");
         };
-        let target_path = match self.canonical_target_path(raw_path) {
-            Ok(p) => p,
-            Err(e) => return errno_status(id, e),
-        };
-
         let read = pflags & SSH_FXF_READ != 0;
         let write = pflags & SSH_FXF_WRITE != 0;
         let append = pflags & SSH_FXF_APPEND != 0;
@@ -532,6 +587,11 @@ impl SftpSession {
         if !read && !write && !append {
             return status_packet(id, SSH_FX_FAILURE, "No open mode requested");
         }
+
+        let target_path = match self.canonical_target_path(raw_path, !(creat && excl)) {
+            Ok(p) => p,
+            Err(e) => return errno_status(id, e),
+        };
 
         let mut opts = fs::OpenOptions::new();
         opts.read(read);
@@ -549,7 +609,7 @@ impl SftpSession {
         if trunc && !(creat && excl) {
             opts.truncate(true);
         }
-        let mode = attrs.permissions.map_or(0o666, |p| p & 0o7777);
+        let mode = attrs.permissions.map_or(0o666, |p| p & 0o0777);
         opts.mode(mode);
 
         let existed = fs::symlink_metadata(&target_path).is_ok();
@@ -568,10 +628,6 @@ impl SftpSession {
         // Canonicalize the actual opened target so subsequent FSETSTAT / fstatvfs
         // operate on the real file and verify (dev, ino).
         let stored_path = fs::canonicalize(&target_path).unwrap_or(target_path);
-        if !existed && let Some(perms) = attrs.permissions {
-            let _ = fs::set_permissions(&stored_path, fs::Permissions::from_mode(perms & 0o7777));
-        }
-
         let open_file = OpenFile {
             file,
             path: stored_path,
@@ -581,6 +637,12 @@ impl SftpSession {
             writable: write || append,
             append,
         };
+        if !existed
+            && let Some(perms) = attrs.permissions
+            && let Ok(verified) = open_file.verified_path()
+        {
+            let _ = fs::set_permissions(verified, fs::Permissions::from_mode(perms & 0o0777));
+        }
         match self.alloc_handle(Handle::File(open_file)) {
             Ok(h) => handle_packet(id, h),
             Err(e) => errno_status(id, e),
@@ -609,6 +671,12 @@ impl SftpSession {
             return status_packet(id, SSH_FX_PERMISSION_DENIED, "File not opened for reading");
         }
         let want = (len.min(MAX_READ_LEN)) as usize;
+        if want == 0 {
+            let mut w = WireWriter::with_capacity(SSH_FXP_DATA, 8);
+            w.put_u32(id);
+            w.put_bytes(&[]);
+            return w.finish();
+        }
         let mut buf = alloc::vec![0u8; want];
         match of.file.read_at(&mut buf, offset) {
             Ok(0) => status_packet(id, SSH_FX_EOF, "End of file"),
@@ -685,12 +753,16 @@ impl SftpSession {
         let Some(hid) = parse_handle_id(r) else {
             return status_packet(id, SSH_FX_BAD_MESSAGE, "Malformed FSTAT request");
         };
-        let Some(Handle::File(of)) = self.handles.get(&hid) else {
-            return status_packet(id, SSH_FX_FAILURE, "Invalid file handle");
-        };
-        match of.file.metadata() {
-            Ok(m) => attrs_packet(id, &Attrs::from_stat(m.stat())),
-            Err(e) => errno_status(id, e),
+        match self.handles.get(&hid) {
+            Some(Handle::File(of)) => match of.file.metadata() {
+                Ok(m) => attrs_packet(id, &Attrs::from_stat(m.stat())),
+                Err(e) => errno_status(id, e),
+            },
+            Some(Handle::Dir(dir)) => match dir.verified_stat() {
+                Ok(stat) => attrs_packet(id, &Attrs::from_stat(&stat)),
+                Err(e) => errno_status(id, e),
+            },
+            None => status_packet(id, SSH_FX_FAILURE, "Invalid handle"),
         }
     }
 
@@ -715,23 +787,27 @@ impl SftpSession {
         let Some(Handle::File(of)) = self.handles.get(&hid) else {
             return status_packet(id, SSH_FX_FAILURE, "Invalid file handle");
         };
+        let needs_path =
+            attrs.permissions.is_some() || attrs.uid_gid.is_some() || attrs.acmodtime.is_some();
+        let verified = if needs_path {
+            match of.verified_path() {
+                Ok(p) => Some(p.to_string()),
+                Err(e) => return errno_status(id, e),
+            }
+        } else {
+            None
+        };
         if let Some(size) = attrs.size
             && let Err(e) = of.file.set_len(size)
         {
             return errno_status(id, e);
         }
-        let needs_path =
-            attrs.permissions.is_some() || attrs.uid_gid.is_some() || attrs.acmodtime.is_some();
-        if needs_path {
-            let verified = match of.verified_path() {
-                Ok(p) => p,
-                Err(e) => return errno_status(id, e),
-            };
+        if let Some(verified) = verified {
             let path_attrs = Attrs {
                 size: None,
                 ..attrs
             };
-            if let Err(e) = apply_attrs_to_path(verified, &path_attrs) {
+            if let Err(e) = apply_attrs_to_path(&verified, &path_attrs) {
                 return errno_status(id, e);
             }
         }
@@ -746,42 +822,38 @@ impl SftpSession {
             Ok(p) => p,
             Err(e) => return errno_status(id, e),
         };
-        let iter = match fs::read_dir(&resolved) {
+        let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
+        let dot = match fs::symlink_metadata(&canon) {
+            Ok(m) => m,
+            Err(e) => return errno_status(id, e),
+        };
+        let iter = match fs::read_dir(&canon) {
             Ok(rd) => rd,
             Err(e) => return errno_status(id, e),
         };
 
-        let mut entries = Vec::new();
-        if let Ok(dot) = fs::metadata(&resolved) {
-            entries.push(DirItem {
-                name: String::from("."),
-                stat: *dot.stat(),
-            });
-        }
-        let parent_path = path::join(&resolved, "..");
+        let mut pending_dots = VecDeque::with_capacity(2);
+        pending_dots.push_back(DirItem {
+            name: String::from("."),
+            stat: *dot.stat(),
+        });
+        let parent_path = path::join(&canon, "..");
         if let Ok(dotdot) = fs::metadata(&parent_path) {
-            entries.push(DirItem {
+            pending_dots.push_back(DirItem {
                 name: String::from(".."),
                 stat: *dotdot.stat(),
             });
         }
 
-        for item in iter {
-            let Ok(entry) = item else { continue };
-            let name = entry.file_name();
-            if name == "." || name == ".." {
-                continue;
-            }
-            let full = path::join(&resolved, &name);
-            if let Ok(meta) = fs::symlink_metadata(&full) {
-                entries.push(DirItem {
-                    name,
-                    stat: *meta.stat(),
-                });
-            }
-        }
-
-        match self.alloc_handle(Handle::Dir(OpenDir { entries, cursor: 0 })) {
+        let open_dir = OpenDir {
+            path: canon,
+            dev: dot.dev(),
+            ino: dot.ino(),
+            iter,
+            pending_dots,
+            done: false,
+        };
+        match self.alloc_handle(Handle::Dir(open_dir)) {
             Ok(h) => handle_packet(id, h),
             Err(e) => errno_status(id, e),
         }
@@ -795,17 +867,47 @@ impl SftpSession {
         let Some(Handle::Dir(dir)) = self.handles.get_mut(&hid) else {
             return status_packet(id, SSH_FX_FAILURE, "Invalid directory handle");
         };
-        if dir.cursor >= dir.entries.len() {
+        if dir.done {
             return status_packet(id, SSH_FX_EOF, "End of directory");
         }
-        let end = (dir.cursor + READDIR_BATCH).min(dir.entries.len());
-        let batch = &dir.entries[dir.cursor..end];
-        dir.cursor = end;
+
+        let mut batch: Vec<DirItem> = Vec::with_capacity(READDIR_BATCH);
+        while batch.len() < READDIR_BATCH {
+            if let Some(dot) = dir.pending_dots.pop_front() {
+                batch.push(dot);
+                continue;
+            }
+            match dir.iter.next() {
+                Some(Ok(entry)) => {
+                    let name = entry.file_name();
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    let full = path::join(&dir.path, &name);
+                    if let Ok(meta) = fs::symlink_metadata(&full) {
+                        batch.push(DirItem {
+                            name,
+                            stat: *meta.stat(),
+                        });
+                    }
+                }
+                Some(Err(_)) => continue,
+                None => {
+                    dir.done = true;
+                    break;
+                }
+            }
+        }
+
+        if batch.is_empty() {
+            dir.done = true;
+            return status_packet(id, SSH_FX_EOF, "End of directory");
+        }
 
         let mut w = WireWriter::with_capacity(SSH_FXP_NAME, batch.len() * 128 + 16);
         w.put_u32(id);
         w.put_u32(batch.len() as u32);
-        for item in batch {
+        for item in &batch {
             let owner = self.users_cache.get(&item.stat.uid).map(String::as_str);
             let group = self.groups_cache.get(&item.stat.gid).map(String::as_str);
             let longname = format_longname(&item.name, &item.stat, owner, group, now_secs);
@@ -1179,8 +1281,8 @@ pub fn format_longname(
         .get(usize::from(dt.date.month().saturating_sub(1)))
         .copied()
         .unwrap_or("Jan");
-    let six_months = 180 * 24 * 3600;
-    let date_col = if now_secs.saturating_sub(mtime_secs).abs() <= six_months {
+    let six_months: i64 = 180 * 24 * 3600;
+    let date_col = if now_secs.saturating_sub(mtime_secs).unsigned_abs() <= six_months as u64 {
         format!(
             "{month} {:2} {:02}:{:02}",
             dt.date.day(),
@@ -1203,23 +1305,55 @@ pub fn format_longname(
 /// Run the SFTP server over standard input (fd 0) and standard output (fd 1)
 /// using a non-blocking poll loop that supports pipelined requests without
 /// deadlocking or unbounded memory growth.
+enum InputPacketState {
+    Complete,
+    Incomplete,
+    Invalid,
+}
+
+fn inspect_input_packet(avail: &[u8]) -> InputPacketState {
+    if avail.len() < 4 {
+        return InputPacketState::Incomplete;
+    }
+    let pkt_len = u32::from_be_bytes([avail[0], avail[1], avail[2], avail[3]]);
+    if pkt_len == 0 || pkt_len > MAX_PACKET_LEN {
+        return InputPacketState::Invalid;
+    }
+    let total = 4usize.saturating_add(pkt_len as usize);
+    if avail.len() >= total {
+        InputPacketState::Complete
+    } else {
+        InputPacketState::Incomplete
+    }
+}
+
+/// Runs the SFTP v3 subsystem server on standard input and output.
 pub fn run_stdio() -> i32 {
     let cwd = env::current_dir().unwrap_or_else(|_| String::from("/"));
+    // SAFETY: descriptors 0 and 1 are standard input/output and stay open for
+    // the process lifetime; `run_fds` borrows them via `ManuallyDrop`.
+    unsafe { run_fds(0, 1, cwd) }
+}
+
+/// Run the SFTP non-blocking poll loop over caller-owned raw descriptors
+/// `in_fd` and `out_fd` without closing either descriptor on return.
+///
+/// # Safety
+/// `in_fd` and `out_fd` must be valid, open file descriptors for the duration
+/// of this call.
+pub unsafe fn run_fds(in_fd: RawFd, out_fd: RawFd, cwd: String) -> i32 {
     let mut session = SftpSession::new(cwd);
 
-    let in_fd: RawFd = 0;
-    let out_fd: RawFd = 1;
     let _ = poll::set_nonblocking(&in_fd, true);
     let _ = poll::set_nonblocking(&out_fd, true);
 
-    // Use unbuffered PipeReader/PipeWriter directly on fd 0 and fd 1 rather
-    // than `fe_ulib::io::stdin()`/`stdout()`, which wrap stdio in internal
-    // buffers and block on EAGAIN. `ManuallyDrop` ensures exit cleanup never
-    // observes closed standard descriptors.
-    // SAFETY: descriptor 0 is standard input and stays open for the process lifetime.
+    // Use unbuffered PipeReader/PipeWriter directly rather than `fe_ulib::io::stdin()`/
+    // `stdout()`, which wrap stdio in internal buffers and block on EAGAIN.
+    // `ManuallyDrop` ensures the caller retains ownership of both descriptors.
+    // SAFETY: guaranteed by function contract.
     let mut raw_in =
         core::mem::ManuallyDrop::new(PipeReader::from(unsafe { OwnedFd::from_raw_fd(in_fd) }));
-    // SAFETY: descriptor 1 is standard output and stays open for the process lifetime.
+    // SAFETY: guaranteed by function contract.
     let mut raw_out =
         core::mem::ManuallyDrop::new(PipeWriter::from(unsafe { OwnedFd::from_raw_fd(out_fd) }));
 
@@ -1276,8 +1410,19 @@ pub fn run_stdio() -> i32 {
             }
         }
 
+        // Re-enter the parse loop whenever draining output freed space and a
+        // complete packet is already buffered in `in_buf[in_start..]`.
+        if queued_bytes < MAX_QUEUED_OUTPUT && in_start < in_buf.len() {
+            match inspect_input_packet(&in_buf[in_start..]) {
+                InputPacketState::Complete => continue,
+                InputPacketState::Invalid => return 1,
+                InputPacketState::Incomplete => {}
+            }
+        }
+
         if stdin_eof && out_queue.is_empty() {
-            return 0;
+            // No complete packet remains; trailing truncated bytes are a protocol error.
+            return if in_start < in_buf.len() { 1 } else { 0 };
         }
 
         let mut fds = [
@@ -1730,6 +1875,400 @@ mod tests {
             SSH_FX_OK
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_zero_length_returns_empty_data_not_eof() {
+        let dir = temp_dir("read0");
+        let mut sess = init_session(&dir);
+        fs::write(&format!("{dir}/f.txt"), b"hello").unwrap();
+        let open = mk_req(SSH_FXP_OPEN, |w| {
+            w.put_u32(1);
+            w.put_str("f.txt");
+            w.put_u32(SSH_FXF_READ);
+            Attrs::default().encode(w);
+        });
+        let resp = sess.handle_packet(&open).unwrap();
+        let mut r = WireReader::new(&resp[4..]);
+        assert_eq!(r.u8(), Some(SSH_FXP_HANDLE));
+        let _ = r.u32();
+        let handle = r.bytes().unwrap().to_vec();
+
+        let read0 = mk_req(SSH_FXP_READ, |w| {
+            w.put_u32(2);
+            w.put_bytes(&handle);
+            w.put_u64(0);
+            w.put_u32(0);
+        });
+        let rresp = sess.handle_packet(&read0).unwrap();
+        let mut rr = WireReader::new(&rresp[4..]);
+        assert_eq!(
+            rr.u8(),
+            Some(SSH_FXP_DATA),
+            "zero-length read must return DATA, not EOF"
+        );
+        assert_eq!(rr.u32(), Some(2));
+        assert_eq!(rr.bytes().unwrap(), b"");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fstat_supports_open_directory_handles() {
+        let dir = temp_dir("fstatdir");
+        let mut sess = init_session(&dir);
+        let od = mk_req(SSH_FXP_OPENDIR, |w| {
+            w.put_u32(1);
+            w.put_str(".");
+        });
+        let od_resp = sess.handle_packet(&od).unwrap();
+        let mut odr = WireReader::new(&od_resp[4..]);
+        assert_eq!(odr.u8(), Some(SSH_FXP_HANDLE));
+        let _ = odr.u32();
+        let dhandle = odr.bytes().unwrap().to_vec();
+
+        let fstat = mk_req(SSH_FXP_FSTAT, |w| {
+            w.put_u32(2);
+            w.put_bytes(&dhandle);
+        });
+        let resp = sess.handle_packet(&fstat).unwrap();
+        let mut r = WireReader::new(&resp[4..]);
+        assert_eq!(
+            r.u8(),
+            Some(SSH_FXP_ATTRS),
+            "FSTAT on dir handle must return ATTRS"
+        );
+        assert_eq!(r.u32(), Some(2));
+        let attrs = Attrs::decode(&mut r).unwrap();
+        assert_eq!(attrs.permissions.unwrap() & 0o17_0000, 0o04_0000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fsetstat_does_not_truncate_before_verified_path_check() {
+        let dir = temp_dir("fsetstat_order");
+        let mut sess = init_session(&dir);
+
+        let victim = format!("{dir}/victim.txt");
+        fs::write(&victim, b"secret").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let open = mk_req(SSH_FXP_OPEN, |w| {
+            w.put_u32(1);
+            w.put_str("target.txt");
+            w.put_u32(SSH_FXF_READ | SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC);
+            Attrs::default().encode(w);
+        });
+        let resp = sess.handle_packet(&open).unwrap();
+        let mut r = WireReader::new(&resp[4..]);
+        assert_eq!(r.u8(), Some(SSH_FXP_HANDLE));
+        let _ = r.u32();
+        let handle = r.bytes().unwrap().to_vec();
+
+        let wr = mk_req(SSH_FXP_WRITE, |w| {
+            w.put_u32(2);
+            w.put_bytes(&handle);
+            w.put_u64(0);
+            w.put_bytes(b"original-11");
+        });
+        assert_eq!(parse_status(&sess.handle_packet(&wr).unwrap()).1, SSH_FX_OK);
+
+        // Swap target.txt with symlink to victim.txt.
+        let target = format!("{dir}/target.txt");
+        fs::remove_file(&target).unwrap();
+        fs::symlink(&victim, &target).unwrap();
+
+        // Request BOTH truncation and permissions change.
+        let fset = mk_req(SSH_FXP_FSETSTAT, |w| {
+            w.put_u32(3);
+            w.put_bytes(&handle);
+            Attrs {
+                size: Some(0),
+                permissions: Some(0o666),
+                ..Attrs::default()
+            }
+            .encode(w);
+        });
+        assert_eq!(
+            parse_status(&sess.handle_packet(&fset).unwrap()).1,
+            SSH_FX_PERMISSION_DENIED
+        );
+
+        // Open file must NOT have been truncated to 0 before verified_path failed!
+        let fstat = mk_req(SSH_FXP_FSTAT, |w| {
+            w.put_u32(4);
+            w.put_bytes(&handle);
+        });
+        let fresp = sess.handle_packet(&fstat).unwrap();
+        let mut fr = WireReader::new(&fresp[4..]);
+        assert_eq!(fr.u8(), Some(SSH_FXP_ATTRS));
+        let _ = fr.u32();
+        let attrs = Attrs::decode(&mut fr).unwrap();
+        assert_eq!(
+            attrs.size,
+            Some(11),
+            "file must not be truncated on failed verified_path"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_target_path_resolves_symlink_before_dotdot() {
+        let dir = temp_dir("symdotdot");
+        let real_sub = format!("{dir}/real/sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let link = format!("{dir}/link");
+        fs::symlink(&real_sub, &link).unwrap();
+
+        let mut sess = init_session(&dir);
+        let open = mk_req(SSH_FXP_OPEN, |w| {
+            w.put_u32(1);
+            w.put_str("link/../created.txt");
+            w.put_u32(SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC);
+            Attrs::default().encode(w);
+        });
+        let resp = sess.handle_packet(&open).unwrap();
+        let mut r = WireReader::new(&resp[4..]);
+        assert_eq!(r.u8(), Some(SSH_FXP_HANDLE));
+        assert!(
+            fs::symlink_metadata(&format!("{dir}/real/created.txt")).is_ok(),
+            "link/../created.txt must resolve inside dir/real, not dir"
+        );
+        assert!(fs::symlink_metadata(&format!("{dir}/created.txt")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_masks_special_mode_bits() {
+        let dir = temp_dir("specialbits");
+        let mut sess = init_session(&dir);
+        let open = mk_req(SSH_FXP_OPEN, |w| {
+            w.put_u32(1);
+            w.put_str("suid.bin");
+            w.put_u32(SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC);
+            Attrs {
+                permissions: Some(0o6755),
+                ..Attrs::default()
+            }
+            .encode(w);
+        });
+        let resp = sess.handle_packet(&open).unwrap();
+        let mut r = WireReader::new(&resp[4..]);
+        assert_eq!(r.u8(), Some(SSH_FXP_HANDLE));
+        let mode = fs::symlink_metadata(&format!("{dir}/suid.bin"))
+            .unwrap()
+            .mode();
+        assert_eq!(
+            mode & 0o7000,
+            0,
+            "special mode bits must be masked off in op_open"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opendir_streams_lazily_across_multiple_batches() {
+        let dir = temp_dir("lazy_readdir");
+        for i in 0..150 {
+            fs::write(&format!("{dir}/file_{i:03}.txt"), b"x").unwrap();
+        }
+        let mut sess = init_session(&dir);
+        let od = mk_req(SSH_FXP_OPENDIR, |w| {
+            w.put_u32(1);
+            w.put_str(".");
+        });
+        let od_resp = sess.handle_packet(&od).unwrap();
+        let mut odr = WireReader::new(&od_resp[4..]);
+        assert_eq!(odr.u8(), Some(SSH_FXP_HANDLE));
+        let _ = odr.u32();
+        let dhandle = odr.bytes().unwrap().to_vec();
+
+        let mut seen = Vec::new();
+        let mut batches = 0usize;
+        for req_id in 2..20u32 {
+            let rd = mk_req(SSH_FXP_READDIR, |w| {
+                w.put_u32(req_id);
+                w.put_bytes(&dhandle);
+            });
+            let resp = sess.handle_packet(&rd).unwrap();
+            let mut r = WireReader::new(&resp[4..]);
+            match r.u8() {
+                Some(SSH_FXP_NAME) => {
+                    batches += 1;
+                    let _ = r.u32();
+                    let count = r.u32().unwrap() as usize;
+                    assert!(count > 0 && count <= READDIR_BATCH);
+                    for _ in 0..count {
+                        let name = r.string().unwrap().to_string();
+                        let _long = r.string().unwrap();
+                        let _attrs = Attrs::decode(&mut r).unwrap();
+                        seen.push(name);
+                    }
+                }
+                Some(SSH_FXP_STATUS) => {
+                    let _ = r.u32();
+                    assert_eq!(r.u32(), Some(SSH_FX_EOF));
+                    break;
+                }
+                other => panic!("unexpected packet type {other:?}"),
+            }
+        }
+        assert!(batches >= 3, "expected >= 3 lazy batches, got {batches}");
+        assert_eq!(seen.len(), 152, "150 files plus . and ..");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_longname_handles_extreme_timestamps_without_overflow() {
+        let st = Stat {
+            mtime: i64::MIN,
+            ..Stat::default()
+        };
+        let line = format_longname("ancient", &st, Some("alice"), Some("alice"), i64::MAX);
+        assert!(line.ends_with(" ancient"));
+    }
+
+    #[test]
+    fn run_fds_drains_all_pipelined_packets_after_stdin_eof() {
+        use fe_ulib::io as uio;
+        use fe_ulib::poll::AsFd;
+
+        let dir = temp_dir("eof_drain");
+        let data = alloc::vec![0x5Au8; 128 * 1024];
+        fs::write(&format!("{dir}/blob.bin"), &data).unwrap();
+
+        let (c2s_read, mut c2s_write) = uio::pipe().unwrap();
+        let (mut s2c_read, s2c_write) = uio::pipe().unwrap();
+
+        let in_raw = c2s_read.as_raw_fd();
+        let out_raw = s2c_write.as_raw_fd();
+        let dir_clone = dir.clone();
+
+        // Spawn server loop on a thread.
+        let srv = std::thread::spawn(move || {
+            let code = unsafe { run_fds(in_raw, out_raw, dir_clone) };
+            drop(c2s_read);
+            drop(s2c_write);
+            code
+        });
+
+        let read_pkt = |r: &mut PipeReader| -> Vec<u8> {
+            let mut hdr = [0u8; 4];
+            let mut got = 0;
+            while got < 4 {
+                match r.read(&mut hdr[got..]) {
+                    Ok(0) => panic!("unexpected EOF reading header"),
+                    Ok(n) => got += n,
+                    Err(Errno::EINTR) => {}
+                    Err(e) => panic!("read header failed: {e}"),
+                }
+            }
+            let len = u32::from_be_bytes(hdr) as usize;
+            let mut body = alloc::vec![0u8; len];
+            let mut b = 0;
+            while b < len {
+                match r.read(&mut body[b..]) {
+                    Ok(0) => panic!("unexpected EOF reading body"),
+                    Ok(n) => b += n,
+                    Err(Errno::EINTR) => {}
+                    Err(e) => panic!("read body failed: {e}"),
+                }
+            }
+            body
+        };
+
+        // 1. INIT + OPEN synchronously to obtain handle.
+        let mut init = WireWriter::new(SSH_FXP_INIT);
+        init.put_u32(3);
+        c2s_write.write_all(&init.finish()).unwrap();
+        let ver = read_pkt(&mut s2c_read);
+        assert_eq!(ver[0], SSH_FXP_VERSION);
+
+        let mut open = WireWriter::new(SSH_FXP_OPEN);
+        open.put_u32(1);
+        open.put_str("blob.bin");
+        open.put_u32(SSH_FXF_READ);
+        Attrs::default().encode(&mut open);
+        c2s_write.write_all(&open.finish()).unwrap();
+        let hresp = read_pkt(&mut s2c_read);
+        let mut hr = WireReader::new(&hresp);
+        assert_eq!(hr.u8(), Some(SSH_FXP_HANDLE));
+        assert_eq!(hr.u32(), Some(1));
+        let handle = hr.bytes().unwrap().to_vec();
+
+        // 2. Pipeline 16 x 128 KiB READ requests (~2 MiB of replies > MAX_QUEUED_OUTPUT = 1 MiB)
+        // and immediately close stdin so stdin_eof arrives while packets are still buffered.
+        let total_reads: u32 = 16;
+        let mut batch = Vec::new();
+        for i in 0..total_reads {
+            let mut rd = WireWriter::new(SSH_FXP_READ);
+            rd.put_u32(100 + i);
+            rd.put_bytes(&handle);
+            rd.put_u64(0);
+            rd.put_u32(128 * 1024);
+            batch.extend_from_slice(&rd.finish());
+        }
+        c2s_write.write_all(&batch).unwrap();
+        drop(c2s_write); // immediate stdin EOF!
+
+        // 3. Read ALL 16 DATA replies and verify server exits cleanly with 0.
+        for i in 0..total_reads {
+            let pkt = read_pkt(&mut s2c_read);
+            let mut rr = WireReader::new(&pkt);
+            assert_eq!(rr.u8(), Some(SSH_FXP_DATA));
+            assert_eq!(rr.u32(), Some(100 + i));
+            let payload = rr.bytes().unwrap();
+            assert_eq!(payload.len(), 128 * 1024);
+        }
+        let code = srv.join().unwrap();
+        assert_eq!(
+            code, 0,
+            "clean EOF after draining all buffered packets must exit 0"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_fds_returns_nonzero_on_truncated_trailing_packet_at_eof() {
+        use fe_ulib::io as uio;
+        use fe_ulib::poll::AsFd;
+
+        let dir = temp_dir("eof_trunc");
+        let (c2s_read, mut c2s_write) = uio::pipe().unwrap();
+        let (mut s2c_read, s2c_write) = uio::pipe().unwrap();
+
+        let in_raw = c2s_read.as_raw_fd();
+        let out_raw = s2c_write.as_raw_fd();
+        let dir_clone = dir.clone();
+
+        let srv = std::thread::spawn(move || {
+            let code = unsafe { run_fds(in_raw, out_raw, dir_clone) };
+            drop(c2s_read);
+            drop(s2c_write);
+            code
+        });
+
+        let mut init = WireWriter::new(SSH_FXP_INIT);
+        init.put_u32(3);
+        let mut wire = init.finish();
+        // Append a truncated header claiming 50 bytes with only 2 body bytes.
+        wire.extend_from_slice(&50u32.to_be_bytes());
+        wire.extend_from_slice(&[SSH_FXP_REALPATH, 0]);
+        c2s_write.write_all(&wire).unwrap();
+        drop(c2s_write);
+
+        // Drain stdout until EOF.
+        let mut sink = [0u8; 256];
+        while let Ok(n) = s2c_read.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
+        }
+        let code = srv.join().unwrap();
+        assert_eq!(
+            code, 1,
+            "truncated trailing bytes at EOF must exit non-zero"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

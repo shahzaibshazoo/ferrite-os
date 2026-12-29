@@ -262,6 +262,14 @@ impl SshdConfig {
 
     /// Check cross-field invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.host_key.is_empty() || self.host_key.contains('\0') {
+            return Err(ConfigError::new("host_key cannot be empty or contain NUL"));
+        }
+        if self.sftp_server.is_empty() || self.sftp_server.contains('\0') {
+            return Err(ConfigError::new(
+                "sftp_server cannot be empty or contain NUL",
+            ));
+        }
         if !self.password_auth && !self.publickey_auth {
             return Err(ConfigError::new(
                 "at least one authentication method must be enabled",
@@ -430,36 +438,30 @@ impl Default for RuntimeOptions {
     }
 }
 
+/// Returns `true` if `root_dir` resolves to the live system root (`/`).
+pub fn is_system_root(root_dir: &str) -> bool {
+    if root_dir.is_empty() {
+        return true;
+    }
+    if fe_ulib::path::normalize(root_dir) == "/" {
+        return true;
+    }
+    fs::canonicalize(root_dir).is_ok_and(|c| c == "/")
+}
+
 impl RuntimeOptions {
-    /// Parse command-line arguments (excluding argv[0]) plus test environment
-    /// variables (`FE_SSHD_ROOT`, `FE_SSHD_NO_SWITCH_USER`, `FE_SSHD_SFTP_SERVER`,
-    /// `FE_SSHD_NO_AUTH_DELAY`).
+    /// Parse command-line arguments (excluding argv[0]).
+    ///
+    /// Test-only flags (`--root`, `--no-switch-user`, `--no-auth-delay`,
+    /// `--port-file`) are compiled out on bare-metal Ferrite (`target_os = "none"`),
+    /// environment variable overrides are never honored, and `--no-switch-user`
+    /// is refused when running as root against `/`.
     pub fn parse<I, S>(args: I) -> Result<Self, ConfigError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
         let mut opts = Self::default();
-        if let Ok(root) = fe_ulib::env::var("FE_SSHD_ROOT")
-            && !root.is_empty()
-        {
-            opts.root_dir = root;
-        }
-        if fe_ulib::env::var("FE_SSHD_NO_SWITCH_USER")
-            .is_ok_and(|v| matches!(v.as_str(), "1" | "yes" | "true"))
-        {
-            opts.no_switch_user = true;
-        }
-        if let Ok(sftp) = fe_ulib::env::var("FE_SSHD_SFTP_SERVER")
-            && !sftp.is_empty()
-        {
-            opts.sftp_server_override = Some(sftp);
-        }
-        if fe_ulib::env::var("FE_SSHD_NO_AUTH_DELAY")
-            .is_ok_and(|v| matches!(v.as_str(), "1" | "yes" | "true"))
-        {
-            opts.no_auth_delay = true;
-        }
 
         let mut iter = args.into_iter();
         while let Some(raw) = iter.next() {
@@ -471,7 +473,9 @@ impl RuntimeOptions {
                 }
                 "-t" | "--test" => opts.test_only = true,
                 "--session" => opts.session_mode = true,
+                #[cfg(not(target_os = "none"))]
                 "--no-switch-user" => opts.no_switch_user = true,
+                #[cfg(not(target_os = "none"))]
                 "--no-auth-delay" => opts.no_auth_delay = true,
                 "-f" | "--config" => {
                     let v = next_val(arg, &mut iter)?;
@@ -498,11 +502,23 @@ impl RuntimeOptions {
                 "--sftp-server" => {
                     opts.sftp_server_override = Some(next_val(arg, &mut iter)?);
                 }
+                #[cfg(not(target_os = "none"))]
                 "--root" => {
-                    opts.root_dir = next_val(arg, &mut iter)?;
+                    let v = next_val(arg, &mut iter)?;
+                    if v.is_empty() || v.contains('\0') {
+                        return Err(ConfigError::new("--root cannot be empty or contain NUL"));
+                    }
+                    opts.root_dir = v;
                 }
+                #[cfg(not(target_os = "none"))]
                 "--port-file" => {
-                    opts.port_file = Some(next_val(arg, &mut iter)?);
+                    let v = next_val(arg, &mut iter)?;
+                    if v.is_empty() || v.contains('\0') {
+                        return Err(ConfigError::new(
+                            "--port-file cannot be empty or contain NUL",
+                        ));
+                    }
+                    opts.port_file = Some(v);
                 }
                 "--fd" => {
                     let v = next_val(arg, &mut iter)?;
@@ -531,6 +547,20 @@ impl RuntimeOptions {
         }
         if opts.session_mode && opts.session_fd.is_none() {
             return Err(ConfigError::new("--session requires --fd <N>"));
+        }
+        if opts.session_fd.is_some() && opts.session_fd == opts.auth_fd {
+            return Err(ConfigError::new(
+                "--fd and --auth-fd must be distinct descriptors",
+            ));
+        }
+        #[cfg(not(target_os = "none"))]
+        if opts.no_switch_user
+            && (fe_ulib::process::getuid() == 0 || fe_ulib::process::getruid() == 0)
+            && is_system_root(&opts.root_dir)
+        {
+            return Err(ConfigError::new(
+                "--no-switch-user is refused as root on /; specify a non-root --root test directory",
+            ));
         }
         Ok(opts)
     }
@@ -672,5 +702,76 @@ sftp_server = /bin/sftp-server
         assert!(sess.session_mode);
         assert_eq!(sess.session_fd, Some(3));
         assert_eq!(sess.auth_fd, Some(4));
+    }
+
+    #[test]
+    fn ignores_fe_sshd_env_vars_and_refuses_no_switch_user_on_system_root() {
+        // SAFETY: unit test cleans up env vars before returning.
+        fe_ulib::env::set_var("FE_SSHD_NO_SWITCH_USER", "1");
+        fe_ulib::env::set_var("FE_SSHD_ROOT", "/tmp/evil-root");
+        fe_ulib::env::set_var("FE_SSHD_SFTP_SERVER", "/tmp/evil-sftp");
+        fe_ulib::env::set_var("FE_SSHD_NO_AUTH_DELAY", "1");
+        let parsed = RuntimeOptions::parse::<[&str; 0], _>([]);
+        fe_ulib::env::remove_var("FE_SSHD_NO_SWITCH_USER");
+        fe_ulib::env::remove_var("FE_SSHD_ROOT");
+        fe_ulib::env::remove_var("FE_SSHD_SFTP_SERVER");
+        fe_ulib::env::remove_var("FE_SSHD_NO_AUTH_DELAY");
+
+        let opts = parsed.expect("empty args must parse");
+        assert!(
+            !opts.no_switch_user,
+            "FE_SSHD_NO_SWITCH_USER must be ignored"
+        );
+        assert_eq!(opts.root_dir, "/", "FE_SSHD_ROOT must be ignored");
+        assert!(
+            opts.sftp_server_override.is_none(),
+            "FE_SSHD_SFTP_SERVER must be ignored"
+        );
+        assert!(!opts.no_auth_delay, "FE_SSHD_NO_AUTH_DELAY must be ignored");
+
+        if fe_ulib::process::getuid() == 0 || fe_ulib::process::getruid() == 0 {
+            assert!(
+                RuntimeOptions::parse(["--no-switch-user"]).is_err(),
+                "root must refuse --no-switch-user on /"
+            );
+            assert!(
+                RuntimeOptions::parse(["--no-switch-user", "--root", "/"]).is_err(),
+                "root must refuse --no-switch-user on explicit /"
+            );
+            assert!(
+                RuntimeOptions::parse(["--no-switch-user", "--root", "/tmp/.."]).is_err(),
+                "root must refuse --no-switch-user when --root normalizes to /"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_colliding_fds_and_invalid_cli_paths_in_validate() {
+        assert!(
+            RuntimeOptions::parse(["--session", "--fd", "3", "--auth-fd", "3"]).is_err(),
+            "duplicate --fd and --auth-fd must be rejected"
+        );
+        let opts = RuntimeOptions::parse(["--host-key", ""]).unwrap();
+        let mut cfg = SshdConfig::default();
+        assert!(
+            opts.apply_to(&mut cfg).is_err(),
+            "empty --host-key must fail validate()"
+        );
+        let opts2 = RuntimeOptions::parse(["--sftp-server", ""]).unwrap();
+        let mut cfg2 = SshdConfig::default();
+        assert!(
+            opts2.apply_to(&mut cfg2).is_err(),
+            "empty --sftp-server must fail validate()"
+        );
+        let bad_nul = SshdConfig {
+            host_key: String::from("/etc/ssh/ key"),
+            ..Default::default()
+        };
+        assert!(bad_nul.validate().is_err());
+        let bad_sftp_nul = SshdConfig {
+            sftp_server: String::from("/bin/sftp "),
+            ..Default::default()
+        };
+        assert!(bad_sftp_nul.validate().is_err());
     }
 }

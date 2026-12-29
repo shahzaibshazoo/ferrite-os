@@ -37,6 +37,10 @@ struct TestHarness {
 
 impl TestHarness {
     fn start(tag: &str, extra_config: &str) -> Self {
+        Self::start_with_env(tag, extra_config, &[])
+    }
+
+    fn start_with_env(tag: &str, extra_config: &str, extra_env: &[(&str, &str)]) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = PathBuf::from(format!(
             "/tmp/ferrite-sshd-it-{}-{}-{}",
@@ -95,6 +99,8 @@ impl TestHarness {
         let alice_home = root.join("home/alice");
         let alice_ssh = alice_home.join(".ssh");
         fs::create_dir_all(&alice_ssh).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(root.join("home"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&alice_home, fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&alice_ssh, fs::Permissions::from_mode(0o700)).unwrap();
         let auth_keys = alice_ssh.join("authorized_keys");
@@ -125,24 +131,26 @@ impl TestHarness {
         );
         fs::write(&conf_path, config_text).unwrap();
 
-        let mut daemon = Command::new(SSHD_BIN)
-            .args([
-                "--config",
-                conf_path.to_str().unwrap(),
-                "--root",
-                root.to_str().unwrap(),
-                "--port",
-                "0",
-                "--port-file",
-                port_file.to_str().unwrap(),
-                "--no-switch-user",
-                "--no-auth-delay",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("failed to spawn sshd");
+        let mut cmd = Command::new(SSHD_BIN);
+        cmd.args([
+            "--config",
+            conf_path.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "--port",
+            "0",
+            "--port-file",
+            port_file.to_str().unwrap(),
+            "--no-switch-user",
+            "--no-auth-delay",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut daemon = cmd.spawn().expect("failed to spawn sshd");
 
         // Wait for port file to appear and contain a bound port.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1280,5 +1288,144 @@ fn large_200_mib_transfer_checksum_and_speed() {
         up_secs,
         (size_mib as f64) / down_secs.max(0.001),
         down_secs
+    );
+}
+
+#[test]
+fn env_isolation_and_root_no_switch_user_refusal() {
+    let harness = TestHarness::start_with_env(
+        "env-iso",
+        "",
+        &[
+            ("FE_SSHD_CANARY", "must-not-leak-to-session"),
+            ("FE_SSHD_NO_SWITCH_USER", "1"),
+        ],
+    );
+
+    let out = harness.ssh_pubkey("alice", "env");
+    assert!(
+        out.status.success(),
+        "ssh env failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("FE_SSHD_CANARY"),
+        "parent env var leaked into session child: {stdout}"
+    );
+    assert!(
+        !stdout.contains("FE_SSHD_NO_SWITCH_USER"),
+        "FE_SSHD_NO_SWITCH_USER leaked into session child: {stdout}"
+    );
+
+    // FE_SSHD_* environment variables must be ignored by sshd CLI parsing.
+    let conf_path = harness.dir.join("sshd.conf");
+    let test_env = Command::new(SSHD_BIN)
+        .args(["-t", "--config", conf_path.to_str().unwrap()])
+        .env("FE_SSHD_ROOT", "/nonexistent-ignored-root")
+        .env("FE_SSHD_PORT_FILE", "/nonexistent/port.file")
+        .output()
+        .expect("spawn sshd -t");
+    assert!(
+        test_env.status.success(),
+        "sshd -t should ignore FE_SSHD_* env vars: {}",
+        String::from_utf8_lossy(&test_env.stderr)
+    );
+
+    // As root (uid 0), --no-switch-user against default system root "/" must fail.
+    if fe_ulib::process::getuid() == 0 || fe_ulib::process::getruid() == 0 {
+        let refused = Command::new(SSHD_BIN)
+            .args([
+                "-t",
+                "--config",
+                conf_path.to_str().unwrap(),
+                "--no-switch-user",
+            ])
+            .output()
+            .expect("spawn sshd -t --no-switch-user");
+        assert!(
+            !refused.status.success(),
+            "root --no-switch-user on system root must be refused"
+        );
+    }
+}
+
+#[test]
+fn authorized_keys_rejects_writable_ancestor_directory() {
+    let harness = TestHarness::start(
+        "ancestor-perms",
+        "password_auth = no
+",
+    );
+
+    // Baseline succeeds with 0755 /home.
+    let ok = harness.ssh_pubkey("alice", "echo ok");
+    assert!(
+        ok.status.success(),
+        "baseline pubkey failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // Making /home group-writable must cause strict ancestor validation to reject.
+    let home_dir = harness.root.join("home");
+    fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o775)).unwrap();
+    let denied = harness.ssh_pubkey("alice", "echo should-fail");
+    assert!(
+        !denied.status.success(),
+        "pubkey auth must be rejected when ancestor /home is group-writable"
+    );
+
+    // Restoring 0755 restores access.
+    fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let ok_again = harness.ssh_pubkey("alice", "echo restored");
+    assert!(
+        ok_again.status.success(),
+        "pubkey auth should succeed once /home is 0755: {}",
+        String::from_utf8_lossy(&ok_again.stderr)
+    );
+}
+
+#[test]
+fn post_disconnect_drains_promptly_under_peer_flood() {
+    let harness = TestHarness::start("close-drain", "");
+    let mut stream = TcpStream::connect(("127.0.0.1", harness.port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+
+    // Send an invalid protocol banner so sshd transitions immediately to closed.
+    stream
+        .write_all(
+            b"NOT-SSH-GARBAGE-BANNER
+",
+        )
+        .unwrap();
+    let _ = stream.write_all(&vec![b'X'; 4096]);
+
+    // Read until EOF: server must close promptly without lingering on flooded input.
+    let start = Instant::now();
+    let mut buf = [0u8; 512];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                // Keep poking the socket while draining to ensure POLLIN is ignored.
+                let _ = stream.write(&[b'Y'; 64]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("unexpected read error waiting for disconnect EOF: {e}"),
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "sshd did not close disconnected session promptly"
+        );
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "post-disconnect drain took too long: {:?}",
+        start.elapsed()
     );
 }

@@ -42,10 +42,13 @@ fn print_usage() {
     println!("      --listen ADDR       Override listening IPv4 address");
     println!("      --host-key PATH     Override Ed25519 host private key path");
     println!("      --sftp-server PATH  Override sftp-server executable path");
-    println!("      --root DIR          Override account and log root directory");
-    println!("      --port-file PATH    Write bound port number to PATH after listening");
-    println!("      --no-switch-user    Skip setuid/setgid for unprivileged host tests");
-    println!("      --no-auth-delay     Disable auth failure sleep delays for tests");
+    #[cfg(not(target_os = "none"))]
+    {
+        println!("      --root DIR          Override account and log root directory");
+        println!("      --port-file PATH    Write bound port number to PATH after listening");
+        println!("      --no-switch-user    Skip setuid/setgid for host tests");
+        println!("      --no-auth-delay     Disable auth failure sleep delays for tests");
+    }
     println!("  -h, --help              Show this help text");
 }
 
@@ -98,9 +101,13 @@ fn main() -> i32 {
             eprintln!("sshd: --session requires --fd");
             return 2;
         };
+        if opts.auth_fd == Some(sock_fd) {
+            eprintln!("sshd: --fd and --auth-fd must be distinct descriptors");
+            return 2;
+        }
         let host_key_path = listener::resolve_root_path(&opts.root_dir, &cfg.host_key);
-        let (host_key, _) = match hostkey::load_or_generate(&host_key_path) {
-            Ok(pair) => pair,
+        let host_key = match hostkey::load_existing(&host_key_path) {
+            Ok(key) => key,
             Err(err) => {
                 eprintln!("sshd: {host_key_path}: {err}");
                 return 1;

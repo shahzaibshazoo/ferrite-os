@@ -43,6 +43,14 @@ const MAX_ENV_VALUE_LEN: usize = 1024;
 const DIRECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum simultaneous `-R` remote forwarding listeners per connection.
 const MAX_FORWARD_LISTENERS: usize = 16;
+/// Maximum time to drain a pending disconnect packet once `Server::is_closed()` is true.
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum incoming `-R` forward connections accepted per event-loop iteration.
+const MAX_FORWARD_ACCEPTS_PER_TICK: usize = 16;
+/// Backoff applied to `-R` forward listeners after `EMFILE`/`ENFILE`/`ENOMEM`.
+const FORWARD_ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
+/// Brief grace window between `SIGHUP` and `SIGKILL` when tearing down a channel child.
+const CHANNEL_SIGHUP_GRACE: Duration = Duration::from_millis(80);
 
 /// Settings for running one accepted SSH connection.
 pub struct SessionContext {
@@ -139,6 +147,132 @@ impl ChannelState {
         }
     }
 
+    /// Drains queued client input into the channel backend. Returns
+    /// `(total_consumed, client_eof, queue_empty)`.
+    fn drain_input(&mut self) -> (usize, bool, bool) {
+        let mut total_consumed = 0usize;
+        let mut broken = false;
+        let client_eof = self.client_eof;
+
+        while let Some((chunk, off)) = self.in_queue.front_mut() {
+            let slice = &chunk[*off..];
+            let res = match &mut self.kind {
+                ChannelKind::Session {
+                    pty_master: Some(master),
+                    ..
+                } => master.write(slice),
+                ChannelKind::Session {
+                    stdin: Some(sin), ..
+                } => sin.write(slice),
+                ChannelKind::Forward {
+                    stream: Some(sock),
+                    write_open: true,
+                    ..
+                } => sock.write(slice),
+                _ => Err(Errno::EPIPE),
+            };
+            match res {
+                Ok(0) => {
+                    broken = true;
+                    break;
+                }
+                Ok(n) => {
+                    *off += n;
+                    total_consumed += n;
+                    if *off >= chunk.len() {
+                        self.in_queue.pop_front();
+                    }
+                }
+                Err(Errno::EAGAIN | Errno::EINTR) => break,
+                Err(_) => {
+                    broken = true;
+                    break;
+                }
+            }
+        }
+        if broken {
+            while let Some((chunk, off)) = self.in_queue.pop_front() {
+                total_consumed += chunk.len().saturating_sub(off);
+            }
+            match &mut self.kind {
+                ChannelKind::Session {
+                    stdin, pty_master, ..
+                } => {
+                    if pty_master.is_some() {
+                        *pty_master = None;
+                    } else {
+                        *stdin = None;
+                    }
+                }
+                ChannelKind::Forward {
+                    stream, write_open, ..
+                } => {
+                    *write_open = false;
+                    if let Some(s) = stream {
+                        let _ = s.shutdown(Shutdown::Write);
+                    }
+                }
+            }
+        }
+        (total_consumed, client_eof, self.in_queue.is_empty())
+    }
+
+    fn reap_child(&mut self) {
+        if let ChannelKind::Session { child, exit, .. } = &mut self.kind
+            && exit.is_none()
+            && let Some(c) = child.as_mut()
+            && let Ok(Some(status)) = c.try_wait()
+        {
+            *exit = Some(status);
+            *child = None;
+        }
+    }
+
+    fn close_and_reap(mut self) {
+        match &mut self.kind {
+            ChannelKind::Session {
+                child,
+                stdin,
+                stdout,
+                stderr,
+                pty_master,
+                exit,
+                ..
+            } => {
+                *stdin = None;
+                *stdout = None;
+                *stderr = None;
+                *pty_master = None;
+                if let Some(mut child) = child.take()
+                    && exit.is_none()
+                {
+                    let pid = child.id() as i32;
+                    let _ = process::kill(-pid, signal::SIGHUP);
+                    let _ = process::kill(pid, signal::SIGHUP);
+                    let grace_deadline = Instant::now() + CHANNEL_SIGHUP_GRACE;
+                    let mut reaped = false;
+                    while Instant::now() < grace_deadline {
+                        if child.try_wait().ok().flatten().is_some() {
+                            reaped = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    if !reaped && child.try_wait().ok().flatten().is_none() {
+                        let _ = process::kill(-pid, signal::SIGKILL);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+            ChannelKind::Forward { stream, .. } => {
+                if let Some(sock) = stream.take() {
+                    let _ = sock.shutdown(Shutdown::Both);
+                }
+            }
+        }
+    }
+
     fn has_active_readers(&self) -> bool {
         match &self.kind {
             ChannelKind::Session {
@@ -201,6 +335,51 @@ pub fn resolve_forward_bind(requested: &str, gateway_ports: bool) -> Option<Ipv4
     }
 }
 
+/// Compute poll events for the SSH transport socket.
+///
+/// Once the SSH state machine has closed (`server_closed == true`), `POLLIN` is
+/// no longer polled so only `POLLOUT` drains the remaining disconnect packet.
+pub fn ssh_poll_events(
+    ssh_eof: bool,
+    has_pending_delay: bool,
+    server_closed: bool,
+    out_len: usize,
+) -> u16 {
+    let mut ev = 0u16;
+    if !ssh_eof && !has_pending_delay && !server_closed && out_len < MAX_SSH_OUT_BUFFER {
+        ev |= POLLIN;
+    }
+    if out_len > 0 {
+        ev |= POLLOUT;
+    }
+    ev
+}
+
+/// Returns `true` when `-R` remote-forwarding listeners should be polled for
+/// incoming connections.
+pub fn should_poll_forward_listeners(
+    channel_count: usize,
+    max_channels: usize,
+    ssh_out_len: usize,
+    server_closed: bool,
+    backoff_until: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if server_closed {
+        return false;
+    }
+    if channel_count >= max_channels {
+        return false;
+    }
+    if ssh_out_len >= MAX_SSH_OUT_BUFFER {
+        return false;
+    }
+    if backoff_until.is_some_and(|until| now < until) {
+        return false;
+    }
+    true
+}
+
 /// Serve one accepted SSH connection to completion.
 pub fn run_session(
     stream: TcpStream,
@@ -247,7 +426,6 @@ pub fn run_session(
         stream,
         auth_pipe: auth_pipe.take(),
         server,
-        authenticator: None,
         user_session: None,
         authed_user: None,
         channels: BTreeMap::new(),
@@ -256,6 +434,8 @@ pub fn run_session(
         wake_write,
         connect_done,
         pending_delay: None,
+        closing_since: None,
+        forward_accept_backoff_until: None,
         started: Instant::now(),
         last_activity: Instant::now(),
         last_keepalive: Instant::now(),
@@ -275,7 +455,6 @@ struct SessionRunner {
     stream: TcpStream,
     auth_pipe: Option<PipeWriter>,
     server: Server,
-    authenticator: Option<Authenticator<'static>>,
     user_session: Option<UserSession>,
     authed_user: Option<User>,
     channels: BTreeMap<ChannelId, ChannelState>,
@@ -284,6 +463,8 @@ struct SessionRunner {
     wake_write: Arc<Mutex<PipeWriter>>,
     connect_done: Arc<Mutex<VecDeque<ConnectDone>>>,
     pending_delay: Option<PendingDelay>,
+    closing_since: Option<Instant>,
+    forward_accept_backoff_until: Option<Instant>,
     started: Instant,
     last_activity: Instant,
     last_keepalive: Instant,
@@ -294,9 +475,6 @@ struct SessionRunner {
 
 impl SessionRunner {
     fn run(&mut self) -> i32 {
-        // We keep Authenticator scoped per-auth check using references to self.ctx.config and self.db
-        // via a small helper state (local_failures) so no 'static borrow is needed.
-        let _ = &self.authenticator;
         let mut auth_local_failures: u32 = 0;
         let mut net_buf = alloc::vec![0u8; IO_CHUNK];
         let mut io_buf = alloc::vec![0u8; IO_CHUNK];
@@ -329,8 +507,11 @@ impl SessionRunner {
                 break;
             }
 
-            if self.server.is_closed() && self.server.output().is_empty() {
-                break;
+            if self.server.is_closed() {
+                let since = *self.closing_since.get_or_insert_with(Instant::now);
+                if self.server.output().is_empty() || since.elapsed() >= CLOSE_DRAIN_TIMEOUT {
+                    break;
+                }
             }
             if self.ssh_eof && self.server.output().is_empty() {
                 break;
@@ -426,13 +607,19 @@ impl SessionRunner {
                         if pfd.revents & POLLOUT != 0 && !self.flush_ssh_output() {
                             self.ssh_eof = true;
                         }
-                        if pfd.revents & (POLLIN | POLLHUP | POLLERR) != 0 && !self.ssh_eof {
+                        if pfd.revents & (POLLIN | POLLHUP | POLLERR) != 0
+                            && !self.ssh_eof
+                            && !self.server.is_closed()
+                            && self.closing_since.is_none()
+                        {
                             match self.stream.read(&mut net_buf) {
                                 Ok(0) => {
                                     self.ssh_eof = true;
                                 }
                                 Ok(n) => {
-                                    self.last_activity = Instant::now();
+                                    if !self.server.is_closed() {
+                                        self.last_activity = Instant::now();
+                                    }
                                     let _ = self.server.input(&net_buf[..n]);
                                 }
                                 Err(Errno::EAGAIN | Errno::EINTR) => {}
@@ -440,6 +627,10 @@ impl SessionRunner {
                                     self.ssh_eof = true;
                                 }
                             }
+                        } else if (pfd.revents & (POLLHUP | POLLERR) != 0)
+                            && (self.server.is_closed() || self.closing_since.is_some())
+                        {
+                            self.ssh_eof = true;
                         }
                     }
                     PollTarget::WakePipe => {
@@ -492,12 +683,27 @@ impl SessionRunner {
 
     fn compute_poll_timeout(&self) -> Duration {
         let mut ms: u64 = 100;
+        let now = Instant::now();
         if let Some(delay) = &self.pending_delay {
-            let now = Instant::now();
             if delay.until <= now {
                 return Duration::from_millis(1);
             }
             let rem = delay.until.duration_since(now).as_millis() as u64;
+            ms = ms.min(rem.max(1));
+        }
+        if let Some(since) = self.closing_since {
+            let deadline = since + CLOSE_DRAIN_TIMEOUT;
+            if deadline <= now {
+                return Duration::from_millis(1);
+            }
+            let rem = deadline.duration_since(now).as_millis() as u64;
+            ms = ms.min(rem.max(1));
+        }
+        if let Some(until) = self.forward_accept_backoff_until {
+            if until <= now {
+                return Duration::from_millis(1);
+            }
+            let rem = until.duration_since(now).as_millis() as u64;
             ms = ms.min(rem.max(1));
         }
         Duration::from_millis(ms)
@@ -507,25 +713,36 @@ impl SessionRunner {
         let mut fds = Vec::with_capacity(16);
         let mut targets = Vec::with_capacity(16);
 
-        let mut ssh_ev = 0u16;
-        if !self.ssh_eof
-            && self.pending_delay.is_none()
-            && self.server.output().len() < MAX_SSH_OUT_BUFFER
-        {
-            ssh_ev |= POLLIN;
-        }
-        if !self.server.output().is_empty() {
-            ssh_ev |= POLLOUT;
-        }
+        let server_closed = self.server.is_closed() || self.closing_since.is_some();
+        let ssh_ev = ssh_poll_events(
+            self.ssh_eof,
+            self.pending_delay.is_some(),
+            server_closed,
+            self.server.output().len(),
+        );
         fds.push(poll::pollfd(&self.stream, ssh_ev));
         targets.push(PollTarget::SshSocket);
+
+        if server_closed {
+            return (fds, targets);
+        }
 
         fds.push(poll::pollfd(&self.wake_read, POLLIN));
         targets.push(PollTarget::WakePipe);
 
-        for (idx, fwd) in self.forwards.iter().enumerate() {
-            fds.push(poll::pollfd(&fwd.listener, POLLIN));
-            targets.push(PollTarget::ForwardAccept(idx));
+        let now = Instant::now();
+        if should_poll_forward_listeners(
+            self.channels.len(),
+            self.ctx.config.max_channels,
+            self.server.output().len(),
+            server_closed,
+            self.forward_accept_backoff_until,
+            now,
+        ) {
+            for (idx, fwd) in self.forwards.iter().enumerate() {
+                fds.push(poll::pollfd(&fwd.listener, POLLIN));
+                targets.push(PollTarget::ForwardAccept(idx));
+            }
         }
 
         let ssh_can_take_more = self.server.output().len() < MAX_SSH_OUT_BUFFER;
@@ -610,7 +827,9 @@ impl SessionRunner {
     }
 
     fn handle_event(&mut self, event: Event, auth_local_failures: &mut u32) {
-        self.last_activity = Instant::now();
+        if !self.server.is_closed() && self.closing_since.is_none() {
+            self.last_activity = Instant::now();
+        }
         match event {
             Event::Auth(req) => {
                 let mut auth = Authenticator::new(
@@ -628,10 +847,6 @@ impl SessionRunner {
                         detail,
                     } => {
                         if complete {
-                            let _ = self.db.log("sshd", &detail);
-                            let _ = self
-                                .db
-                                .record_login(&user.name, &self.peer.ip().to_string());
                             if self.drop_privileges_for(&user).is_err() {
                                 let _ = self.db.log(
                                     "sshd",
@@ -640,6 +855,10 @@ impl SessionRunner {
                                 self.server.disconnect("Internal session error");
                                 return;
                             }
+                            let _ = self.db.log("sshd", &detail);
+                            let _ = self
+                                .db
+                                .record_login(&user.name, &self.peer.ip().to_string());
                             // Notify parent listener that this connection is now authenticated.
                             if let Some(mut pipe) = self.auth_pipe.take() {
                                 let _ = pipe.write_all(b"A");
@@ -756,21 +975,29 @@ impl SessionRunner {
 
             Event::Signal { channel, name } => {
                 if let Some(sig) = pty::ssh_signal_to_num(&name)
-                    && let Some(ch) = self.channels.get(&channel)
+                    && let Some(ch) = self.channels.get_mut(&channel)
                     && let ChannelKind::Session {
-                        child: Some(child),
+                        child,
                         pty_master,
+                        exit,
                         ..
-                    } = &ch.kind
+                    } = &mut ch.kind
+                    && exit.is_none()
+                    && let Some(c) = child.as_mut()
                 {
-                    let pid = child.id() as i32;
-                    let pgid = pty_master
-                        .as_ref()
-                        .and_then(|m| term::foreground(m).ok())
-                        .filter(|&p| p > 0)
-                        .unwrap_or(pid);
-                    if process::kill(-pgid, sig).is_err() {
-                        let _ = process::kill(pid, sig);
+                    if let Ok(Some(status)) = c.try_wait() {
+                        *exit = Some(status);
+                        *child = None;
+                    } else {
+                        let pid = c.id() as i32;
+                        let pgid = pty_master
+                            .as_ref()
+                            .and_then(|m| term::foreground(m).ok())
+                            .filter(|&p| p > 0)
+                            .unwrap_or(pid);
+                        if process::kill(-pgid, sig).is_err() {
+                            let _ = process::kill(pid, sig);
+                        }
                     }
                 }
             }
@@ -907,6 +1134,27 @@ impl SessionRunner {
     }
 
     fn drop_privileges_for(&mut self, user: &User) -> fe_ulib::Result<()> {
+        if user.uid == 0 {
+            return Err(Errno::EPERM);
+        }
+        #[cfg(target_os = "none")]
+        let skip_switch = {
+            if self.ctx.no_switch_user {
+                return Err(Errno::EPERM);
+            }
+            false
+        };
+        #[cfg(not(target_os = "none"))]
+        let skip_switch = {
+            if self.ctx.no_switch_user
+                && (process::getuid() == 0 || process::getruid() == 0)
+                && crate::config::is_system_root(&self.ctx.root_dir)
+            {
+                return Err(Errno::EPERM);
+            }
+            self.ctx.no_switch_user
+        };
+
         let mut session = self.db.session(user, None).map_err(|_| Errno::EACCES)?;
         session.set_var(
             "SSH_CONNECTION",
@@ -928,9 +1176,13 @@ impl SessionRunner {
             ),
         );
 
-        if !self.ctx.no_switch_user {
+        if !skip_switch {
             process::setuid(user.uid, user.gid)?;
-            if process::getuid() != user.uid || process::getgid() != user.gid {
+            if process::getuid() != user.uid
+                || process::getruid() != user.uid
+                || process::getgid() != user.gid
+                || process::getrgid() != user.gid
+            {
                 return Err(Errno::EPERM);
             }
         }
@@ -1088,70 +1340,11 @@ impl SessionRunner {
     }
 
     fn write_channel_input(&mut self, id: ChannelId) {
-        let mut total_consumed = 0usize;
-        let mut broken = false;
-        let mut queue_empty = false;
-        let mut client_eof = false;
-
-        if let Some(ch) = self.channels.get_mut(&id) {
-            client_eof = ch.client_eof;
-            while let Some((chunk, off)) = ch.in_queue.front_mut() {
-                let slice = &chunk[*off..];
-                let res = match &mut ch.kind {
-                    ChannelKind::Session {
-                        pty_master: Some(master),
-                        ..
-                    } => master.write(slice),
-                    ChannelKind::Session {
-                        stdin: Some(sin), ..
-                    } => sin.write(slice),
-                    ChannelKind::Forward {
-                        stream: Some(sock),
-                        write_open: true,
-                        ..
-                    } => sock.write(slice),
-                    _ => Err(Errno::EPIPE),
-                };
-                match res {
-                    Ok(0) => {
-                        broken = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        *off += n;
-                        total_consumed += n;
-                        if *off >= chunk.len() {
-                            ch.in_queue.pop_front();
-                        }
-                    }
-                    Err(Errno::EAGAIN | Errno::EINTR) => break,
-                    Err(_) => {
-                        broken = true;
-                        break;
-                    }
-                }
-            }
-            if broken {
-                while let Some((chunk, off)) = ch.in_queue.pop_front() {
-                    total_consumed += chunk.len().saturating_sub(off);
-                }
-                match &mut ch.kind {
-                    ChannelKind::Session { stdin, .. } => {
-                        *stdin = None;
-                    }
-                    ChannelKind::Forward {
-                        stream, write_open, ..
-                    } => {
-                        *write_open = false;
-                        if let Some(s) = stream {
-                            let _ = s.shutdown(Shutdown::Write);
-                        }
-                    }
-                }
-            }
-            queue_empty = ch.in_queue.is_empty();
-        }
-
+        let Some((total_consumed, client_eof, queue_empty)) =
+            self.channels.get_mut(&id).map(ChannelState::drain_input)
+        else {
+            return;
+        };
         if total_consumed > 0 {
             let _ = self.server.consumed(id, total_consumed);
         }
@@ -1356,9 +1549,22 @@ impl SessionRunner {
         };
         let requested_addr = fwd.requested_addr.clone();
         let bound_port = fwd.bound_port;
-        loop {
+        let mut accepted = 0usize;
+        while accepted < MAX_FORWARD_ACCEPTS_PER_TICK {
+            let now = Instant::now();
+            if !should_poll_forward_listeners(
+                self.channels.len(),
+                self.ctx.config.max_channels,
+                self.server.output().len(),
+                self.server.is_closed() || self.closing_since.is_some(),
+                self.forward_accept_backoff_until,
+                now,
+            ) {
+                break;
+            }
             match self.forwards[idx].listener.accept() {
                 Ok((stream, peer)) => {
+                    accepted += 1;
                     let _ = stream.set_nonblocking(true);
                     let _ = stream.set_nodelay(true);
                     let peer_ip = peer.ip().to_string();
@@ -1389,6 +1595,11 @@ impl SessionRunner {
                     }
                 }
                 Err(Errno::EAGAIN | Errno::EINTR) => break,
+                Err(Errno::EMFILE | Errno::ENFILE | Errno::ENOMEM) => {
+                    self.forward_accept_backoff_until =
+                        Some(Instant::now() + FORWARD_ACCEPT_BACKOFF);
+                    break;
+                }
                 Err(_) => break,
             }
         }
@@ -1420,16 +1631,7 @@ impl SessionRunner {
 
     fn reap_children(&mut self) {
         for ch in self.channels.values_mut() {
-            if let ChannelKind::Session {
-                child: Some(child),
-                exit,
-                ..
-            } = &mut ch.kind
-                && exit.is_none()
-                && let Ok(Some(status)) = child.try_wait()
-            {
-                *exit = Some(status);
-            }
+            ch.reap_child();
         }
     }
 
@@ -1505,40 +1707,8 @@ impl SessionRunner {
     }
 
     fn close_and_reap_channel(&mut self, id: ChannelId) {
-        if let Some(mut ch) = self.channels.remove(&id) {
-            match &mut ch.kind {
-                ChannelKind::Session {
-                    child,
-                    stdin,
-                    stdout,
-                    stderr,
-                    pty_master,
-                    exit,
-                    ..
-                } => {
-                    *stdin = None;
-                    *stdout = None;
-                    *stderr = None;
-                    *pty_master = None;
-                    if let Some(mut child) = child.take()
-                        && exit.is_none()
-                    {
-                        let pid = child.id() as i32;
-                        let _ = process::kill(-pid, signal::SIGHUP);
-                        let _ = process::kill(pid, signal::SIGHUP);
-                        if child.try_wait().ok().flatten().is_none() {
-                            let _ = process::kill(-pid, signal::SIGKILL);
-                            let _ = child.kill();
-                            let _ = child.wait();
-                        }
-                    }
-                }
-                ChannelKind::Forward { stream, .. } => {
-                    if let Some(sock) = stream.take() {
-                        let _ = sock.shutdown(Shutdown::Both);
-                    }
-                }
-            }
+        if let Some(ch) = self.channels.remove(&id) {
+            ch.close_and_reap();
         }
     }
 
@@ -1552,17 +1722,31 @@ impl SessionRunner {
     }
 }
 
-fn connect_ipv4_timeout(host: &str, port: u16, timeout: Duration) -> fe_ulib::Result<TcpStream> {
-    let addrs = lookup_host(host)?;
+fn connect_addrs_timeout(
+    addrs: &[Ipv4Addr],
+    port: u16,
+    timeout: Duration,
+) -> fe_ulib::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
     let mut last_err = Errno::ECONNREFUSED;
-    for ip in addrs {
+    for &ip in addrs {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(Errno::ETIMEDOUT);
+        }
+        let remaining = deadline.duration_since(now);
         let addr = SocketAddr::from((ip, port));
-        match TcpStream::connect_timeout(&addr, timeout) {
+        match TcpStream::connect_timeout(&addr, remaining) {
             Ok(s) => return Ok(s),
             Err(e) => last_err = e,
         }
     }
     Err(last_err)
+}
+
+fn connect_ipv4_timeout(host: &str, port: u16, timeout: Duration) -> fe_ulib::Result<TcpStream> {
+    let addrs = lookup_host(host)?;
+    connect_addrs_timeout(&addrs, port, timeout)
 }
 
 #[cfg(test)]
@@ -1596,5 +1780,213 @@ mod tests {
             Some(Ipv4Addr::LOCALHOST)
         );
         assert_eq!(resolve_forward_bind("::1", true), None);
+    }
+
+    fn dummy_runner(root_dir: &str, no_switch_user: bool) -> SessionRunner {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        let (server_stream, peer) = listener.accept().unwrap();
+        let local = server_stream.local_addr().unwrap();
+        let (wake_read, wake_write) = io::pipe().unwrap();
+        let cfg = SshdConfig::default();
+        let host_key = HostKey::from_seed(&[5u8; 32]);
+        let server = Server::new(cfg.to_ssh_config(), kernel_random, host_key.clone());
+        let db = Database::at(root_dir);
+        let ctx = SessionContext {
+            config: cfg,
+            host_key,
+            root_dir: root_dir.to_string(),
+            no_switch_user,
+            no_auth_delay: true,
+            self_exe: None,
+        };
+        SessionRunner {
+            ctx,
+            db,
+            peer,
+            local,
+            stream: server_stream,
+            auth_pipe: None,
+            server,
+            user_session: None,
+            authed_user: None,
+            channels: BTreeMap::new(),
+            forwards: Vec::new(),
+            wake_read,
+            wake_write: Arc::new(Mutex::new(wake_write)),
+            connect_done: Arc::new(Mutex::new(VecDeque::new())),
+            pending_delay: None,
+            closing_since: None,
+            forward_accept_backoff_until: None,
+            started: Instant::now(),
+            last_activity: Instant::now(),
+            last_keepalive: Instant::now(),
+            last_tick_sec: 0,
+            ssh_eof: false,
+            shutting_down: false,
+        }
+    }
+
+    #[test]
+    fn closed_server_stops_polling_pollin_and_keeps_pollout_only() {
+        assert_eq!(ssh_poll_events(false, false, false, 0), POLLIN);
+        assert_eq!(ssh_poll_events(false, false, false, 64), POLLIN | POLLOUT);
+        assert_eq!(ssh_poll_events(false, false, true, 64), POLLOUT);
+        assert_eq!(ssh_poll_events(false, false, true, 0), 0);
+        assert_eq!(
+            ssh_poll_events(false, false, false, MAX_SSH_OUT_BUFFER),
+            POLLOUT
+        );
+    }
+
+    #[test]
+    fn forward_listener_polling_pauses_at_limits_and_backoff() {
+        let now = Instant::now();
+        assert!(should_poll_forward_listeners(0, 16, 0, false, None, now));
+        assert!(!should_poll_forward_listeners(16, 16, 0, false, None, now));
+        assert!(!should_poll_forward_listeners(
+            0,
+            16,
+            MAX_SSH_OUT_BUFFER,
+            false,
+            None,
+            now
+        ));
+        assert!(!should_poll_forward_listeners(0, 16, 0, true, None, now));
+        assert!(!should_poll_forward_listeners(
+            0,
+            16,
+            0,
+            false,
+            Some(now + Duration::from_millis(100)),
+            now
+        ));
+        assert!(should_poll_forward_listeners(
+            0,
+            16,
+            0,
+            false,
+            Some(now),
+            now
+        ));
+    }
+
+    #[test]
+    fn drop_privileges_refuses_uid_zero_and_root_system_bypass() {
+        let root = format!("/tmp/ferrite-sshd-sess-uid0-{}", process::id());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let db = Database::at(&root);
+        db.init().unwrap();
+        let root_user = db.user("root").unwrap().unwrap();
+        assert_eq!(root_user.uid, 0);
+
+        let mut runner = dummy_runner(&root, true);
+        assert_eq!(runner.drop_privileges_for(&root_user), Err(Errno::EPERM));
+
+        // On Linux host as uid 0, no_switch_user against "/" must also be refused.
+        if process::getuid() == 0 || process::getruid() == 0 {
+            let mut alice_new = fe_users::NewUser::new("alice");
+            alice_new.create_home = true;
+            db.add_user(&alice_new).unwrap();
+            let alice = db.user("alice").unwrap().unwrap();
+            let mut sys_runner = dummy_runner("/", true);
+            assert_eq!(sys_runner.drop_privileges_for(&alice), Err(Errno::EPERM));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reap_children_clears_child_handle_to_prevent_recycled_pid_signal() {
+        let child = Command::new("/bin/true").spawn().unwrap();
+        let mut ch = ChannelState::new_session();
+        if let ChannelKind::Session { child: slot, .. } = &mut ch.kind {
+            *slot = Some(child);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            ch.reap_child();
+            if let ChannelKind::Session { child, exit, .. } = &ch.kind
+                && exit.is_some()
+            {
+                assert!(
+                    child.is_none(),
+                    "reaped child handle must be cleared immediately"
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child /bin/true did not exit within 2s");
+    }
+
+    #[test]
+    fn broken_pty_write_clears_pty_master() {
+        // A read-only File deterministically fails write() with EBADF, exercising
+        // the broken pty_master cleanup path without OS PTY buffer variability.
+        let ro_file = fs::File::open("/dev/null").unwrap();
+
+        let mut ch = ChannelState::new_session();
+        ch.in_queue.push_back((b"trigger-write".to_vec(), 0));
+        if let ChannelKind::Session { pty_master, .. } = &mut ch.kind {
+            *pty_master = Some(ro_file);
+        }
+        let (consumed, _, empty) = ch.drain_input();
+        assert_eq!(consumed, b"trigger-write".len());
+        assert!(empty);
+
+        if let ChannelKind::Session { pty_master, .. } = &ch.kind {
+            assert!(
+                pty_master.is_none(),
+                "broken PTY write must clear pty_master"
+            );
+        }
+    }
+
+    #[test]
+    fn close_and_reap_gives_sighup_grace_window_before_sigkill() {
+        let ready = format!("/tmp/ferrite-sshd-sighup-ready-{}.txt", process::id());
+        let marker = format!("/tmp/ferrite-sshd-sighup-{}.txt", process::id());
+        let _ = fs::remove_file(&ready);
+        let _ = fs::remove_file(&marker);
+        let script = format!(
+            "trap 'echo got_hup > {}; exit 0' HUP; echo ok > {}; sleep 5 & wait $!",
+            marker, ready
+        );
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .spawn()
+            .unwrap();
+        let wait_ready = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_ready && !fs::exists(&ready) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut ch = ChannelState::new_session();
+        if let ChannelKind::Session { child: slot, .. } = &mut ch.kind {
+            *slot = Some(child);
+        }
+        ch.close_and_reap();
+        let got = fs::read_to_string(&marker).unwrap_or_default();
+        let _ = fs::remove_file(&ready);
+        let _ = fs::remove_file(&marker);
+        assert!(
+            got.contains("got_hup"),
+            "expected child to handle SIGHUP during grace window before SIGKILL, got: {got:?}"
+        );
+    }
+
+    #[test]
+    fn connect_addrs_timeout_enforces_shared_deadline() {
+        let addrs = [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+        ];
+        let res = connect_addrs_timeout(&addrs, 1, Duration::from_millis(0));
+        assert_eq!(res.unwrap_err(), Errno::ETIMEDOUT);
     }
 }

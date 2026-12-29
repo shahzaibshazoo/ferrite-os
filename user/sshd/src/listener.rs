@@ -10,6 +10,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::net::{IpAddr, Ipv4Addr};
 
+#[cfg(not(target_os = "none"))]
+use fe_ulib::fs;
 use fe_ulib::io::{self, PipeReader, Read};
 use fe_ulib::net::TcpListener;
 use fe_ulib::poll::{self, POLLERR, POLLHUP, POLLIN, PollFd};
@@ -17,7 +19,7 @@ use fe_ulib::prelude::*;
 use fe_ulib::process::{self, Command, WNOHANG};
 use fe_ulib::signal;
 use fe_ulib::time::{Duration, Instant};
-use fe_ulib::{Errno, fs, path};
+use fe_ulib::{Errno, path};
 use fe_users::Database;
 
 use crate::config::{RuntimeOptions, SshdConfig};
@@ -27,6 +29,15 @@ use crate::hostkey;
 pub const SESSION_SOCK_FD: i32 = 3;
 /// Descriptor number on which `sshd --session` reports authentication completion.
 pub const SESSION_AUTH_FD: i32 = 4;
+/// Maximum incoming connections accepted per event-loop iteration so auth pipes,
+/// child reaping and signals always make forward progress.
+pub const MAX_ACCEPTS_PER_TICK: usize = 16;
+/// Backoff duration applied after resource exhaustion (`EMFILE`/`ENFILE`/`ENOMEM`).
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(200);
+/// Window length for rate-limiting refused-connection log messages.
+const REJECT_LOG_WINDOW: Duration = Duration::from_secs(10);
+/// Maximum individual refusal lines logged per `REJECT_LOG_WINDOW`.
+const REJECT_LOG_BURST: u32 = 5;
 
 /// Active connection table enforcing startup and concurrency limits.
 #[derive(Debug, Default)]
@@ -130,6 +141,99 @@ impl ConnectionTracker {
     }
 }
 
+/// Returns `true` when the master listener should poll the listening socket for
+/// new incoming connections.
+///
+/// Polling is paused when global connection or unauthenticated startup limits
+/// are saturated, or while an `EMFILE`/`ENFILE`/`ENOMEM` backoff window is active.
+pub fn should_poll_listener(
+    tracker: &ConnectionTracker,
+    cfg: &SshdConfig,
+    accept_backoff_until: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if tracker.total() >= cfg.max_connections {
+        return false;
+    }
+    if tracker.unauthenticated_total() >= cfg.max_startups {
+        return false;
+    }
+    if accept_backoff_until.is_some_and(|until| now < until) {
+        return false;
+    }
+    true
+}
+
+/// Decision returned by [`RejectLogLimiter`] for a refused connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RejectLogDecision {
+    /// Suppressed count from the completed previous window, if any.
+    pub flush_suppressed: Option<u64>,
+    /// Whether the current refusal should be logged individually.
+    pub log_now: bool,
+}
+
+/// Token-bucket rate limiter for connection-refusal entries in `/var/log/auth.log`.
+#[derive(Debug)]
+pub struct RejectLogLimiter {
+    window_start: Instant,
+    window: Duration,
+    burst: u32,
+    logged: u32,
+    suppressed: u64,
+}
+
+impl RejectLogLimiter {
+    /// Create a limiter with the specified window duration and burst cap.
+    pub fn new(now: Instant, window: Duration, burst: u32) -> Self {
+        Self {
+            window_start: now,
+            window,
+            burst,
+            logged: 0,
+            suppressed: 0,
+        }
+    }
+
+    /// Record one refusal event and decide whether to emit an individual log line
+    /// and/or a summary of previously suppressed refusals.
+    pub fn record(&mut self, now: Instant) -> RejectLogDecision {
+        let flush_suppressed = self.flush_if_due(now);
+        if self.logged < self.burst {
+            self.logged += 1;
+            RejectLogDecision {
+                flush_suppressed,
+                log_now: true,
+            }
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            RejectLogDecision {
+                flush_suppressed,
+                log_now: false,
+            }
+        }
+    }
+
+    /// If the current window has elapsed, reset counters and return the number
+    /// of suppressed refusals (when non-zero).
+    pub fn flush_if_due(&mut self, now: Instant) -> Option<u64> {
+        if now.duration_since(self.window_start) >= self.window {
+            let count = self.suppressed;
+            self.window_start = now;
+            self.logged = 0;
+            self.suppressed = 0;
+            if count > 0 {
+                return Some(count);
+            }
+        }
+        None
+    }
+}
+
+fn is_resource_exhaustion(err: Errno) -> bool {
+    matches!(err, Errno::EMFILE | Errno::ENFILE | Errno::ENOMEM)
+}
+
 /// Run the master `sshd` listener daemon.
 pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> i32 {
     let _ = signal::ignore(signal::SIGPIPE);
@@ -177,6 +281,7 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
         return 1;
     }
 
+    #[cfg(not(target_os = "none"))]
     if let Some(ref port_file) = opts.port_file
         && let Err(err) = fs::write_atomic(port_file, format!("{}\n", bound.port()))
     {
@@ -191,6 +296,8 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
 
     let mut tracker = ConnectionTracker::new();
     let mut shutting_down = false;
+    let mut accept_backoff_until: Option<Instant> = None;
+    let mut reject_log = RejectLogLimiter::new(Instant::now(), REJECT_LOG_WINDOW, REJECT_LOG_BURST);
 
     loop {
         reap_finished(&mut tracker);
@@ -210,9 +317,24 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
             break;
         }
 
-        let mut poll_fds: Vec<PollFd> = Vec::with_capacity(1 + tracker.total());
+        let now = Instant::now();
+        if let Some(suppressed) = reject_log.flush_if_due(now) {
+            let _ = db.log(
+                "sshd",
+                &format!("Suppressed {suppressed} connection refusal log entries"),
+            );
+        }
+        if accept_backoff_until.is_some_and(|until| now >= until) {
+            accept_backoff_until = None;
+        }
+
+        let poll_listener = should_poll_listener(&tracker, &cfg, accept_backoff_until, now);
+        let mut poll_fds: Vec<PollFd> =
+            Vec::with_capacity(usize::from(poll_listener) + tracker.total());
         let mut pipe_pids: Vec<u32> = Vec::new();
-        poll_fds.push(poll::pollfd(&listener, POLLIN));
+        if poll_listener {
+            poll_fds.push(poll::pollfd(&listener, POLLIN));
+        }
         for entry in tracker.entries() {
             if let Some(ref pipe) = entry.auth_pipe {
                 poll_fds.push(poll::pollfd(pipe, POLLIN));
@@ -220,15 +342,28 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
             }
         }
 
-        match poll::poll(&mut poll_fds, Some(Duration::from_millis(200))) {
+        let mut timeout = Duration::from_millis(200);
+        if let Some(until) = accept_backoff_until {
+            if until <= now {
+                timeout = Duration::from_millis(1);
+            } else {
+                let rem = until.duration_since(now);
+                if rem < timeout {
+                    timeout = rem.max(Duration::from_millis(1));
+                }
+            }
+        }
+
+        match poll::poll(&mut poll_fds, Some(timeout)) {
             Ok(_) => {}
             Err(Errno::EINTR) => continue,
             Err(_) => break,
         }
 
+        let pipe_start = usize::from(poll_listener);
         // Check auth-notification pipes first so newly authenticated sessions
         // free their startup slot before we evaluate new accepts.
-        for (pfd, pid) in poll_fds[1..].iter().zip(pipe_pids.iter()) {
+        for (pfd, pid) in poll_fds[pipe_start..].iter().zip(pipe_pids.iter()) {
             if pfd.revents & (POLLIN | POLLHUP | POLLERR) == 0 {
                 continue;
             }
@@ -261,11 +396,17 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
             }
         }
 
-        if poll_fds[0].revents & POLLIN != 0 {
-            loop {
+        if poll_listener && poll_fds[0].revents & POLLIN != 0 {
+            let mut accepted_this_tick = 0usize;
+            while accepted_this_tick < MAX_ACCEPTS_PER_TICK {
                 reap_finished(&mut tracker);
+                let now = Instant::now();
+                if !should_poll_listener(&tracker, &cfg, accept_backoff_until, now) {
+                    break;
+                }
                 match listener.accept() {
                     Ok((stream, peer_addr)) => {
+                        accepted_this_tick += 1;
                         let peer_v4 = match peer_addr.ip() {
                             IpAddr::V4(v4) => v4,
                             IpAddr::V6(_) => {
@@ -279,39 +420,62 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
                                 RejectReason::MaxStartups => "max_startups reached",
                                 RejectReason::MaxStartupsPerAddr => "max_startups_per_addr reached",
                             };
-                            let _ = db.log(
-                                "sshd",
-                                &format!("Refused connection from {peer_addr}: {msg}"),
-                            );
+                            let decision = reject_log.record(Instant::now());
+                            if let Some(suppressed) = decision.flush_suppressed {
+                                let _ = db.log(
+                                    "sshd",
+                                    &format!(
+                                        "Suppressed {suppressed} connection refusal log entries"
+                                    ),
+                                );
+                            }
+                            if decision.log_now {
+                                let _ = db.log(
+                                    "sshd",
+                                    &format!("Refused connection from {peer_addr}: {msg}"),
+                                );
+                            }
                             drop(stream);
                             continue;
                         }
 
-                        let Ok((auth_read, auth_write)) = io::pipe() else {
-                            drop(stream);
-                            continue;
+                        let (auth_read, auth_write) = match io::pipe() {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                drop(stream);
+                                if is_resource_exhaustion(err) {
+                                    accept_backoff_until = Some(Instant::now() + ACCEPT_BACKOFF);
+                                    break;
+                                }
+                                continue;
+                            }
                         };
                         let _ = poll::set_nonblocking(&auth_read, true);
 
                         let mut cmd = Command::new(&self_exe);
+                        cmd.env_clear();
                         cmd.arg("--session")
                             .arg("--fd")
                             .arg(SESSION_SOCK_FD.to_string())
                             .arg("--auth-fd")
                             .arg(SESSION_AUTH_FD.to_string())
-                            .arg("--root")
-                            .arg(&opts.root_dir)
                             .arg("--host-key")
                             .arg(&host_key_path);
+                        #[cfg(not(target_os = "none"))]
+                        if opts.root_dir != "/" && !opts.root_dir.is_empty() {
+                            cmd.arg("--root").arg(&opts.root_dir);
+                        }
                         if opts.config_explicit {
                             cmd.arg("--config").arg(&opts.config_path);
                         }
                         if let Some(ref sftp) = opts.sftp_server_override {
                             cmd.arg("--sftp-server").arg(sftp);
                         }
+                        #[cfg(not(target_os = "none"))]
                         if opts.no_switch_user {
                             cmd.arg("--no-switch-user");
                         }
+                        #[cfg(not(target_os = "none"))]
                         if opts.no_auth_delay {
                             cmd.arg("--no-auth-delay");
                         }
@@ -327,6 +491,12 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
                                     "sshd",
                                     &format!("Failed to spawn session for {peer_addr}: {err}"),
                                 );
+                                if is_resource_exhaustion(err) {
+                                    accept_backoff_until = Some(Instant::now() + ACCEPT_BACKOFF);
+                                    drop(stream);
+                                    drop(auth_write);
+                                    break;
+                                }
                             }
                         }
                         // Parent closes its copies of the accepted socket and write pipe.
@@ -334,6 +504,10 @@ pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> 
                         drop(auth_write);
                     }
                     Err(Errno::EAGAIN | Errno::EINTR) => break,
+                    Err(err) if is_resource_exhaustion(err) => {
+                        accept_backoff_until = Some(Instant::now() + ACCEPT_BACKOFF);
+                        break;
+                    }
                     Err(_) => break,
                 }
             }
@@ -435,5 +609,69 @@ mod tests {
 
         tracker.remove(105);
         assert_eq!(tracker.total(), 4);
+    }
+
+    #[test]
+    fn listener_pauses_polling_at_limits_and_during_backoff() {
+        let cfg = SshdConfig {
+            max_startups: 2,
+            max_startups_per_addr: 2,
+            max_connections: 3,
+            ..Default::default()
+        };
+        let mut tracker = ConnectionTracker::new();
+        let a = Ipv4Addr::new(10, 0, 0, 1);
+        let mk_pipe = || io::pipe().unwrap().0;
+        let now = Instant::now();
+
+        assert!(should_poll_listener(&tracker, &cfg, None, now));
+        // Active EMFILE backoff pauses polling until it expires.
+        assert!(!should_poll_listener(
+            &tracker,
+            &cfg,
+            Some(now + Duration::from_millis(150)),
+            now
+        ));
+        assert!(should_poll_listener(&tracker, &cfg, Some(now), now));
+
+        // Reaching max_startups pauses polling.
+        tracker.add(1, a, mk_pipe());
+        tracker.add(2, a, mk_pipe());
+        assert!(!should_poll_listener(&tracker, &cfg, None, now));
+
+        // Authenticating frees a startup slot -> polling resumes.
+        tracker.mark_authenticated(1);
+        assert!(should_poll_listener(&tracker, &cfg, None, now));
+
+        // Reaching max_connections pauses polling even if unauthenticated < max_startups.
+        tracker.add(3, a, mk_pipe());
+        tracker.mark_authenticated(2);
+        assert_eq!(tracker.total(), 3);
+        assert_eq!(tracker.unauthenticated_total(), 1);
+        assert!(!should_poll_listener(&tracker, &cfg, None, now));
+    }
+
+    #[test]
+    fn reject_log_limiter_rate_limits_and_summarizes() {
+        let t0 = Instant::now();
+        let mut limiter = RejectLogLimiter::new(t0, Duration::from_secs(10), 3);
+
+        for i in 0..3 {
+            let d = limiter.record(t0);
+            assert!(d.log_now, "burst item {i} should log");
+            assert_eq!(d.flush_suppressed, None);
+        }
+        for _ in 0..12 {
+            let d = limiter.record(t0);
+            assert!(!d.log_now, "excess items in window must be suppressed");
+            assert_eq!(d.flush_suppressed, None);
+        }
+
+        // After the window expires, the next record flushes 12 suppressed entries and logs again.
+        let t1 = t0 + Duration::from_secs(11);
+        let d = limiter.record(t1);
+        assert_eq!(d.flush_suppressed, Some(12));
+        assert!(d.log_now);
+        assert_eq!(limiter.flush_if_due(t1 + Duration::from_secs(11)), None);
     }
 }

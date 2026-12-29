@@ -140,6 +140,7 @@ pub fn num_to_ssh_signal(sig: i32) -> &'static str {
     match sig {
         signal::SIGABRT => "ABRT",
         signal::SIGALRM => "ALRM",
+        signal::SIGBUS => "BUS",
         signal::SIGFPE => "FPE",
         signal::SIGHUP => "HUP",
         signal::SIGILL => "ILL",
@@ -204,5 +205,10 @@ mod tests {
         assert_eq!(ssh_signal_to_num("UNKNOWN"), None);
         assert_eq!(num_to_ssh_signal(signal::SIGKILL), "KILL");
         assert_eq!(num_to_ssh_signal(signal::SIGINT), "INT");
+    }
+
+    #[test]
+    fn maps_sigbus_to_bus() {
+        assert_eq!(num_to_ssh_signal(signal::SIGBUS), "BUS");
     }
 }

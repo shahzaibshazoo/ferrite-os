@@ -31,23 +31,26 @@ Command line flags:
 - `-f, --config PATH`: configuration file path.
 - `-t, --test`: validate configuration and exit with code 0 on success.
 - `-p, --port PORT`: override listening port (`0` binds an ephemeral free port).
-- `--listen ADDR`, `--host-key PATH`, `--sftp-server PATH`, `--port-file PATH`.
-- `--root DIR` (or `FE_SSHD_ROOT`): alternate root directory for `/etc`, `/var/log/auth.log` and user homes during host tests.
-- `--no-switch-user` (or `FE_SSHD_NO_SWITCH_USER=1`): skip `setuid`/`setgid` for unprivileged host tests.
-- `--no-auth-delay` (or `FE_SSHD_NO_AUTH_DELAY=1`): skip authentication failure sleep delays during automated tests.
+- `--listen ADDR`, `--host-key PATH`, `--sftp-server PATH`.
+- Host-only test flags (compiled out on `aarch64-unknown-none`; `FE_SSHD_*` environment overrides are not supported):
+  - `--port-file PATH`: write the bound listening port for automated host harnesses.
+  - `--root DIR`: alternate root directory for `/etc`, `/var/log/auth.log` and user homes during host tests.
+  - `--no-switch-user`: skip `setuid`/`setgid` for host tests (refused when running as root against system root `/`).
+  - `--no-auth-delay`: skip authentication failure sleep delays during automated tests.
 
 Architecture and security notes:
-- The listener opens the host Ed25519 key (creating it atomically with mode `0600` from `fe_ulib::random::fill` if absent), logs its `SHA256:` fingerprint and listening address to `/var/log/auth.log`, and spawns `sshd --session` per accepted socket with a status pipe so unauthenticated startup limits (`max_startups`, `max_startups_per_addr`) drop immediately once login succeeds.
-- Password verification runs through `fe_users::Database::authenticate` with constant-time Argon2id and per-address throttling (`auth_throttle`). Public-key verification enforces OpenSSH strict ownership and non-group/world-writable checks on `<home>`, `<home>/.ssh`, and `<home>/.ssh/authorized_keys`, rejecting symlinks along that chain and honouring `from=`, `command=`, `no-pty`, `no-port-forwarding`, and `restrict`.
-- After login, the session process logs the login, updates lastlog, calls `fe_ulib::process::setuid(uid, gid)` and verifies both effective IDs before spawning shells, commands, forwarding sockets, or `sftp-server`.
-- Session I/O runs in a single non-blocking `fe_ulib::poll::poll` loop with bounded channel output (`512 KiB` SSH output cap) and explicit flow control (`Server::consumed` called only after bytes are written to child descriptors or forwarded sockets). Only outbound `-L` connects run on a short-lived helper thread signalling a wake pipe.
-- `sftp-server` runs an unbuffered non-blocking poll loop directly over standard input and output descriptors, supporting pipelined requests in flight, SFTP v3 core operations, and the `posix-rename@openssh.com`, `statvfs@openssh.com`, `fstatvfs@openssh.com`, `fsync@openssh.com`, `hardlink@openssh.com`, and `limits@openssh.com` extensions. Open file handles record canonical path, device, and inode at `OPEN` time and re-verify `symlink_metadata` before path-based `FSETSTAT` or `fstatvfs` to prevent symlink-swap TOCTOU races.
+- The listener loads or generates the host Ed25519 key via `hostkey::load_or_generate` (atomic mode `0600` using fallible `fe_ulib::rand::try_fill`), logs its `SHA256:` fingerprint and listening address to `/var/log/auth.log`, and spawns `sshd --session` with a clean environment (`env_clear`) and a status pipe so unauthenticated startup limits (`max_startups`, `max_startups_per_addr`) drop immediately once login succeeds. Session workers strictly use `hostkey::load_existing` with `O_NOFOLLOW | O_NONBLOCK`, parent-directory checks, descriptor `metadata()` checks, and a `16 KiB` bounded read, and never generate keys.
+- Listener accept loops pause `POLLIN` at `max_connections`/`max_startups` or during a `200 ms` `EMFILE`/`ENFILE`/`ENOMEM` backoff, bound accepts to 16 per tick so auth-pipe drainage and child reaping make continuous progress, and rate-limit refusal logs with periodic suppressed counts.
+- Password verification runs `begin_credential_check` before Argon2id for all accounts (including throttled `root` attempts) via `fe_users::Database::authenticate` and per-address `auth_throttle`. Public-key verification validates `<home>` and every ancestor directory up to the root (`!is_symlink && is_dir`, strict ownership, `mode & 0o022 == 0`), opens `authorized_keys` with `O_NOFOLLOW | O_NONBLOCK`, validates descriptor `metadata()` and size, reads bounded chunks, and honours `from=`, `command=`, `no-pty`, `no-port-forwarding`, and `restrict`.
+- After login, `drop_privileges_for` refuses `uid == 0`, executes `fe_ulib::process::setuid(uid, gid)` and verifies all four real and effective IDs (`getuid`, `getruid`, `getgid`, `getrgid`) before recording `Accepted` in `auth.log`, updating lastlog, or spawning shells, commands, forwarding sockets, or `sftp-server`.
+- Session I/O runs in a single non-blocking `fe_ulib::poll::poll` loop with bounded channel output (`512 KiB` SSH output cap), explicit flow control (`Server::consumed` called only after bytes are written), post-disconnect `POLLIN` suppression with a 5 s drain deadline, cleared child handles on reap to avoid signaling recycled PIDs, a brief `SIGHUP` grace window before `SIGKILL` on channel teardown, `-R` listener backpressure, and shared deadlines across `-L` multi-address connects.
+- `sftp-server` runs an unbuffered non-blocking poll loop over stdin/stdout that drains all pipelined buffered packets on stdin EOF and exits non-zero on trailing truncated bytes. Directory reads stream lazily via `ReadDir`; `OPEN` masks special permission bits (`0o0777`) and verifies `(dev, ino)` before `set_permissions`; `FSETSTAT` verifies `(dev, ino)` before truncating via `set_len`; `FSTAT` supports open directory handles; zero-length `READ` returns empty `SSH_FXP_DATA`; and `canonical_target_path` resolves parent symlinks before collapsing `..`.
 
 ## Verification
 
 Verified on the Linux host against OpenSSH 9.2p1 (`ssh`, `sftp`, `scp`, `ssh-keygen`) and cross-compiled for bare-metal AArch64:
 - `cargo fmt --check -p sshd`: clean.
-- `cargo test -p sshd`: 19 unit tests and 13 OpenSSH integration tests passed (32 passed, 0 failed).
+- `cargo test -p sshd`: 43 unit tests and 16 OpenSSH integration tests passed (59 passed, 0 failed), verified both as root and as unprivileged `nobody`.
 - `cargo clippy -p sshd --tests -- -D warnings`: clean.
 - `cargo build -p sshd --release --target aarch64-unknown-none`: both `sshd` and `sftp-server` compile and link cleanly.
 - `cargo clippy -p sshd --target aarch64-unknown-none -- -D warnings`: clean.
@@ -61,7 +64,7 @@ Measured host integration coverage in `user/sshd/tests/integration.rs`:
 - SFTP batch (`mkdir`, `put`, `ls -la`, `rename`, `ln -s`, `ln`, `chmod`, `df`, `get`, `rm`, `rmdir`) and `scp` uploads and downloads with SHA-256 verification.
 - Bidirectional 200 MiB `scp` transfer verified by SHA-256 at 85.5 MiB/s upload (2.34 s) and 89.3 MiB/s download (2.24 s) on loopback.
 - Local (`-L`) and remote (`-R`) TCP forwarding roundtrips, plus refusal when `allow_forwarding = no`.
-- Five parallel sessions, `max_startups_per_addr` enforcement, `login_grace_time` disconnect of idle unauthenticated peers, and orphan process cleanup when a client is killed with `SIGKILL`.
+- Five parallel sessions, `max_startups_per_addr` enforcement, `login_grace_time` disconnect of idle unauthenticated peers, prompt post-disconnect drain under peer flooding, ancestor directory permission rejection for `authorized_keys`, session environment scrubbing (`FE_SSHD_*` ignored and root `--no-switch-user` refused on `/`), and orphan process cleanup when a client is killed with `SIGKILL`.
 
 ## Known gaps
 
