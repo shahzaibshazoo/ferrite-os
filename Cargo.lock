@@ -120,6 +120,8 @@ checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 name = "calculator"
 version = "0.1.0"
 dependencies = [
+ "fe-abi",
+ "fe-display",
  "fe-font",
  "fe-gfx",
  "fe-theme",
@@ -162,6 +164,8 @@ dependencies = [
 name = "clock"
 version = "0.1.0"
 dependencies = [
+ "fe-abi",
+ "fe-display",
  "fe-font",
  "fe-gfx",
  "fe-theme",
@@ -916,6 +920,8 @@ dependencies = [
 name = "monitor"
 version = "0.1.0"
 dependencies = [
+ "fe-abi",
+ "fe-display",
  "fe-font",
  "fe-gfx",
  "fe-theme",
