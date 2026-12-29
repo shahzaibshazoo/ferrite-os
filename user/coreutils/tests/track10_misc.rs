@@ -2143,3 +2143,51 @@ os.close(m)
     assert_eq!(s_pad_u.status.code(), Some(0));
     assert_eq!(s_pad_u.stdout, b"       INF\n");
 }
+
+#[test]
+fn watch_handles_esc_before_multibyte_utf8() {
+    let dir = TempDir::new("watch_utf8_esc");
+
+    // Without -c (exercises strip_ansi on "\x1bé").
+    let w_plain = run_cu(
+        "watch",
+        &["-n", "0.05", "-t", "-e", r"printf '\033\303\251\n'; exit 1"],
+        None,
+        None,
+    );
+    assert_eq!(
+        w_plain.status.code(),
+        Some(1),
+        "watch without -c panicked or returned wrong status: stderr={}",
+        String::from_utf8_lossy(&w_plain.stderr)
+    );
+    let plain_out = String::from_utf8_lossy(&w_plain.stdout);
+    assert!(
+        plain_out.contains('é'),
+        "expected 'é' in watch stdout, got: {plain_out:?}"
+    );
+
+    // With -c -d (exercises render_diff(..., true) and split_ansi_cells on "\x1bé").
+    let tick_file = dir.path().join("utf8_tick.txt");
+    let script = format!(
+        r"if [ -f '{p}' ]; then printf '\033\303\251b\n'; else echo 1 > '{p}'; printf '\033\303\251a\n'; fi",
+        p = tick_file.display()
+    );
+    let w_color = run_cu(
+        "watch",
+        &["-n", "0.05", "-t", "-c", "-d", "-g", &script],
+        None,
+        None,
+    );
+    assert_eq!(
+        w_color.status.code(),
+        Some(0),
+        "watch with -c -d panicked or failed: stderr={}",
+        String::from_utf8_lossy(&w_color.stderr)
+    );
+    let color_out = String::from_utf8_lossy(&w_color.stdout);
+    assert!(
+        color_out.contains('é') && color_out.contains("\x1b[7mb\x1b[27m"),
+        "expected 'é' and highlighted 'b' in watch -c -d output, got: {color_out:?}"
+    );
+}

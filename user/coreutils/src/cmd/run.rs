@@ -856,6 +856,8 @@ pub fn watch(args: &[String]) -> i32 {
 }
 
 /// Return the byte length of an ANSI escape sequence starting at `s[0] == 0x1b`.
+///
+/// Always returns a valid UTF-8 character boundary of `s`.
 fn ansi_escape_len(s: &str) -> usize {
     let bytes = s.as_bytes();
     if bytes.first() != Some(&0x1b) {
@@ -890,7 +892,8 @@ fn ansi_escape_len(s: &str) -> usize {
             }
             bytes.len()
         }
-        _ => 2,
+        b if b.is_ascii() => 2,
+        _ => 1,
     }
 }
 
@@ -1014,6 +1017,46 @@ mod tests {
         assert_eq!(parse_signal("SIGKILL"), Some(signal::SIGKILL));
         assert_eq!(parse_signal("9"), Some(9));
         assert_eq!(parse_signal("NOPE"), None);
+    }
+
+    #[test]
+    fn ansi_escape_len_preserves_multibyte_utf8_boundaries() {
+        let cases = [
+            "\x1b",
+            "\x1bé",
+            "\x1b🦀",
+            "\x1bM",
+            "\x1b[31m",
+            "\x1b[é",
+            "\x1b[31é",
+            "\x1b[31ém",
+            "\x1b]0;café\x07ok",
+            "\x1b]0;café\x1b\\ok",
+            "\x1b]0;café",
+        ];
+        for s in cases {
+            let n = ansi_escape_len(s);
+            assert!(n >= 1 && n <= s.len(), "bad escape len {n} for {s:?}");
+            assert!(
+                s.is_char_boundary(n),
+                "ansi_escape_len({s:?}) = {n} splits UTF-8 char boundary"
+            );
+            let _ = strip_ansi(s);
+            let _ = split_ansi_cells(s);
+        }
+
+        assert_eq!(ansi_escape_len("\x1bé"), 1);
+        assert_eq!(strip_ansi("\x1bé"), "é");
+        assert_eq!(strip_ansi("a\x1bé\x1b🦀z"), "aé🦀z");
+        assert_eq!(split_ansi_cells("\x1bé"), (vec![("\x1b", 'é')], ""));
+
+        let mut diff_out = String::new();
+        render_diff(&mut diff_out, "\x1béa", "\x1béb", 10, true);
+        assert!(diff_out.contains("é"), "diff output lost 'é': {diff_out:?}");
+        assert!(
+            diff_out.contains("\x1b[7mb\x1b[27m"),
+            "diff output missing highlight for 'b': {diff_out:?}"
+        );
     }
 
     #[test]
