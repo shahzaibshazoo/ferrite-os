@@ -3,9 +3,11 @@ name = "textedit"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "Text editor"
+description = "Graphical text and source code editor for Ferrite OS"
 
 [dependencies]
+fe-abi = { workspace = true }
+fe-display = { workspace = true }
 fe-util = { workspace = true }
 fe-ulib = { workspace = true }
 fe-ui = { workspace = true }
