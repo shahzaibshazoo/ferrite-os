@@ -30,7 +30,7 @@ use crate::search::{
     ASYNC_SEARCH_THRESHOLD, CompiledQuery, SearchMatch, SearchOptions, SearchResults, SearchWorker,
 };
 use crate::storage::{
-    DiskStamp, Encoding, LineEnding, LoadedFile, RecoveryEntry, atomic_save_buffer,
+    DiskStamp, Encoding, LineEnding, LoadedFile, MAX_OPEN_BYTES, RecoveryEntry, atomic_save_buffer,
     default_recovery_dir, load_file, remove_recovery_snapshot, scan_recovery_dir,
     write_recovery_snapshot,
 };
@@ -91,10 +91,22 @@ enum IoTask {
         buffer: EditBuffer,
         encoding: Encoding,
         line_ending: LineEnding,
+        saved_rev: u64,
     },
     WordCount {
         doc_id: u64,
         revision: u64,
+        buffer: EditBuffer,
+    },
+    SaveRecovery {
+        doc_id: u64,
+        revision: u64,
+        recovery_dir: String,
+        key: String,
+        original_path: Option<String>,
+        title: String,
+        encoding: Encoding,
+        line_ending: LineEnding,
         buffer: EditBuffer,
     },
 }
@@ -109,12 +121,18 @@ enum IoOutcome {
     Saved {
         doc_id: u64,
         path: String,
+        saved_rev: u64,
         result: Result<DiskStamp, String>,
     },
     WordCounted {
         doc_id: u64,
         revision: u64,
         words: usize,
+    },
+    RecoverySaved {
+        doc_id: u64,
+        revision: u64,
+        result: Result<String, String>,
     },
 }
 
@@ -144,22 +162,29 @@ impl IoWorker {
             .name(String::from("textedit-io"))
             .spawn(move || {
                 loop {
-                    let task = {
-                        let mut g = match bg.0.lock() {
-                            Ok(g) => g,
-                            Err(p) => p.into_inner(),
-                        };
-                        while g.queue.is_empty() && !g.shutdown {
-                            g = match bg.1.wait(g) {
+                    let task =
+                        {
+                            let mut g = match bg.0.lock() {
                                 Ok(g) => g,
                                 Err(p) => p.into_inner(),
                             };
-                        }
-                        if g.shutdown {
-                            break;
-                        }
-                        g.queue.remove(0)
-                    };
+                            while g.queue.is_empty() && !g.shutdown {
+                                g = match bg.1.wait(g) {
+                                    Ok(g) => g,
+                                    Err(p) => p.into_inner(),
+                                };
+                            }
+                            if g.shutdown {
+                                break;
+                            }
+                            if let Some(pos) = g.queue.iter().position(|t| {
+                                matches!(t, IoTask::Load { .. } | IoTask::Save { .. })
+                            }) {
+                                g.queue.remove(pos)
+                            } else {
+                                g.queue.remove(0)
+                            }
+                        };
                     let outcome = match task {
                         IoTask::Load {
                             doc_id,
@@ -180,11 +205,13 @@ impl IoWorker {
                             buffer,
                             encoding,
                             line_ending,
+                            saved_rev,
                         } => {
                             let result = atomic_save_buffer(&path, &buffer, encoding, line_ending);
                             IoOutcome::Saved {
                                 doc_id,
                                 path,
+                                saved_rev,
                                 result,
                             }
                         }
@@ -198,6 +225,32 @@ impl IoWorker {
                                 doc_id,
                                 revision,
                                 words,
+                            }
+                        }
+                        IoTask::SaveRecovery {
+                            doc_id,
+                            revision,
+                            recovery_dir,
+                            key,
+                            original_path,
+                            title,
+                            encoding,
+                            line_ending,
+                            buffer,
+                        } => {
+                            let result = write_recovery_snapshot(
+                                &recovery_dir,
+                                &key,
+                                original_path.as_deref(),
+                                &title,
+                                encoding,
+                                line_ending,
+                                &buffer,
+                            );
+                            IoOutcome::RecoverySaved {
+                                doc_id,
+                                revision,
+                                result,
                             }
                         }
                     };
@@ -222,6 +275,21 @@ impl IoWorker {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        match &task {
+            IoTask::WordCount { doc_id, .. } => {
+                let target = *doc_id;
+                g.queue.retain(
+                    |t| !matches!(t, IoTask::WordCount { doc_id, .. } if *doc_id == target),
+                );
+            }
+            IoTask::SaveRecovery { doc_id, .. } => {
+                let target = *doc_id;
+                g.queue.retain(
+                    |t| !matches!(t, IoTask::SaveRecovery { doc_id, .. } if *doc_id == target),
+                );
+            }
+            _ => {}
+        }
         g.queue.push(task);
         self.shared.1.notify_one();
     }
@@ -331,16 +399,28 @@ pub struct TextEditApp {
     scrollbar_dragging: bool,
     scrollbar_drag_start_y: f32,
     scrollbar_drag_start_scroll: f32,
-    pending_clipboard_paste: bool,
+    pending_clipboard_paste: Option<(u64, Duration)>,
     local_clipboard: String,
     allow_close_now: bool,
     request_close_after_save: bool,
+    refocus_canvas_requested: bool,
+    last_elapsed: Duration,
     token_scratch: Vec<Token>,
+    rendered_rows: Vec<RenderedVisualRow>,
     last_canvas_rect: RectF,
     last_char_w: f32,
     last_line_h: f32,
     last_gutter_w: f32,
     initial_line_pending: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RenderedVisualRow {
+    line_idx: usize,
+    seg_start: usize,
+    seg_end: usize,
+    abs_start: usize,
+    y: f32,
 }
 
 impl TextEditApp {
@@ -351,6 +431,7 @@ impl TextEditApp {
             Some(dir) => scan_recovery_dir(dir),
             None => Vec::new(),
         };
+        let search_worker = SearchWorker::new(opts.proxy.clone());
         let io_worker = IoWorker::new(opts.proxy);
         let initial_size = Size::new(opts.config.window_width, opts.config.window_height);
         let mut app = Self {
@@ -377,7 +458,7 @@ impl TextEditApp {
             search_last_query: String::new(),
             search_last_opts: SearchOptions::default(),
             search_pending_gen: None,
-            search_worker: SearchWorker::new(),
+            search_worker,
 
             goto_open: false,
             goto_input: String::new(),
@@ -396,11 +477,14 @@ impl TextEditApp {
             scrollbar_dragging: false,
             scrollbar_drag_start_y: 0.0,
             scrollbar_drag_start_scroll: 0.0,
-            pending_clipboard_paste: false,
+            pending_clipboard_paste: None,
             local_clipboard: String::new(),
             allow_close_now: false,
             request_close_after_save: false,
+            refocus_canvas_requested: false,
+            last_elapsed: Duration::ZERO,
             token_scratch: Vec::with_capacity(64),
+            rendered_rows: Vec::with_capacity(64),
             last_canvas_rect: RectF::new(0.0, 0.0, 800.0, 500.0),
             last_char_w: 8.0,
             last_line_h: 19.0,
@@ -523,12 +607,22 @@ impl TextEditApp {
             return;
         }
 
-        // Check size to decide sync vs background load so large files never block the UI.
+        // Check size up front to reject oversized files before allocating a tab and to offload large loads.
         let file_size = fe_ulib::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if file_size > MAX_OPEN_BYTES {
+            self.set_error(format!(
+                "File '{}' exceeds the {} MiB size limit.",
+                basename(path),
+                MAX_OPEN_BYTES / (1024 * 1024)
+            ));
+            return;
+        }
         if file_size > ASYNC_IO_THRESHOLD {
             let id = self.alloc_tab_for_open(path, force_read_only);
+            let pending_ln = self.initial_line_pending.take();
             if let Some(doc) = self.docs.iter_mut().find(|d| d.id == id) {
                 doc.loading = true;
+                doc.pending_goto_line = pending_ln;
             }
             self.io_worker.submit(IoTask::Load {
                 doc_id: id,
@@ -588,7 +682,7 @@ impl TextEditApp {
         }
         self.config.record_recent(&path_copy);
         self.persist_config();
-        self.schedule_word_count_if_needed(self.active_tab);
+        self.submit_word_count_now(self.active_tab);
         self.invalidate_search_cache();
         if let Some(ln) = self.initial_line_pending.take() {
             self.goto_line(ln, 1);
@@ -608,7 +702,7 @@ impl TextEditApp {
         doc.saved_revision = doc.edit_revision;
         doc.dirty = false;
         doc.refresh_word_count_if_small();
-        self.schedule_word_count_if_needed(self.active_tab);
+        self.submit_word_count_now(self.active_tab);
         self.invalidate_search_cache();
     }
 
@@ -689,6 +783,42 @@ impl TextEditApp {
                     doc.recovery_path = Some(path);
                     doc.recovery_revision = doc.edit_revision;
                 }
+            }
+        }
+    }
+
+    fn flush_recovery_periodic(&mut self) {
+        let Some(ref rec_dir) = self.recovery_dir else {
+            return;
+        };
+        for doc in &mut self.docs {
+            if !doc.dirty || doc.recovery_revision == doc.edit_revision || doc.loading {
+                continue;
+            }
+            let key = doc.recovery_key();
+            if doc.buffer.len_bytes() as u64 > ASYNC_IO_THRESHOLD {
+                self.io_worker.submit(IoTask::SaveRecovery {
+                    doc_id: doc.id,
+                    revision: doc.edit_revision,
+                    recovery_dir: rec_dir.clone(),
+                    key,
+                    original_path: doc.path.clone(),
+                    title: doc.title.clone(),
+                    encoding: doc.encoding,
+                    line_ending: doc.line_ending,
+                    buffer: doc.buffer.clone(),
+                });
+            } else if let Ok(path) = write_recovery_snapshot(
+                rec_dir,
+                &key,
+                doc.path.as_deref(),
+                &doc.title,
+                doc.encoding,
+                doc.line_ending,
+                &doc.buffer,
+            ) {
+                doc.recovery_path = Some(path);
+                doc.recovery_revision = doc.edit_revision;
             }
         }
     }
@@ -775,6 +905,12 @@ impl TextEditApp {
         let Some(doc) = self.docs.get(idx) else {
             return;
         };
+        if doc.loading {
+            self.set_error(String::from(
+                "Document is still loading. Wait before saving.",
+            ));
+            return;
+        }
         if doc.read_only {
             self.set_error(String::from(
                 "This document is read-only. Turn off Read-Only or use Save As.",
@@ -803,6 +939,7 @@ impl TextEditApp {
         let len = self.docs[idx].buffer.len_bytes() as u64;
         let encoding = self.docs[idx].encoding;
         let line_ending = self.docs[idx].line_ending;
+        let saved_rev = self.docs[idx].edit_revision;
 
         if len > ASYNC_IO_THRESHOLD && !close_after && !quit_after {
             let snap = self.docs[idx].buffer.clone();
@@ -813,6 +950,7 @@ impl TextEditApp {
                 buffer: snap,
                 encoding,
                 line_ending,
+                saved_rev,
             });
             return;
         }
@@ -822,7 +960,7 @@ impl TextEditApp {
                 if let Some(rec) = self.docs[idx].recovery_path.take() {
                     remove_recovery_snapshot(&rec);
                 }
-                self.docs[idx].mark_saved(path.clone(), stamp);
+                self.docs[idx].mark_saved(path.clone(), stamp, saved_rev);
                 self.config.record_recent(&path);
                 self.persist_config();
                 self.set_info(format!("Saved '{}'.", basename(&path)));
@@ -1069,33 +1207,41 @@ impl TextEditApp {
                 } => match result {
                     Ok(loaded) => {
                         if let Some(idx) = self.docs.iter().position(|d| d.id == doc_id) {
+                            let pending_ln = self.docs[idx].pending_goto_line.take();
                             self.docs[idx].apply_loaded(loaded, read_only);
+                            if let Some(ln) = pending_ln {
+                                self.docs[idx].goto_line_col(ln, 1);
+                            }
                             self.config.record_recent(&path);
                             self.persist_config();
-                            self.schedule_word_count_if_needed(idx);
+                            self.submit_word_count_now(idx);
                             if idx == self.active_tab {
                                 self.invalidate_search_cache();
+                                if pending_ln.is_some() {
+                                    self.ensure_cursor_visible();
+                                }
                             }
                         }
                     }
                     Err(err) => {
-                        if let Some(idx) = self.docs.iter().position(|d| d.id == doc_id) {
-                            self.docs[idx].loading = false;
-                        }
+                        self.force_close_tab_by_id(doc_id);
                         self.set_error(err);
                     }
                 },
                 IoOutcome::Saved {
                     doc_id,
                     path,
+                    saved_rev,
                     result,
                 } => match result {
                     Ok(stamp) => {
                         if let Some(idx) = self.docs.iter().position(|d| d.id == doc_id) {
-                            if let Some(rec) = self.docs[idx].recovery_path.take() {
+                            self.docs[idx].mark_saved(path.clone(), stamp, saved_rev);
+                            if !self.docs[idx].dirty
+                                && let Some(rec) = self.docs[idx].recovery_path.take()
+                            {
                                 remove_recovery_snapshot(&rec);
                             }
-                            self.docs[idx].mark_saved(path.clone(), stamp);
                             self.config.record_recent(&path);
                             self.persist_config();
                             self.set_info(format!("Saved '{}'.", basename(&path)));
@@ -1119,6 +1265,25 @@ impl TextEditApp {
                         doc.word_count = words;
                         doc.word_count_stale = false;
                         doc.word_count_rev = revision;
+                        doc.word_count_dirty_at = None;
+                    }
+                }
+                IoOutcome::RecoverySaved {
+                    doc_id,
+                    revision,
+                    result,
+                } => {
+                    if let Ok(path) = result
+                        && let Some(doc) = self.docs.iter_mut().find(|d| d.id == doc_id)
+                    {
+                        if doc.dirty {
+                            doc.recovery_path = Some(path);
+                            if doc.edit_revision == revision {
+                                doc.recovery_revision = revision;
+                            }
+                        } else {
+                            remove_recovery_snapshot(&path);
+                        }
                     }
                 }
             }
@@ -1133,16 +1298,44 @@ impl TextEditApp {
     }
 
     fn schedule_word_count_if_needed(&mut self, idx: usize) {
+        let now = self.last_elapsed;
         let Some(doc) = self.docs.get_mut(idx) else {
             return;
         };
         if doc.word_count_stale && doc.buffer.len_bytes() > SYNC_WORD_COUNT_LIMIT {
-            doc.word_count_stale = false;
+            doc.word_count_dirty_at = Some(now);
+        }
+    }
+
+    fn submit_word_count_now(&mut self, idx: usize) {
+        let Some(doc) = self.docs.get_mut(idx) else {
+            return;
+        };
+        if doc.word_count_stale && doc.buffer.len_bytes() > SYNC_WORD_COUNT_LIMIT {
+            doc.word_count_dirty_at = None;
             self.io_worker.submit(IoTask::WordCount {
                 doc_id: doc.id,
                 revision: doc.edit_revision,
                 buffer: doc.buffer.clone(),
             });
+        }
+    }
+
+    fn pump_debounced_word_counts(&mut self, now: Duration) {
+        const DEBOUNCE: Duration = Duration::from_millis(400);
+        for doc in &mut self.docs {
+            if doc.word_count_stale
+                && doc.buffer.len_bytes() > SYNC_WORD_COUNT_LIMIT
+                && let Some(dirty_at) = doc.word_count_dirty_at
+                && now.saturating_sub(dirty_at) >= DEBOUNCE
+            {
+                doc.word_count_dirty_at = None;
+                self.io_worker.submit(IoTask::WordCount {
+                    doc_id: doc.id,
+                    revision: doc.edit_revision,
+                    buffer: doc.buffer.clone(),
+                });
+            }
         }
     }
 
@@ -1172,10 +1365,17 @@ impl TextEditApp {
         let vp_w = (self.last_canvas_rect.w - self.last_gutter_w - SCROLLBAR_W - 16.0).max(80.0);
         let char_w = self.last_char_w.max(6.0);
         let soft_wrap = self.config.soft_wrap;
+        let tab_w = self.config.tab_width.max(1);
+        let wrap_cols = ((vp_w / char_w) as usize).max(12);
 
         let doc = self.active_doc_mut();
         let pos = doc.buffer.cursor_pos();
-        let cursor_y = pos.line as f32 * line_h;
+        let cursor_vrow = if soft_wrap {
+            cursor_visual_row(&doc.buffer, pos.line, doc.buffer.cursor(), wrap_cols, tab_w)
+        } else {
+            pos.line
+        };
+        let cursor_y = cursor_vrow as f32 * line_h;
         if cursor_y < doc.scroll_y {
             doc.scroll_y = cursor_y;
         } else if cursor_y + line_h > doc.scroll_y + vp_h {
@@ -1292,11 +1492,14 @@ impl TextEditApp {
                     KEY_ESC => {
                         if self.popup != ActivePopup::None {
                             self.popup = ActivePopup::None;
+                            self.refocus_canvas_requested = true;
                         } else if self.goto_open {
                             self.goto_open = false;
+                            self.refocus_canvas_requested = true;
                         } else if self.find_open {
                             self.find_open = false;
                             self.replace_open = false;
+                            self.refocus_canvas_requested = true;
                         }
                     }
                     _ => {}
@@ -1383,16 +1586,16 @@ impl TextEditApp {
                     }
                     2 => self.save_active(),
                     3 => {
-                        let line = self.active_doc().buffer.cursor_pos().line;
                         if self.active_doc_mut().buffer.undo() {
-                            self.active_doc_mut().mark_edited(line);
+                            self.active_doc_mut().mark_edited(0);
+                            self.schedule_word_count_if_needed(self.active_tab);
                             self.invalidate_search_cache();
                         }
                     }
                     4 => {
-                        let line = self.active_doc().buffer.cursor_pos().line;
                         if self.active_doc_mut().buffer.redo() {
-                            self.active_doc_mut().mark_edited(line);
+                            self.active_doc_mut().mark_edited(0);
+                            self.schedule_word_count_if_needed(self.active_tab);
                             self.invalidate_search_cache();
                         }
                     }
@@ -2110,12 +2313,13 @@ impl TextEditApp {
             ui.set_pointer(PointerShape::Text);
         }
 
-        // Auto-focus editor canvas on startup if nothing else holds focus and no overlay is open.
-        if ui.focused_id().is_none()
+        // Auto-focus editor canvas on startup or after dismissing an overlay with Esc.
+        if (self.refocus_canvas_requested || ui.focused_id().is_none())
             && self.dialog == ActiveDialog::None
             && !self.find_open
             && !self.goto_open
         {
+            self.refocus_canvas_requested = false;
             ui.request_focus(canvas_id);
         }
 
@@ -2133,12 +2337,19 @@ impl TextEditApp {
             }
         }
 
-        let max_scroll_y = ((line_count as f32 * line_h) - text_area.h + line_h * 2.0).max(0.0);
+        let soft_wrap_now = self.config.soft_wrap;
+        let tab_w_now = self.config.tab_width.max(1);
+        let wrap_cols = (((text_area.w - 16.0) / char_w) as usize).max(12);
+        let total_vrows = if soft_wrap_now {
+            total_visual_rows(&self.active_doc().buffer, wrap_cols, tab_w_now)
+        } else {
+            line_count
+        };
+        let max_scroll_y = ((total_vrows as f32 * line_h) - text_area.h + line_h * 2.0).max(0.0);
         {
-            let soft_wrap = self.config.soft_wrap;
             let doc = self.active_doc_mut();
             doc.scroll_y = doc.scroll_y.clamp(0.0, max_scroll_y);
-            if soft_wrap {
+            if soft_wrap_now {
                 doc.scroll_x = 0.0;
             }
         }
@@ -2174,25 +2385,25 @@ impl TextEditApp {
             }
         }
 
+        // Handle async clipboard delivery if we requested paste (bound to the originating tab).
+        if let Some((target_doc_id, requested_at)) = self.pending_clipboard_paste {
+            if let Some(clip) = ui.input().clipboard_received.clone() {
+                self.pending_clipboard_paste = None;
+                self.local_clipboard = clip.clone();
+                self.paste_into_doc_id(target_doc_id, &clip);
+            } else if self.last_elapsed.saturating_sub(requested_at) >= Duration::from_millis(250) {
+                self.pending_clipboard_paste = None;
+                let fallback = self.local_clipboard.clone();
+                if !fallback.is_empty() {
+                    self.paste_into_doc_id(target_doc_id, &fallback);
+                }
+            }
+        }
+
         // Handle keyboard input when editor canvas is focused.
         let canvas_focused = ui.is_focused(canvas_id) && self.dialog == ActiveDialog::None;
         if canvas_focused {
             self.handle_editor_keyboard(ui);
-        }
-
-        // Handle async clipboard delivery if we requested paste.
-        if self.pending_clipboard_paste
-            && let Some(clip) = ui.input().clipboard_received.clone()
-        {
-            self.pending_clipboard_paste = false;
-            if !self.active_doc().read_only && !clip.is_empty() {
-                let line = self.active_doc().buffer.cursor_pos().line;
-                if self.active_doc_mut().buffer.insert(&clip) {
-                    self.active_doc_mut().mark_edited(line);
-                    self.invalidate_search_cache();
-                    self.ensure_cursor_visible();
-                }
-            }
         }
 
         // Draw gutter background and divider.
@@ -2235,12 +2446,16 @@ impl TextEditApp {
         let scroll_x = self.active_doc().scroll_x;
         let soft_wrap = self.config.soft_wrap;
         let show_ws = self.config.show_whitespace;
-        let tab_w = self.config.tab_width;
+        let tab_w = self.config.tab_width.max(1);
 
-        let first_line = ((scroll_y / line_h) as usize).min(line_count.saturating_sub(1));
+        let first_vrow = (scroll_y / line_h) as usize;
+        let (first_line, skip_subrows) = if soft_wrap {
+            visual_row_to_logical(&self.active_doc().buffer, first_vrow, wrap_cols, tab_w)
+        } else {
+            (first_vrow.min(line_count.saturating_sub(1)), 0)
+        };
         let visible_rows = ((text_area.h / line_h) as usize) + 3;
         let last_line = (first_line + visible_rows).min(line_count);
-        let wrap_cols = (((text_area.w - 16.0) / char_w) as usize).max(12);
 
         // Advance syntax cache to first_line lazily.
         let mut line_state = {
@@ -2253,7 +2468,8 @@ impl TextEditApp {
             .and_then(|i| self.search_matches.get(i))
             .map(|m| m.start);
 
-        let mut draw_y = text_area.y - (scroll_y - first_line as f32 * line_h);
+        let mut draw_y = text_area.y - (scroll_y - first_vrow as f32 * line_h);
+        self.rendered_rows.clear();
         let pad_x = 8.0;
 
         let viewport_start_byte = self
@@ -2298,10 +2514,24 @@ impl TextEditApp {
                 };
 
                 let is_cur_line = line_idx == cursor_pos.line;
-                for (vrow_i, &(seg_start, seg_end)) in visual_rows.iter().enumerate() {
+                let start_subrow = if line_idx == first_line {
+                    skip_subrows
+                } else {
+                    0
+                };
+                for (vrow_i, &(seg_start, seg_end)) in
+                    visual_rows.iter().enumerate().skip(start_subrow)
+                {
                     if draw_y > rect.bottom() + line_h {
                         break;
                     }
+                    self.rendered_rows.push(RenderedVisualRow {
+                        line_idx,
+                        seg_start,
+                        seg_end,
+                        abs_start: line_range.start + seg_start,
+                        y: draw_y,
+                    });
                     let row_rect = RectF::new(text_area.x, draw_y, text_area.w, line_h);
 
                     // 1. Current line highlight.
@@ -2460,7 +2690,7 @@ impl TextEditApp {
             sb_rect,
             max_scroll_y,
             text_area.h,
-            line_count as f32 * line_h,
+            total_vrows as f32 * line_h,
         );
     }
 
@@ -2486,7 +2716,8 @@ impl TextEditApp {
         let sb_id = ui.make_id("te_vscroll");
         let resp = ui.interact(sb_id, sb_rect, false);
         let ptr = ui.input().pointer;
-        if resp.hovered
+        if self.dialog == ActiveDialog::None
+            && resp.hovered
             && ptr.just_pressed == Some(PointerButton::Primary)
             && let Some(pos) = ptr.pos
         {
@@ -2520,13 +2751,68 @@ impl TextEditApp {
         ui.painter().fill_round_rect(thumb_r, 4.0, thumb_col);
     }
 
+    fn paste_into_doc_id(&mut self, doc_id: u64, clip: &str) {
+        if clip.is_empty() {
+            return;
+        }
+        let Some(idx) = self.docs.iter().position(|d| d.id == doc_id) else {
+            return;
+        };
+        if self.docs[idx].read_only || self.docs[idx].loading {
+            return;
+        }
+        let before_line = self.docs[idx].buffer.cursor_pos().line;
+        if self.docs[idx].buffer.insert(clip) {
+            let after_line = self.docs[idx].buffer.cursor_pos().line;
+            self.docs[idx].mark_edited(before_line.min(after_line));
+            self.schedule_word_count_if_needed(idx);
+            if idx == self.active_tab {
+                self.invalidate_search_cache();
+                self.ensure_cursor_visible();
+            }
+        }
+    }
+
     fn point_to_byte(&self, pos: Point, text_area: RectF, char_w: f32, line_h: f32) -> usize {
         let doc = self.active_doc();
+        let tab_w = self.config.tab_width.max(1);
+        let rel_x = (pos.x - (text_area.x + 8.0) + doc.scroll_x).max(0.0);
+        let target_col = ((rel_x + char_w * 0.45) / char_w) as usize;
+
+        if !self.rendered_rows.is_empty() {
+            let chosen = self
+                .rendered_rows
+                .iter()
+                .find(|r| pos.y >= r.y && pos.y < r.y + line_h)
+                .or_else(|| {
+                    if pos.y < self.rendered_rows[0].y {
+                        self.rendered_rows.first()
+                    } else {
+                        self.rendered_rows.last()
+                    }
+                });
+            if let Some(row) = chosen
+                && let Some(line_str) = doc.buffer.line_to_string(row.line_idx)
+            {
+                let clean = line_str.strip_suffix('\r').unwrap_or(&line_str);
+                let s0 = row.seg_start.min(clean.len());
+                let s1 = row.seg_end.min(clean.len()).max(s0);
+                let seg = &clean[s0..s1];
+                let rel_byte = visual_col_to_byte(seg, target_col, tab_w);
+                return (row.abs_start + rel_byte).min(doc.buffer.len_bytes());
+            }
+        }
+
         let line_count = doc.buffer.line_count().max(1);
         let rel_y = (pos.y - text_area.y + doc.scroll_y).max(0.0);
         let line_idx = ((rel_y / line_h) as usize).min(line_count.saturating_sub(1));
-        let rel_x = (pos.x - (text_area.x + 8.0) + doc.scroll_x).max(0.0);
-        let target_col = ((rel_x + char_w * 0.45) / char_w) as usize;
+        if let Some(line_str) = doc.buffer.line_to_string(line_idx)
+            && let Some(range) = doc.buffer.line_range(line_idx)
+        {
+            let clean = line_str.strip_suffix('\r').unwrap_or(&line_str);
+            let rel_byte = visual_col_to_byte(clean, target_col, tab_w);
+            return (range.start + rel_byte).min(doc.buffer.len_bytes());
+        }
         doc.buffer.line_to_byte(line_idx, target_col)
     }
 
@@ -2560,12 +2846,14 @@ impl TextEditApp {
                         if self.active_doc().read_only {
                             self.set_error(String::from("Document is read-only."));
                         } else {
-                            let line = self.active_doc().buffer.cursor_pos().line;
+                            let before_line = self.active_doc().buffer.cursor_pos().line;
                             let cut = self.active_doc_mut().buffer.cut_selected();
                             if !cut.is_empty() {
+                                let after_line = self.active_doc().buffer.cursor_pos().line;
                                 self.local_clipboard = cut.clone();
                                 ui.set_clipboard(cut);
-                                self.active_doc_mut().mark_edited(line);
+                                self.active_doc_mut()
+                                    .mark_edited(before_line.min(after_line));
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
@@ -2574,16 +2862,9 @@ impl TextEditApp {
                     KEY_V => {
                         if self.active_doc().read_only {
                             self.set_error(String::from("Document is read-only."));
-                        } else if !self.local_clipboard.is_empty() {
-                            let clip = self.local_clipboard.clone();
-                            let line = self.active_doc().buffer.cursor_pos().line;
-                            if self.active_doc_mut().buffer.insert(&clip) {
-                                self.active_doc_mut().mark_edited(line);
-                                self.invalidate_search_cache();
-                                cursor_moved = true;
-                            }
                         } else {
-                            self.pending_clipboard_paste = true;
+                            let target_id = self.active_doc().id;
+                            self.pending_clipboard_paste = Some((target_id, self.last_elapsed));
                             ui.request_clipboard();
                         }
                     }
@@ -2591,29 +2872,22 @@ impl TextEditApp {
                         if self.active_doc().read_only {
                             self.set_error(String::from("Document is read-only."));
                         } else if mods.shift {
-                            let line = self.active_doc().buffer.cursor_pos().line;
                             if self.active_doc_mut().buffer.redo() {
-                                self.active_doc_mut().mark_edited(line);
+                                self.active_doc_mut().mark_edited(0);
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
-                        } else {
-                            let line = self.active_doc().buffer.cursor_pos().line;
-                            if self.active_doc_mut().buffer.undo() {
-                                self.active_doc_mut().mark_edited(line);
-                                self.invalidate_search_cache();
-                                cursor_moved = true;
-                            }
+                        } else if self.active_doc_mut().buffer.undo() {
+                            self.active_doc_mut().mark_edited(0);
+                            self.invalidate_search_cache();
+                            cursor_moved = true;
                         }
                     }
                     KEY_Y => {
-                        if !self.active_doc().read_only {
-                            let line = self.active_doc().buffer.cursor_pos().line;
-                            if self.active_doc_mut().buffer.redo() {
-                                self.active_doc_mut().mark_edited(line);
-                                self.invalidate_search_cache();
-                                cursor_moved = true;
-                            }
+                        if !self.active_doc().read_only && self.active_doc_mut().buffer.redo() {
+                            self.active_doc_mut().mark_edited(0);
+                            self.invalidate_search_cache();
+                            cursor_moved = true;
                         }
                     }
                     KEY_LEFT => {
@@ -2637,9 +2911,11 @@ impl TextEditApp {
                         if self.active_doc().read_only {
                             self.set_error(String::from("Document is read-only."));
                         } else {
-                            let line = self.active_doc().buffer.cursor_pos().line;
+                            let before_line = self.active_doc().buffer.cursor_pos().line;
                             if self.active_doc_mut().buffer.delete_word_backward() {
-                                self.active_doc_mut().mark_edited(line.saturating_sub(1));
+                                let after_line = self.active_doc().buffer.cursor_pos().line;
+                                self.active_doc_mut()
+                                    .mark_edited(before_line.min(after_line).saturating_sub(1));
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
@@ -2649,9 +2925,11 @@ impl TextEditApp {
                         if self.active_doc().read_only {
                             self.set_error(String::from("Document is read-only."));
                         } else {
-                            let line = self.active_doc().buffer.cursor_pos().line;
+                            let before_line = self.active_doc().buffer.cursor_pos().line;
                             if self.active_doc_mut().buffer.delete_word_forward() {
-                                self.active_doc_mut().mark_edited(line);
+                                let after_line = self.active_doc().buffer.cursor_pos().line;
+                                self.active_doc_mut()
+                                    .mark_edited(before_line.min(after_line));
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
@@ -2745,9 +3023,11 @@ impl TextEditApp {
                         if self.active_doc().read_only {
                             self.set_error(String::from("Document is read-only."));
                         } else {
-                            let line = self.active_doc().buffer.cursor_pos().line;
+                            let before_line = self.active_doc().buffer.cursor_pos().line;
                             if self.active_doc_mut().buffer.delete_backward() {
-                                self.active_doc_mut().mark_edited(line.saturating_sub(1));
+                                let after_line = self.active_doc().buffer.cursor_pos().line;
+                                self.active_doc_mut()
+                                    .mark_edited(before_line.min(after_line).saturating_sub(1));
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
@@ -2757,9 +3037,11 @@ impl TextEditApp {
                         if self.active_doc().read_only {
                             self.set_error(String::from("Document is read-only."));
                         } else {
-                            let line = self.active_doc().buffer.cursor_pos().line;
+                            let before_line = self.active_doc().buffer.cursor_pos().line;
                             if self.active_doc_mut().buffer.delete_forward() {
-                                self.active_doc_mut().mark_edited(line);
+                                let after_line = self.active_doc().buffer.cursor_pos().line;
+                                self.active_doc_mut()
+                                    .mark_edited(before_line.min(after_line));
                                 self.invalidate_search_cache();
                                 cursor_moved = true;
                             }
@@ -2779,9 +3061,11 @@ impl TextEditApp {
                 if self.active_doc().read_only {
                     self.set_error(String::from("Document is read-only."));
                 } else {
-                    let line = self.active_doc().buffer.cursor_pos().line;
+                    let before_line = self.active_doc().buffer.cursor_pos().line;
                     if self.active_doc_mut().buffer.insert(&filtered) {
-                        self.active_doc_mut().mark_edited(line);
+                        let after_line = self.active_doc().buffer.cursor_pos().line;
+                        self.active_doc_mut()
+                            .mark_edited(before_line.min(after_line));
                         self.invalidate_search_cache();
                         cursor_moved = true;
                     }
@@ -3192,13 +3476,15 @@ impl App for TextEditApp {
         self.poll_background_workers();
 
         let elapsed = ui.input().elapsed;
+        self.last_elapsed = elapsed;
+        self.pump_debounced_word_counts(elapsed);
         if elapsed.saturating_sub(self.last_disk_poll) >= Duration::from_millis(1500) {
             self.last_disk_poll = elapsed;
             self.poll_disk_changes_now();
         }
         if elapsed.saturating_sub(self.last_recovery_save) >= Duration::from_secs(15) {
             self.last_recovery_save = elapsed;
-            self.flush_recovery_now();
+            self.flush_recovery_periodic();
         }
 
         self.handle_global_shortcuts(ui);
@@ -3383,7 +3669,8 @@ fn draw_with_ws_markers(
                 );
                 run.clear();
             }
-            let adv = tab_w - (col % tab_w);
+            let tw = tab_w.max(1);
+            let adv = tw - (col % tw);
             ui.painter()
                 .text(Point::new(origin_x + col as f32 * char_w, y), "→", ws_st);
             col += adv;
@@ -3410,7 +3697,8 @@ fn expand_segment_text(slice: &str, start_col: usize, tab_w: usize, show_ws: boo
     let mut col = start_col;
     for ch in slice.chars() {
         if ch == '\t' {
-            let adv = tab_w - (col % tab_w);
+            let tw = tab_w.max(1);
+            let adv = tw - (col % tw);
             for _ in 0..adv {
                 out.push(' ');
             }
@@ -3424,15 +3712,116 @@ fn expand_segment_text(slice: &str, start_col: usize, tab_w: usize, show_ws: boo
 }
 
 fn visual_col_of_byte(seg: &str, byte_idx: usize, tab_w: usize) -> usize {
+    let tw = tab_w.max(1);
     let clamped = byte_idx.min(seg.len());
     let mut col = 0usize;
     for (idx, ch) in seg.char_indices() {
         if idx >= clamped {
             break;
         }
-        col += if ch == '\t' { tab_w - (col % tab_w) } else { 1 };
+        col += if ch == '\t' { tw - (col % tw) } else { 1 };
     }
     col
+}
+
+fn visual_col_to_byte(seg: &str, target_col: usize, tab_w: usize) -> usize {
+    let tw = tab_w.max(1);
+    let mut col = 0usize;
+    for (idx, ch) in seg.char_indices() {
+        if col >= target_col {
+            return idx;
+        }
+        let adv = if ch == '\t' { tw - (col % tw) } else { 1 };
+        if target_col < col + adv {
+            return if target_col - col < adv / 2 {
+                idx
+            } else {
+                idx + ch.len_utf8()
+            };
+        }
+        col += adv;
+    }
+    seg.len()
+}
+
+fn line_visual_row_count(
+    buffer: &EditBuffer,
+    line_idx: usize,
+    wrap_cols: usize,
+    tab_w: usize,
+) -> usize {
+    let Some(range) = buffer.line_range(line_idx) else {
+        return 1;
+    };
+    let byte_len = range.end.saturating_sub(range.start);
+    if byte_len == 0 {
+        return 1;
+    }
+    if byte_len.saturating_mul(tab_w.max(1)) <= wrap_cols.max(8) {
+        return 1;
+    }
+    let Some(line_str) = buffer.line_to_string(line_idx) else {
+        return 1;
+    };
+    let clean = line_str.strip_suffix('\r').unwrap_or(&line_str);
+    wrap_line_ranges(clean, wrap_cols, tab_w).len().max(1)
+}
+
+fn total_visual_rows(buffer: &EditBuffer, wrap_cols: usize, tab_w: usize) -> usize {
+    let n = buffer.line_count().max(1);
+    let mut total = 0usize;
+    for i in 0..n {
+        total += line_visual_row_count(buffer, i, wrap_cols, tab_w);
+    }
+    total.max(1)
+}
+
+fn visual_row_to_logical(
+    buffer: &EditBuffer,
+    target_vrow: usize,
+    wrap_cols: usize,
+    tab_w: usize,
+) -> (usize, usize) {
+    let n = buffer.line_count().max(1);
+    let mut acc = 0usize;
+    for i in 0..n {
+        let rows = line_visual_row_count(buffer, i, wrap_cols, tab_w);
+        if target_vrow < acc + rows {
+            return (i, target_vrow - acc);
+        }
+        acc += rows;
+    }
+    (n.saturating_sub(1), 0)
+}
+
+fn cursor_visual_row(
+    buffer: &EditBuffer,
+    cursor_line: usize,
+    cursor_byte: usize,
+    wrap_cols: usize,
+    tab_w: usize,
+) -> usize {
+    let mut vrow = 0usize;
+    for i in 0..cursor_line {
+        vrow += line_visual_row_count(buffer, i, wrap_cols, tab_w);
+    }
+    if let Some(range) = buffer.line_range(cursor_line)
+        && let Some(line_str) = buffer.line_to_string(cursor_line)
+    {
+        let clean = line_str.strip_suffix('\r').unwrap_or(&line_str);
+        let rel = cursor_byte.saturating_sub(range.start).min(clean.len());
+        let rows = wrap_line_ranges(clean, wrap_cols, tab_w);
+        for (idx, &(s, e)) in rows.iter().enumerate() {
+            if rel < e || (rel == e && idx + 1 == rows.len()) {
+                return vrow + idx;
+            }
+            if rel < s {
+                return vrow + idx;
+            }
+        }
+        return vrow + rows.len().saturating_sub(1);
+    }
+    vrow
 }
 
 fn parse_line_col(input: &str) -> Option<(usize, usize)> {

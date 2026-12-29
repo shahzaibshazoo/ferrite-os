@@ -207,14 +207,37 @@ impl EditorConfig {
                 .map_err(|e| format!("Could not create config directory '{parent}': {e}"))?;
         }
         let pid = fe_ulib::process::id();
-        let tmp = format!("{path}.tmp.{pid}");
         let body = clean.format();
-        {
-            let mut f = fs::File::create(&tmp)
-                .map_err(|e| format!("Could not create temp config '{tmp}': {e}"))?;
-            f.write_all(body.as_bytes())
-                .map_err(|e| format!("Could not write temp config '{tmp}': {e}"))?;
+        let mut created = None;
+        for seq in 0u32..32 {
+            let candidate = format!("{path}.tmp.{pid}.{seq}");
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(fe_ulib::Errno::EEXIST) => continue,
+                Err(e) => return Err(format!("Could not create temp config '{candidate}': {e}")),
+            }
+        }
+        let Some((tmp, mut f)) = created else {
+            return Err(format!("Could not allocate temp config for '{path}'"));
+        };
+        let write_res = f
+            .write_all(body.as_bytes())
+            .map_err(|e| format!("Could not write temp config '{tmp}': {e}"));
+        if write_res.is_ok() {
             let _ = f.sync_all();
+        }
+        drop(f);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
         fs::rename(&tmp, path).map_err(|e| {
             let _ = fs::remove_file(&tmp);

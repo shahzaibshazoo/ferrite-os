@@ -3,6 +3,24 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static SESSION_NONCE: AtomicU64 = AtomicU64::new(0);
+
+fn session_nonce() -> u64 {
+    let cur = SESSION_NONCE.load(Ordering::Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    let pid = u64::from(fe_ulib::process::id());
+    let ts = fe_ulib::time::SystemTime::now()
+        .duration_since(fe_ulib::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let nonce = (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ts ^ 1).max(1);
+    let _ = SESSION_NONCE.compare_exchange(0, nonce, Ordering::Relaxed, Ordering::Relaxed);
+    SESSION_NONCE.load(Ordering::Relaxed)
+}
 use fe_ui::EditBuffer;
 
 use crate::storage::{DiskStamp, Encoding, LineEnding, LoadedFile, stat_disk};
@@ -71,6 +89,10 @@ pub struct Document {
     pub loading: bool,
     /// True while a background save is in flight for this tab.
     pub saving: bool,
+    /// Deferred initial `--line` jump applied once background load completes.
+    pub pending_goto_line: Option<usize>,
+    /// Timestamp of last edit for debounced background word counting.
+    pub word_count_dirty_at: Option<core::time::Duration>,
 }
 
 impl Document {
@@ -102,6 +124,8 @@ impl Document {
             scroll_x: 0.0,
             loading: false,
             saving: false,
+            pending_goto_line: None,
+            word_count_dirty_at: None,
         }
     }
 
@@ -143,6 +167,8 @@ impl Document {
             scroll_x: 0.0,
             loading: false,
             saving: false,
+            pending_goto_line: None,
+            word_count_dirty_at: None,
         }
     }
 
@@ -195,8 +221,9 @@ impl Document {
         }
     }
 
-    /// Marks the document clean after a successful save to `path`.
-    pub fn mark_saved(&mut self, path: String, stamp: DiskStamp) {
+    /// Marks the document saved at `saved_rev` for `path`, preserving `dirty` if newer edits
+    /// occurred while an asynchronous save was in flight.
+    pub fn mark_saved(&mut self, path: String, stamp: DiskStamp, saved_rev: u64) {
         let first_line = self.buffer.line_to_string(0);
         if self.path.as_deref() != Some(path.as_str()) {
             let detected = Language::detect(Some(&path), first_line.as_deref());
@@ -206,8 +233,8 @@ impl Document {
         }
         self.title = basename(&path);
         self.path = Some(path);
-        self.saved_revision = self.edit_revision;
-        self.dirty = false;
+        self.saved_revision = saved_rev;
+        self.dirty = self.edit_revision != saved_rev;
         self.disk_stamp = Some(stamp);
         self.external_change = false;
         self.saving = false;
@@ -236,7 +263,7 @@ impl Document {
     pub fn recovery_key(&self) -> String {
         match &self.path {
             Some(p) => format!("path:{p}"),
-            None => format!("untitled:{}", self.id),
+            None => format!("untitled:{:x}:{}", session_nonce(), self.id),
         }
     }
 
@@ -513,6 +540,7 @@ pub fn basename(path: &str) -> String {
 /// Wraps `line` into visual row byte ranges `[start..end)` of at most `max_cols` columns.
 pub fn wrap_line_ranges(line: &str, max_cols: usize, tab_width: usize) -> Vec<(usize, usize)> {
     let cap = max_cols.max(8);
+    let tab_w = tab_width.max(1);
     if line.is_empty() {
         return alloc::vec![(0, 0)];
     }
@@ -521,11 +549,7 @@ pub fn wrap_line_ranges(line: &str, max_cols: usize, tab_width: usize) -> Vec<(u
     let mut col = 0usize;
     let mut last_break: Option<(usize, usize)> = None; // (byte_after_space, col_at_break)
     for (idx, ch) in line.char_indices() {
-        let w = if ch == '\t' {
-            tab_width - (col % tab_width)
-        } else {
-            1
-        };
+        let mut w = if ch == '\t' { tab_w - (col % tab_w) } else { 1 };
         if col + w > cap && idx > row_start {
             if let Some((brk, _)) = last_break
                 && brk > row_start
@@ -535,11 +559,7 @@ pub fn wrap_line_ranges(line: &str, max_cols: usize, tab_width: usize) -> Vec<(u
                 // Recompute col from row_start..idx
                 col = 0;
                 for c2 in line[row_start..idx].chars() {
-                    col += if c2 == '\t' {
-                        tab_width - (col % tab_width)
-                    } else {
-                        1
-                    };
+                    col += if c2 == '\t' { tab_w - (col % tab_w) } else { 1 };
                 }
                 last_break = None;
             } else {
@@ -548,6 +568,7 @@ pub fn wrap_line_ranges(line: &str, max_cols: usize, tab_width: usize) -> Vec<(u
                 col = 0;
                 last_break = None;
             }
+            w = if ch == '\t' { tab_w - (col % tab_w) } else { 1 };
         }
         let next_idx = idx + ch.len_utf8();
         col += w;

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use fe_abi::input::{
-    KEY_BACKSPACE, KEY_ENTER, KEY_EQUAL, KEY_ESC, KEY_F, KEY_G, KEY_H, KEY_MINUS, KEY_N, KEY_S,
-    KEY_Z,
+    KEY_A, KEY_BACKSPACE, KEY_C, KEY_ENTER, KEY_EQUAL, KEY_ESC, KEY_F, KEY_G, KEY_H, KEY_MINUS,
+    KEY_N, KEY_S, KEY_V, KEY_Z,
 };
 use fe_theme::{Accent, Theme, ThemeId};
 use fe_ui::Modifiers;
@@ -399,4 +399,214 @@ impl FrameBudget {
                 .expect("save screenshot");
         }
     }
+}
+
+#[test]
+fn round2_failed_async_load_clipboard_syntax_wrap_and_async_goto() {
+    let sb = UiSandbox::new("round2");
+
+    // MUST 1: Oversized (>MAX_OPEN_BYTES) file must be rejected without creating a tab bound to path.
+    let huge_path = sb.root.join("too_big.log");
+    let huge_len: u64 = 33 * 1024 * 1024;
+    fs::File::create(&huge_path)
+        .unwrap()
+        .set_len(huge_len)
+        .unwrap();
+    let huge_path_s = huge_path.to_string_lossy().into_owned();
+
+    let app = sb.make_app(EditorConfig::default(), LaunchArgs::default());
+    let mut ta = TestApp::new(app, TestConfig::new(1000.0, 640.0)).expect("TestApp");
+    ta.step();
+    ta.app_mut().open_path(&huge_path_s, false);
+    ta.step();
+    assert_ne!(
+        ta.app().active_doc().path.as_deref(),
+        Some(huge_path_s.as_str()),
+        "rejected oversized file must not remain bound to an empty tab"
+    );
+    assert!(ta.app().notice_text().is_some());
+    // Pressing Ctrl+S must NOT overwrite or truncate the oversized file on disk.
+    ta.press_key(
+        KEY_S,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.step();
+    assert_eq!(fs::metadata(&huge_path).unwrap().len(), huge_len);
+
+    // MUST 4: SyntaxCache invalidates across undo/redo of block comments.
+    let app = sb.make_app(EditorConfig::default(), LaunchArgs::default());
+    let mut ta = TestApp::new(app, TestConfig::new(1000.0, 640.0)).expect("TestApp");
+    ta.step();
+    ta.app_mut().set_active_text(
+        "fn a() {}\nlet x = 1;\nlet y = 2;\nlet z = 3;\n",
+        Some(Language::Rust),
+    );
+    ta.step();
+    assert_eq!(
+        {
+            let doc = ta.app_mut().active_doc_mut();
+            doc.syntax_cache.state_at_line(&doc.buffer, 3)
+        },
+        textedit::syntax::LineState::initial()
+    );
+    // Insert `/*` at line 0.
+    ta.app_mut().active_doc_mut().buffer.set_cursor(0, false);
+    ta.type_text("/*");
+    ta.step();
+    assert_ne!(
+        {
+            let doc = ta.app_mut().active_doc_mut();
+            doc.syntax_cache.state_at_line(&doc.buffer, 3)
+        },
+        textedit::syntax::LineState::initial(),
+        "line 3 must enter block comment state after inserting /* on line 0"
+    );
+    // Move cursor to line 3 and press Ctrl+Z: undo jumps back to line 0 and must invalidate line 3!
+    ta.app_mut().goto_line(4, 1);
+    ta.step();
+    ta.press_key(
+        KEY_Z,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.step();
+    assert_eq!(
+        {
+            let doc = ta.app_mut().active_doc_mut();
+            doc.syntax_cache.state_at_line(&doc.buffer, 3)
+        },
+        textedit::syntax::LineState::initial()
+    );
+
+    // MUST 5: Ctrl+V requests updated system clipboard and binds paste to originating doc_id.
+    let app = sb.make_app(EditorConfig::default(), LaunchArgs::default());
+    let mut ta = TestApp::new(app, TestConfig::new(1000.0, 640.0)).expect("TestApp");
+    ta.step();
+    ta.app_mut()
+        .set_active_text("local_old", Some(Language::Plain));
+    ta.step();
+    // Copy local_old into local_clipboard.
+    ta.press_key(
+        KEY_A,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.step();
+    ta.press_key(
+        KEY_C,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.step();
+    // Now request paste via Ctrl+V and deliver external system clipboard text on next event.
+    ta.app_mut().active_doc_mut().buffer.set_cursor(9, false);
+    ta.press_key(
+        KEY_V,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.step();
+    // Switch to a second tab BEFORE external clipboard arrives: paste must still target tab 0!
+    ta.app_mut().new_tab(false);
+    ta.app_mut()
+        .set_active_text("tab2_untouched", Some(Language::Plain));
+    ta.set_clipboard("_FROM_SYSTEM");
+    ta.step();
+    ta.app_mut().activate_tab(0);
+    let t0_text = ta
+        .app()
+        .active_doc()
+        .buffer
+        .slice_to_string(0..ta.app().active_doc().buffer.len_bytes());
+    ta.app_mut().activate_tab(1);
+    let t1_text = ta
+        .app()
+        .active_doc()
+        .buffer
+        .slice_to_string(0..ta.app().active_doc().buffer.len_bytes());
+    assert_eq!(t0_text, "local_old_FROM_SYSTEM");
+    assert_eq!(t1_text, "tab2_untouched");
+
+    // MUST 6: Soft-wrap scrolling & wrapped-row/tab pointer hit-testing.
+    let wrap_cfg = EditorConfig {
+        soft_wrap: true,
+        tab_width: 4,
+        ..EditorConfig::default()
+    };
+    let app = sb.make_app(wrap_cfg, LaunchArgs::default());
+    let mut ta = TestApp::new(app, TestConfig::new(420.0, 260.0)).expect("TestApp");
+    let long_line = format!("\t{}", "word ".repeat(80));
+    ta.app_mut().set_active_text(
+        &format!("{long_line}\nSECOND_LINE\n"),
+        Some(Language::Plain),
+    );
+    ta.step();
+    // Move cursor to end (line 2) and ensure scroll_y moved past line 0's wrapped rows.
+    ta.app_mut().goto_line(2, 1);
+    ta.step();
+    assert!(
+        ta.app().active_doc().scroll_y > 0.0,
+        "soft-wrap ensure_cursor_visible must scroll down to wrapped lines"
+    );
+    // Scroll back to top and click on the second visual row of line 0 (wrapped continuation).
+    ta.app_mut().active_doc_mut().scroll_y = 0.0;
+    ta.step();
+    let canvas_rect = ta
+        .find_by_kind("editor_canvas")
+        .into_iter()
+        .next()
+        .expect("editor_canvas widget")
+        .rect;
+    // Click near second visual row (y + 1.5 * line_h) — should land inside line 0 past byte 10!
+    ta.click_at(canvas_rect.x + 24.0, canvas_rect.y + 30.0);
+    ta.step();
+    let pos = ta.app().active_doc().buffer.cursor_pos();
+    assert_eq!(
+        pos.line, 0,
+        "clicking second visual row must stay on logical line 0"
+    );
+    assert!(
+        ta.app().active_doc().buffer.cursor() > 10,
+        "clicking wrapped continuation row must land in the wrapped segment"
+    );
+
+    // SHOULD 2 & MUST 8: Async load (>256 KiB) honors `--line 200` and debounced word count completes.
+    let big_path = sb.root.join("async_goto.rs");
+    let mut big_txt = String::with_capacity(320 * 1024);
+    for i in 1..=6000 {
+        big_txt.push_str(&format!(
+            "pub fn item_{i:05}() -> usize {{ {i} + 1 }} // padding words here\n"
+        ));
+    }
+    fs::write(&big_path, &big_txt).unwrap();
+    let app = sb.make_app(
+        EditorConfig::default(),
+        LaunchArgs {
+            files: vec![big_path.to_string_lossy().into_owned()],
+            initial_line: Some(200),
+            ..LaunchArgs::default()
+        },
+    );
+    let mut ta = TestApp::new(app, TestConfig::new(1000.0, 640.0)).expect("TestApp");
+    UiSandbox::wait_loaded(&mut ta, Duration::from_secs(5));
+    assert_eq!(ta.app().active_doc().buffer.cursor_pos().line + 1, 200);
+    // Wait for initial async word count to finish.
+    let wc_start = Instant::now();
+    while ta.app().active_doc().word_count_stale && wc_start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+        ta.step();
+    }
+    assert!(!ta.app().active_doc().word_count_stale);
+    assert!(ta.app().active_doc().word_count > 30_000);
 }

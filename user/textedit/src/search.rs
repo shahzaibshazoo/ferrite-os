@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use fe_ui::EditBuffer;
+use fe_ui::{EditBuffer, Proxy};
 use fe_ulib::sync::{Condvar, Mutex};
 use fe_ulib::thread::{self, JoinHandle};
 use fe_util::regex::{Flags, Regex};
@@ -398,13 +398,13 @@ pub struct SearchWorker {
 
 impl Default for SearchWorker {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
 impl SearchWorker {
-    /// Spawns a single reusable background search thread.
-    pub fn new() -> Self {
+    /// Spawns a single reusable background search thread, waking `proxy` when results arrive.
+    pub fn new(proxy: Option<Proxy>) -> Self {
         let shared = Arc::new((
             Mutex::new(WorkerState {
                 pending: None,
@@ -458,14 +458,19 @@ impl SearchWorker {
                             error: Some(err),
                         },
                     };
-                    if !bg_cancel.load(Ordering::Relaxed) {
+                    let mut woke = false;
+                    if !bg_cancel.load(Ordering::SeqCst) {
                         let mut guard = match bg_shared.0.lock() {
                             Ok(g) => g,
                             Err(p) => p.into_inner(),
                         };
-                        if guard.pending.is_none() {
+                        if guard.pending.is_none() && !bg_cancel.load(Ordering::SeqCst) {
                             guard.latest = Some(result);
+                            woke = true;
                         }
+                    }
+                    if woke && let Some(ref p) = proxy {
+                        p.wake();
                     }
                 }
             })
@@ -482,11 +487,11 @@ impl SearchWorker {
     /// Cancels any in-flight scan and schedules a new search job, returning its generation id.
     pub fn submit(&self, pattern: String, options: SearchOptions, snapshot: EditBuffer) -> u64 {
         let generation = self.next_gen.fetch_add(1, Ordering::SeqCst);
-        self.cancel_flag.store(true, Ordering::SeqCst);
         let mut guard = match self.shared.0.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        self.cancel_flag.store(true, Ordering::SeqCst);
         guard.pending = Some(SearchJob {
             generation,
             pattern,

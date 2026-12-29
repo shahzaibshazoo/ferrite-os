@@ -217,7 +217,7 @@ fn search_literal_whole_word_regex_captures_and_async_worker() {
     assert_eq!(expanded, "42::calc");
 
     // Async SearchWorker completes and returns matching generation.
-    let worker = SearchWorker::new();
+    let worker = SearchWorker::new(None);
     let search_gen = worker.submit(
         String::from("42"),
         SearchOptions {
@@ -287,4 +287,99 @@ fn document_auto_indent_brackets_word_count_wrap_and_config() {
     assert!(args.read_only);
     assert_eq!(args.initial_line, Some(42));
     assert_eq!(args.files, vec!["README.md"]);
+}
+
+#[test]
+fn round2_symlink_save_recovery_escaping_and_wrap_regressions() {
+    let dir = TempDir::new("round2");
+
+    // MUST 7: Atomic save preserves symlinks by writing to the resolved target.
+    let target = dir.path.join("real_target.txt");
+    let link = dir.path.join("link_to_target.txt");
+    fs::write(&target, "original\n").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let buf = EditBuffer::from_text("updated via symlink\n");
+    let link_s = link.to_string_lossy().into_owned();
+    atomic_save_buffer(&link_s, &buf, Encoding::Utf8, LineEnding::Lf).expect("save via symlink");
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink must remain a symlink after atomic save"
+    );
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "updated via symlink\n"
+    );
+
+    // MUST 2: mark_saved preserves dirty flag when newer edits occurred during async save.
+    let mut doc = Document::new_untitled(7, 1, false);
+    doc.buffer.set_text("v1");
+    doc.mark_edited(0);
+    let rev1 = doc.edit_revision;
+    doc.buffer.set_text("v2");
+    doc.mark_edited(0);
+    let rev2 = doc.edit_revision;
+    assert_ne!(rev1, rev2);
+    let stamp = textedit::storage::stat_disk(&link_s).expect("disk stamp");
+    doc.mark_saved(link_s.clone(), stamp, rev1);
+    assert!(
+        doc.dirty,
+        "document edited after async save snapshot must stay dirty"
+    );
+    doc.mark_saved(link_s.clone(), stamp, rev2);
+    assert!(
+        !doc.dirty,
+        "document saved at latest revision must be clean"
+    );
+
+    // MUST 9: Recovery header percent-escaping preserves paths and titles containing \n, \r, %.
+    let rec_dir = dir.path.join("rec_esc");
+    let rec_dir_s = rec_dir.to_string_lossy().into_owned();
+    let tricky_path = "/tmp/dir%20/weird\nline\rname.txt";
+    let tricky_title = "weird\nline\r%title.txt";
+    let rec_buf = EditBuffer::from_text("recovered body line 1\nline 2\n");
+    let rec_path = write_recovery_snapshot(
+        &rec_dir_s,
+        "tricky_key",
+        Some(tricky_path),
+        tricky_title,
+        Encoding::Utf8,
+        LineEnding::Lf,
+        &rec_buf,
+    )
+    .expect("write recovery with escaped headers");
+    let entries = scan_recovery_dir(&rec_dir_s);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].original_path.as_deref(), Some(tricky_path));
+    assert_eq!(entries[0].title, tricky_title);
+    assert_eq!(entries[0].text, "recovered body line 1\nline 2\n");
+    remove_recovery_snapshot(&rec_path);
+
+    // MUST 9: Untitled recovery keys include a non-zero session nonce and differ across ids.
+    let u1 = Document::new_untitled(1, 1, false);
+    let u2 = Document::new_untitled(2, 2, false);
+    assert!(u1.recovery_key().starts_with("untitled:"));
+    assert_eq!(u1.recovery_key().matches(':').count(), 2);
+    assert_ne!(u1.recovery_key(), u2.recovery_key());
+
+    // MUST 10: wrap_line_ranges never panics on tab_width == 0 and recomputes tab width after wrap.
+    let r0 = wrap_line_ranges("a\tb\tcdefghijkl", 8, 0);
+    assert!(!r0.is_empty());
+    let reconstructed: String = r0.iter().map(|&(s, e)| &"a\tb\tcdefghijkl"[s..e]).collect();
+    assert_eq!(reconstructed, "a\tb\tcdefghijkl");
+    // Line of 7 chars + tab + 5 chars with max_cols=8, tab_width=4:
+    // After 7 chars, tab has width 1 (fits col 8); next char wraps.
+    // After wrapping at col 8, leading '\t' on row 2 must be measured at col 0 (width 4, not stale width):
+    // 4 + 4 = 8 fits on row 2; 4 + 5 = 9 wraps cleanly at the tab break.
+    assert_eq!(
+        wrap_line_ranges("abcdefgh\tabcd", 8, 4),
+        vec![(0, 8), (8, 13)]
+    );
+    assert_eq!(
+        wrap_line_ranges("abcdefgh\tabcde", 8, 4),
+        vec![(0, 8), (8, 9), (9, 14)]
+    );
 }

@@ -277,14 +277,16 @@ pub fn atomic_save_buffer(
     if path.is_empty() {
         return Err(String::from("No file name specified."));
     }
-    let (parent, leaf) = match path.rsplit_once('/') {
+    let resolved = resolve_symlink_target(path)?;
+    let target_path = resolved.as_str();
+    let (parent, leaf) = match target_path.rsplit_once('/') {
         Some((p, n)) => (if p.is_empty() { "/" } else { p }, n),
-        None => (".", path),
+        None => (".", target_path),
     };
     if leaf.is_empty() || leaf == "." || leaf == ".." {
         return Err(format!("'{path}' is not a valid file path."));
     }
-    let existing_mode = fs::metadata(path).ok().map(|m| m.mode() & 0o0777);
+    let existing_mode = fs::metadata(target_path).ok().map(|m| m.mode() & 0o0777);
     let create_mode = existing_mode.unwrap_or(0o644);
     let pid = fe_ulib::process::id();
     let mut created: Option<(String, fs::File)> = None;
@@ -352,6 +354,8 @@ pub fn atomic_save_buffer(
         Ok(())
     })();
 
+    drop(f);
+
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -381,7 +385,7 @@ pub fn atomic_save_buffer(
         let _ = fs::set_permissions(&tmp_path, Permissions::from_mode(mode));
     }
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
+    if let Err(e) = fs::rename(&tmp_path, target_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
             "Could not finalize save to '{path}': {}",
@@ -389,12 +393,90 @@ pub fn atomic_save_buffer(
         ));
     }
 
-    Ok(stat_disk(path).unwrap_or(DiskStamp {
+    if let Ok(dir_f) = fs::OpenOptions::new().read(true).open(parent) {
+        let _ = dir_f.sync_all();
+    }
+
+    Ok(stat_disk(target_path).unwrap_or(DiskStamp {
         size: expected_bytes,
         mtime_sec: 0,
         mtime_nsec: 0,
         mode: existing_mode.unwrap_or(0o644),
     }))
+}
+
+fn resolve_symlink_target(path: &str) -> Result<String, String> {
+    let mut current = String::from(path);
+    for _ in 0..16 {
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            return Ok(current);
+        };
+        if !meta.is_symlink() {
+            return Ok(current);
+        }
+        let link = fs::read_link(&current).map_err(|e| {
+            format!(
+                "Could not resolve symlink '{current}': {}",
+                friendly_errno(e)
+            )
+        })?;
+        if link.starts_with('/') {
+            current = link;
+        } else {
+            let parent = match current.rsplit_once('/') {
+                Some(("", _)) => "/",
+                Some((p, _)) => p,
+                None => ".",
+            };
+            current = if parent == "/" {
+                format!("/{link}")
+            } else {
+                format!("{parent}/{link}")
+            };
+        }
+    }
+    Err(format!("Too many levels of symbolic links for '{path}'."))
+}
+
+fn escape_header_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'%' => out.push_str("%25"),
+            b'\n' => out.push_str("%0A"),
+            b'\r' => out.push_str("%0D"),
+            _ => out.push(b as char),
+        }
+    }
+    out
+}
+
+fn unescape_header_value(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn encode_chunk(chunk: &str, encoding: Encoding, line_ending: LineEnding, out: &mut Vec<u8>) {
@@ -497,8 +579,8 @@ pub fn write_recovery_snapshot(
 
     let header = format!(
         "FERRITE-TEXTEDIT-RECOVERY-V1\npath={}\ntitle={}\nencoding={}\nline_ending={}\nsaved_at={}\n---\n",
-        original_path.unwrap_or(""),
-        title.replace(['\n', '\r'], " "),
+        escape_header_value(original_path.unwrap_or("")),
+        escape_header_value(title),
         encoding.code(),
         line_ending.code(),
         now_sec,
@@ -571,6 +653,13 @@ pub fn scan_recovery_dir(recovery_dir: &str) -> Vec<RecoveryEntry> {
 
 /// Parses a single recovery snapshot file from disk.
 pub fn parse_recovery_file(recovery_path: &str) -> Result<RecoveryEntry, String> {
+    let meta = fs::metadata(recovery_path)
+        .map_err(|e| format!("Could not inspect recovery file: {}", friendly_errno(e)))?;
+    if meta.len() > MAX_OPEN_BYTES + 4096 {
+        return Err(String::from(
+            "Recovery file exceeds maximum open size limit",
+        ));
+    }
     let raw = fs::read_to_string(recovery_path)
         .map_err(|e| format!("Could not read recovery file: {}", friendly_errno(e)))?;
     let Some((header, body)) = raw.split_once("\n---\n") else {
@@ -588,8 +677,8 @@ pub fn parse_recovery_file(recovery_path: &str) -> Result<RecoveryEntry, String>
     for line in lines {
         if let Some((k, v)) = line.split_once('=') {
             match k {
-                "path" if !v.is_empty() => original_path = Some(String::from(v)),
-                "title" if !v.is_empty() => title = String::from(v),
+                "path" if !v.is_empty() => original_path = Some(unescape_header_value(v)),
+                "title" if !v.is_empty() => title = unescape_header_value(v),
                 "encoding" => encoding = Encoding::from_code(v),
                 "line_ending" => line_ending = LineEnding::from_code(v),
                 "saved_at" => saved_at_sec = v.parse::<i64>().unwrap_or(0),
