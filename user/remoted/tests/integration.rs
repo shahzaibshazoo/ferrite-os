@@ -16,8 +16,8 @@ use fe_abi::input::{
     BTN_LEFT, BTN_RIGHT, KEY_A, KEY_C, KEY_ENTER, KEY_F5, KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_UP,
 };
 use fe_display::{
-    Appearance, ClientBuffer, ClientConn, Event, Input, KeyAction, Listener, PROTOCOL_VERSION,
-    Rect, Request, Size, Welcome,
+    Appearance, ClientBuffer, ClientConn, ErrorCode, Event, Input, KeyAction, Listener,
+    PROTOCOL_VERSION, Rect, Request, Size, Welcome,
 };
 use fe_ulib::process;
 use remoted::auth::{FixedPeerAuthorizer, PeerAuthorizer, SystemPeerAuthorizer};
@@ -55,6 +55,11 @@ struct FakeDisplayState {
     push_clipboard: bool,
     inputs: Vec<Input>,
     clipboard_sets: Vec<String>,
+    clipboard_requests: u64,
+    watch_windows_seen: bool,
+    deny_watch_windows: bool,
+    early_events_before_welcome: Vec<Event>,
+    pending_locked: Option<bool>,
 }
 
 struct FakeDisplayHandle {
@@ -66,6 +71,17 @@ struct FakeDisplayHandle {
 
 impl FakeDisplayHandle {
     fn start(tag: &str, width: u32, height: u32, initial: Vec<u32>) -> Self {
+        Self::start_with_options(tag, width, height, initial, false, Vec::new())
+    }
+
+    fn start_with_options(
+        tag: &str,
+        width: u32,
+        height: u32,
+        initial: Vec<u32>,
+        deny_watch_windows: bool,
+        early_events_before_welcome: Vec<Event>,
+    ) -> Self {
         assert_eq!(initial.len(), (width * height) as usize);
         let socket_name = unique_display_name(tag);
         let listener = Listener::bind(&socket_name).expect("bind fake display");
@@ -79,6 +95,11 @@ impl FakeDisplayHandle {
             push_clipboard: false,
             inputs: Vec::new(),
             clipboard_sets: Vec::new(),
+            clipboard_requests: 0,
+            watch_windows_seen: false,
+            deny_watch_windows,
+            early_events_before_welcome,
+            pending_locked: None,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let st_clone = Arc::clone(&state);
@@ -108,16 +129,39 @@ impl FakeDisplayHandle {
                     loop {
                         match conn.next_request(session_uid) {
                             Ok(Some(Request::Hello { .. })) => {
-                                let (w, h) = {
-                                    let s = st_clone.lock().unwrap();
-                                    (s.width, s.height)
+                                let (w, h, early) = {
+                                    let mut s = st_clone.lock().unwrap();
+                                    let early = core::mem::take(&mut s.early_events_before_welcome);
+                                    (s.width, s.height, early)
                                 };
+                                for ev in &early {
+                                    let _ = conn.send(ev);
+                                }
                                 let _ = conn.send(&Event::Welcome(Welcome {
                                     version: PROTOCOL_VERSION,
                                     screen: Size::new(w, h),
                                     appearance: Appearance::default(),
                                     keyboard: "us".to_owned(),
                                 }));
+                            }
+                            Ok(Some(Request::WatchWindows)) => {
+                                let deny = {
+                                    let mut s = st_clone.lock().unwrap();
+                                    s.watch_windows_seen = true;
+                                    s.deny_watch_windows
+                                };
+                                if deny {
+                                    let _ = conn.send(&Event::Error {
+                                        window: None,
+                                        code: ErrorCode::PermissionDenied,
+                                        request: Request::WatchWindows.kind(),
+                                        message: "not allowed".to_owned(),
+                                    });
+                                } else {
+                                    let _ = conn.send(&Event::WindowList {
+                                        windows: Vec::new(),
+                                    });
+                                }
                             }
                             Ok(Some(Request::Capture(spec))) => {
                                 let need_open =
@@ -137,7 +181,11 @@ impl FakeDisplayHandle {
                                 s.clipboard_sets.push(text);
                             }
                             Ok(Some(Request::RequestClipboard)) => {
-                                let text = st_clone.lock().unwrap().clipboard.clone();
+                                let text = {
+                                    let mut s = st_clone.lock().unwrap();
+                                    s.clipboard_requests += 1;
+                                    s.clipboard.clone()
+                                };
                                 let _ = conn.send(&Event::Clipboard { text });
                             }
                             Ok(Some(_)) => {}
@@ -160,6 +208,9 @@ impl FakeDisplayHandle {
                             capture_waiting = false;
                             first_capture = true;
                             let _ = conn.send(&Event::ScreenChanged { screen: new_size });
+                        }
+                        if let Some(locked) = s.pending_locked.take() {
+                            let _ = conn.send(&Event::LockedChanged { locked });
                         }
                         if s.push_clipboard {
                             s.push_clipboard = false;
@@ -251,6 +302,18 @@ impl FakeDisplayHandle {
     fn clipboard_sets(&self) -> Vec<String> {
         self.state.lock().unwrap().clipboard_sets.clone()
     }
+
+    fn clipboard_requests(&self) -> u64 {
+        self.state.lock().unwrap().clipboard_requests
+    }
+
+    fn watch_windows_seen(&self) -> bool {
+        self.state.lock().unwrap().watch_windows_seen
+    }
+
+    fn set_locked(&self, locked: bool) {
+        self.state.lock().unwrap().pending_locked = Some(locked);
+    }
 }
 
 impl Drop for FakeDisplayHandle {
@@ -271,14 +334,35 @@ struct RunningServer {
     stop: Arc<AtomicBool>,
     stats: Arc<Mutex<ServerStats>>,
     client_count: Arc<AtomicU64>,
+    locked: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
 }
 
 impl RunningServer {
     fn start(
         display_socket: &str,
+        config: RemotedConfig,
+        authorizer: Box<dyn PeerAuthorizer + Send>,
+    ) -> Self {
+        Self::start_with_limits(
+            display_socket,
+            config,
+            authorizer,
+            None,
+            None,
+            None,
+            Duration::from_millis(2),
+        )
+    }
+
+    fn start_with_limits(
+        display_socket: &str,
         mut config: RemotedConfig,
         authorizer: Box<dyn PeerAuthorizer + Send>,
+        handshake_timeout: Option<Duration>,
+        stall_timeout: Option<Duration>,
+        max_write_buffer: Option<usize>,
+        step_timeout: Duration,
     ) -> Self {
         config.listen_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
         config.display_socket = Some(display_socket.to_owned());
@@ -287,26 +371,39 @@ impl RunningServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(ServerStats::default()));
         let client_count = Arc::new(AtomicU64::new(0));
+        let locked = Arc::new(AtomicBool::new(false));
 
         let stop_c = Arc::clone(&stop);
         let stats_c = Arc::clone(&stats);
         let cc_c = Arc::clone(&client_count);
+        let locked_c = Arc::clone(&locked);
 
         let join = thread::spawn(move || {
             let mut server = RemotedServer::start(config, authorizer, Duration::from_secs(5))
                 .expect("start remoted server");
+            if let Some(t) = handshake_timeout {
+                server.set_handshake_timeout(t);
+            }
+            if let Some(t) = stall_timeout {
+                server.set_stall_timeout(t);
+            }
+            if let Some(limit) = max_write_buffer {
+                server.set_max_write_buffer(limit);
+            }
             let addr = server.local_addr();
             tx.send(addr).unwrap();
             while !stop_c.load(Ordering::Relaxed) {
-                if server.step(Some(Duration::from_millis(2))).is_err() {
+                if server.step(Some(step_timeout)).is_err() {
                     break;
                 }
                 *stats_c.lock().unwrap() = server.stats();
                 cc_c.store(server.client_count() as u64, Ordering::Relaxed);
+                locked_c.store(server.is_locked(), Ordering::Relaxed);
             }
             server.shutdown();
             *stats_c.lock().unwrap() = server.stats();
             cc_c.store(server.client_count() as u64, Ordering::Relaxed);
+            locked_c.store(server.is_locked(), Ordering::Relaxed);
         });
 
         let addr = rx
@@ -317,6 +414,7 @@ impl RunningServer {
             stop,
             stats,
             client_count,
+            locked,
             join: Some(join),
         }
     }
@@ -327,6 +425,10 @@ impl RunningServer {
 
     fn client_count(&self) -> u64 {
         self.client_count.load(Ordering::Relaxed)
+    }
+
+    fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
     }
 }
 
@@ -2035,4 +2137,484 @@ fn benchmark_1280x720_typing_scrolling_and_window_moving() {
         move_dt,
         move_copies,
     );
+}
+
+#[test]
+fn exclusive_client_disconnects_existing_viewers_without_panic() {
+    let w = 64u32;
+    let h = 48u32;
+    let frame = make_rich_frame(w as usize, h as usize, 77);
+    let disp = FakeDisplayHandle::start("exclusive", w, h, frame.clone());
+    let uid = process::getuid();
+    let cfg = RemotedConfig {
+        session_uid: uid,
+        ..RemotedConfig::default()
+    };
+    let srv = RunningServer::start(
+        &disp.socket_name,
+        cfg,
+        Box::new(FixedPeerAuthorizer(Some(uid))),
+    );
+
+    // Connect two shared viewers and hold a key on viewer 1.
+    let mut cli1 = RfbTestClient::connect(srv.addr, RfbVersion::V3_8, true).unwrap();
+    cli1.set_encodings(&[ENC_RAW]);
+    cli1.request_update(false, 0, 0, w as u16, h as u16);
+    cli1.read_until_framebuffer_update().unwrap();
+    cli1.assert_matches_source(&frame);
+    cli1.send_key(true, u32::from(b'a'));
+
+    let mut cli2 = RfbTestClient::connect(srv.addr, RfbVersion::V3_8, true).unwrap();
+    cli2.set_encodings(&[ENC_RAW]);
+    cli2.request_update(false, 0, 0, w as u16, h as u16);
+    cli2.read_until_framebuffer_update().unwrap();
+    assert_eq!(srv.client_count(), 2);
+
+    // Connect a third viewer exclusively (`shared = false`) while viewers 1 and 2 are active.
+    let mut cli_excl = RfbTestClient::connect(srv.addr, RfbVersion::V3_8, false).unwrap();
+    cli_excl.set_encodings(&[ENC_RAW]);
+    cli_excl.request_update(false, 0, 0, w as u16, h as u16);
+    cli_excl.read_until_framebuffer_update().unwrap();
+    cli_excl.assert_matches_source(&frame);
+
+    // Wait for client count to settle at 1 (only the exclusive viewer remains).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && srv.client_count() != 1 {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(srv.client_count(), 1);
+
+    // Both previously connected viewers must have been disconnected cleanly.
+    cli1.stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    cli2.stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut b = [0u8; 1];
+    assert!(matches!(cli1.stream.read(&mut b), Ok(0) | Err(_)));
+    assert!(matches!(cli2.stream.read(&mut b), Ok(0) | Err(_)));
+
+    // Key held by evicted viewer 1 must have been released automatically.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_release = false;
+    while Instant::now() < deadline {
+        if disp.take_inputs().iter().any(|i| {
+            matches!(
+                i,
+                Input::Key {
+                    code,
+                    action: KeyAction::Released,
+                } if *code == KEY_A
+            )
+        }) {
+            saw_release = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(saw_release, "evicted viewer's held key must be released");
+}
+
+#[test]
+fn stalled_client_write_cap_and_closing_after_flush_disconnect_cleanly() {
+    let w = 64u32;
+    let h = 48u32;
+    let frame = make_rich_frame(w as usize, h as usize, 88);
+    let disp = FakeDisplayHandle::start("writecap", w, h, frame.clone());
+    let uid = process::getuid();
+
+    // Part A: Extra bytes sent after an invalid RFB 3.8 security choice must not be
+    // re-parsed while `closing_after_flush` is set; server emits one failure reason and drops.
+    let cfg = RemotedConfig {
+        session_uid: uid,
+        ..RemotedConfig::default()
+    };
+    let srv = RunningServer::start(
+        &disp.socket_name,
+        cfg.clone(),
+        Box::new(FixedPeerAuthorizer(Some(uid))),
+    );
+    {
+        let mut s = StdTcpStream::connect(srv.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut banner = [0u8; 12];
+        s.read_exact(&mut banner).unwrap();
+        s.write_all(
+            b"RFB 003.008
+",
+        )
+        .unwrap();
+        let mut sec_offer = [0u8; 2];
+        s.read_exact(&mut sec_offer).unwrap();
+        // Send invalid security type 99 followed immediately by 4095 extra garbage bytes.
+        let flood = vec![99u8; 4096];
+        let _ = s.write_all(&flood);
+
+        // Read all remaining bytes until EOF: must be exactly ONE RFB 3.8 failure reason.
+        let mut reply = Vec::new();
+        let _ = s.read_to_end(&mut reply);
+        assert!(reply.len() >= 8);
+        assert_eq!(
+            u32::from_be_bytes([reply[0], reply[1], reply[2], reply[3]]),
+            1
+        );
+        let reason_len = u32::from_be_bytes([reply[4], reply[5], reply[6], reply[7]]) as usize;
+        assert_eq!(
+            reply.len(),
+            8 + reason_len,
+            "must emit exactly one security failure reason, not amplified replies"
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && srv.client_count() != 0 {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(srv.client_count(), 0);
+    assert_eq!(srv.stats().protocol_errors, 1);
+    drop(srv);
+
+    // Part B: Stalled client flooding SetPixelFormat(!true_color) hits write cap / coalescing
+    // and is cleanly disconnected without growing memory unboundedly.
+    let srv_cap = RunningServer::start_with_limits(
+        &disp.socket_name,
+        cfg,
+        Box::new(FixedPeerAuthorizer(Some(uid))),
+        None,
+        Some(Duration::from_millis(200)),
+        Some(1024), // smaller than a single 1542-byte SetColourMapEntries reply
+        Duration::from_millis(2),
+    );
+    let mut stalled = RfbTestClient::connect(srv_cap.addr, RfbVersion::V3_8, true).unwrap();
+    let indexed_pf = PixelFormat {
+        bits_per_pixel: 8,
+        depth: 8,
+        big_endian: false,
+        true_color: false,
+        red_max: 0,
+        green_max: 0,
+        blue_max: 0,
+        red_shift: 0,
+        green_shift: 0,
+        blue_shift: 0,
+    };
+    // Flood 200 SetPixelFormat(!true_color) messages without reading.
+    let mut batch = Vec::with_capacity(200 * 20);
+    for _ in 0..200 {
+        batch.extend_from_slice(&[c2s::SET_PIXEL_FORMAT, 0, 0, 0]);
+        batch.extend_from_slice(&indexed_pf.to_bytes());
+    }
+    let _ = stalled.stream.write_all(&batch);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && srv_cap.client_count() != 0 {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        srv_cap.client_count(),
+        0,
+        "client exceeding max_write_buffer must be disconnected cleanly"
+    );
+    assert!(
+        srv_cap.stats().bytes_written < 2048,
+        "server must not amplify SetPixelFormat flood into huge writes (wrote {})",
+        srv_cap.stats().bytes_written
+    );
+    // Healthy viewer can still connect after the overflowing client was evicted.
+    let mut probe = StdTcpStream::connect(srv_cap.addr).unwrap();
+    probe
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut b = [0u8; 12];
+    probe.read_exact(&mut b).unwrap();
+    assert_eq!(
+        &b,
+        b"RFB 003.008
+"
+    );
+}
+
+#[test]
+fn silent_pre_handshake_client_is_evicted_on_timeout() {
+    let w = 64u32;
+    let h = 48u32;
+    let frame = make_rich_frame(w as usize, h as usize, 91);
+    let disp = FakeDisplayHandle::start("hstimeout", w, h, frame.clone());
+    let uid = process::getuid();
+    let cfg = RemotedConfig {
+        session_uid: uid,
+        max_clients: 2,
+        ..RemotedConfig::default()
+    };
+    // Use a long poll timeout (2 s) alongside a short handshake timeout (120 ms)
+    // to verify `poll()` wakes up in time to enforce the handshake timeout.
+    let srv = RunningServer::start_with_limits(
+        &disp.socket_name,
+        cfg,
+        Box::new(FixedPeerAuthorizer(Some(uid))),
+        Some(Duration::from_millis(120)),
+        None,
+        None,
+        Duration::from_secs(2),
+    );
+
+    // Client 1: completely silent (stuck at AwaitVersion).
+    let mut silent1 = StdTcpStream::connect(srv.addr).unwrap();
+    silent1
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut banner = [0u8; 12];
+    silent1.read_exact(&mut banner).unwrap();
+
+    // Client 2: sends version banner, then goes silent at AwaitSecurityChoice.
+    let mut silent2 = StdTcpStream::connect(srv.addr).unwrap();
+    silent2
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    silent2.read_exact(&mut banner).unwrap();
+    silent2
+        .write_all(
+            b"RFB 003.008
+",
+        )
+        .unwrap();
+    let mut offer = [0u8; 2];
+    silent2.read_exact(&mut offer).unwrap();
+
+    // Both silent clients must be evicted promptly (< 1 s, well before the 2 s poll timeout).
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(1);
+    while Instant::now() < deadline && srv.client_count() != 0 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        srv.client_count(),
+        0,
+        "silent pre-handshake clients must be evicted on timeout"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "poll() must wake in time for handshake timeout"
+    );
+
+    let mut tmp = [0u8; 1];
+    assert!(matches!(silent1.read(&mut tmp), Ok(0) | Err(_)));
+    assert!(matches!(silent2.read(&mut tmp), Ok(0) | Err(_)));
+
+    // Slots are freed: a real viewer can now connect and render.
+    let mut good = RfbTestClient::connect(srv.addr, RfbVersion::V3_8, true).unwrap();
+    good.set_encodings(&[ENC_RAW]);
+    good.request_update(false, 0, 0, w as u16, h as u16);
+    good.read_until_framebuffer_update().unwrap();
+    good.assert_matches_source(&frame);
+}
+
+#[test]
+fn buffered_display_events_are_drained_before_poll() {
+    let w = 64u32;
+    let h = 48u32;
+    let frame = vec![0xFF22_3344; (w * h) as usize];
+    // Queue an early `LockedChanged { locked: true }` BEFORE `Welcome` so
+    // `fe_display::Connection::connect_to` buffers it in `Connection::queued`.
+    // `poll()` on the display fd cannot see already-buffered events; `step()`
+    // must drain `next_event(Some(Duration::ZERO))` before polling.
+    let disp = FakeDisplayHandle::start_with_options(
+        "drain-before-poll",
+        w,
+        h,
+        frame,
+        false,
+        vec![Event::LockedChanged { locked: true }],
+    );
+    let uid = process::getuid();
+    let cfg = RemotedConfig {
+        listen_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+        display_socket: Some(disp.socket_name.clone()),
+        session_uid: uid,
+        ..RemotedConfig::default()
+    };
+    let mut server = RemotedServer::start(
+        cfg,
+        Box::new(FixedPeerAuthorizer(Some(uid))),
+        Duration::from_secs(5),
+    )
+    .expect("start remoted server");
+    assert!(!server.is_locked());
+
+    // A single non-blocking step must drain the already-queued LockedChanged event
+    // without waiting for new socket traffic.
+    server.step(Some(Duration::from_millis(5))).unwrap();
+    assert!(
+        server.is_locked(),
+        "step() must drain buffered fe-display events before calling poll()"
+    );
+    server.shutdown();
+}
+
+#[test]
+fn non_text_extended_clipboard_provide_does_not_wipe_clipboard() {
+    let w = 64u32;
+    let h = 48u32;
+    let disp = FakeDisplayHandle::start("nontext-clip", w, h, vec![0xFF11_2233; (w * h) as usize]);
+    let uid = process::getuid();
+    let cfg = RemotedConfig {
+        session_uid: uid,
+        ..RemotedConfig::default()
+    };
+    let srv = RunningServer::start(
+        &disp.socket_name,
+        cfg,
+        Box::new(FixedPeerAuthorizer(Some(uid))),
+    );
+
+    let mut cli = RfbTestClient::connect(srv.addr, RfbVersion::V3_8, true).unwrap();
+    cli.set_encodings(&[ENC_RAW, PSEUDO_EXTENDED_CLIPBOARD]);
+    assert_eq!(cli.read_next_message().unwrap(), s2c::SERVER_CUT_TEXT);
+    assert!(cli.ext_clip_caps_seen);
+
+    // Seed system clipboard with valid text.
+    cli.send_ext_clip_provide_text("keep-me");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !disp.clipboard_sets().iter().any(|s| s == "keep-me") {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(disp.clipboard_sets(), vec!["keep-me".to_owned()]);
+
+    // Send non-text EXT_CLIP_PROVIDE frames (EXT_CLIP_TEXT bit unset).
+    cli.send_ext_clip(EXT_CLIP_PROVIDE | (1 << 2), &[0x01, 0x02, 0x03, 0x04]);
+    cli.send_ext_clip(EXT_CLIP_PROVIDE, &[]);
+    // Follow up with a framebuffer update roundtrip to ensure those frames were processed.
+    cli.request_update(false, 0, 0, w as u16, h as u16);
+    cli.read_until_framebuffer_update().unwrap();
+
+    // System clipboard must NOT have been wiped with "".
+    assert_eq!(disp.clipboard_sets(), vec!["keep-me".to_owned()]);
+}
+
+#[test]
+fn lock_screen_isolates_clipboard_and_handles_watch_windows_denial() {
+    let w = 64u32;
+    let h = 48u32;
+    let frame = vec![0xFF33_4455; (w * h) as usize];
+
+    // Part A: Privileged compositor with lock-screen transitions.
+    let disp = FakeDisplayHandle::start("lock-clip", w, h, frame.clone());
+    let uid = process::getuid();
+    let cfg = RemotedConfig {
+        session_uid: uid,
+        ..RemotedConfig::default()
+    };
+    let srv = RunningServer::start(
+        &disp.socket_name,
+        cfg.clone(),
+        Box::new(FixedPeerAuthorizer(Some(uid))),
+    );
+
+    let mut cli = RfbTestClient::connect(srv.addr, RfbVersion::V3_8, true).unwrap();
+    cli.set_encodings(&[ENC_RAW, PSEUDO_EXTENDED_CLIPBOARD]);
+    assert_eq!(cli.read_next_message().unwrap(), s2c::SERVER_CUT_TEXT);
+    assert!(cli.ext_clip_caps_seen);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !disp.watch_windows_seen() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        disp.watch_windows_seen(),
+        "remoted must subscribe via Request::WatchWindows"
+    );
+
+    // Seed clipboard while unlocked.
+    disp.set_clipboard("unlocked-secret");
+    assert_eq!(cli.read_next_message().unwrap(), s2c::SERVER_CUT_TEXT);
+    assert_eq!(cli.ext_clip_notifies.last().copied(), Some(EXT_CLIP_TEXT));
+
+    // Lock the screen.
+    disp.set_locked(true);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !srv.is_locked() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(srv.is_locked());
+
+    let reqs_at_lock = disp.clipboard_requests();
+    let sets_at_lock = disp.clipboard_sets().len();
+
+    // While locked:
+    // 1. Viewer clipboard writes (legacy + extended) and requests must be ignored.
+    cli.send_cut_text("blocked-while-locked");
+    cli.send_ext_clip(EXT_CLIP_NOTIFY | EXT_CLIP_TEXT, &[]);
+    cli.send_ext_clip_provide_text("blocked-ext-while-locked");
+    cli.send_ext_clip(EXT_CLIP_REQUEST | EXT_CLIP_TEXT, &[]);
+
+    // 2. Compositor clipboard updates while locked must not be forwarded to the viewer.
+    disp.set_clipboard("compositor-secret-while-locked");
+
+    // 3. Wait past CLIPBOARD_POLL_INTERVAL (500 ms) and confirm no RequestClipboard is sent.
+    thread::sleep(Duration::from_millis(620));
+    assert_eq!(
+        disp.clipboard_requests(),
+        reqs_at_lock,
+        "RequestClipboard must be paused while screen is locked"
+    );
+    assert_eq!(
+        disp.clipboard_sets().len(),
+        sets_at_lock,
+        "SetClipboard must be paused while screen is locked"
+    );
+
+    // Request a framebuffer update while locked: the ONLY message arriving must be the
+    // FramebufferUpdate itself (no clipboard notify/provide/request leaked).
+    let notifies_before = cli.ext_clip_notifies.len();
+    let requests_before = cli.ext_clip_requests.len();
+    let texts_before = cli.ext_clip_texts.len();
+    cli.request_update(false, 0, 0, w as u16, h as u16);
+    cli.read_until_framebuffer_update().unwrap();
+    assert_eq!(cli.ext_clip_notifies.len(), notifies_before);
+    assert_eq!(cli.ext_clip_requests.len(), requests_before);
+    assert_eq!(cli.ext_clip_texts.len(), texts_before);
+
+    // Unlock the screen and verify clipboard sync resumes cleanly in both directions.
+    disp.set_locked(false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && srv.is_locked() {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!srv.is_locked());
+
+    cli.send_cut_text("after-unlock");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !disp.clipboard_sets().iter().any(|s| s == "after-unlock") {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(disp.clipboard_sets().iter().any(|s| s == "after-unlock"));
+
+    disp.set_clipboard("unlocked-again");
+    assert_eq!(cli.read_next_message().unwrap(), s2c::SERVER_CUT_TEXT);
+    assert_eq!(cli.ext_clip_notifies.last().copied(), Some(EXT_CLIP_TEXT));
+    drop(cli);
+    drop(srv);
+    drop(disp);
+
+    // Part B: Compositor refuses `Request::WatchWindows` with PermissionDenied -> server still runs.
+    let disp_unpriv = FakeDisplayHandle::start_with_options(
+        "unpriv-watch",
+        w,
+        h,
+        frame.clone(),
+        true,
+        Vec::new(),
+    );
+    let srv_unpriv = RunningServer::start(
+        &disp_unpriv.socket_name,
+        cfg,
+        Box::new(FixedPeerAuthorizer(Some(uid))),
+    );
+    let mut cli2 = RfbTestClient::connect(srv_unpriv.addr, RfbVersion::V3_8, true).unwrap();
+    cli2.set_encodings(&[ENC_RAW]);
+    cli2.request_update(false, 0, 0, w as u16, h as u16);
+    cli2.read_until_framebuffer_update().unwrap();
+    cli2.assert_matches_source(&frame);
+    assert!(disp_unpriv.watch_windows_seen());
 }

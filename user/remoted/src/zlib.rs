@@ -14,7 +14,7 @@ const HASH_MASK: usize = HASH_SIZE - 1;
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
 const MAX_CHAIN: usize = 16;
-const NO_POS: u32 = u32::MAX;
+const NO_POS: u64 = u64::MAX;
 
 const LENGTH_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
@@ -193,9 +193,9 @@ fn dist_code(dist: usize) -> (u16, u32, u32) {
 pub struct ZlibEncoder {
     header_written: bool,
     window: Vec<u8>,
-    head: Vec<u32>,
-    prev: Vec<u32>,
-    total: u32,
+    head: Vec<u64>,
+    prev: Vec<u64>,
+    total: u64,
     adler: Adler32,
 }
 
@@ -232,7 +232,7 @@ impl ZlibEncoder {
     }
 
     #[inline]
-    fn insert_hash(&mut self, pos: u32, a: u8, b: u8, c: u8) -> u32 {
+    fn insert_hash(&mut self, pos: u64, a: u8, b: u8, c: u8) -> u64 {
         let h = Self::hash3(a, b, c);
         let old = self.head[h];
         self.prev[(pos as usize) & WINDOW_MASK] = old;
@@ -240,29 +240,38 @@ impl ZlibEncoder {
         old
     }
 
-    fn find_match(&self, input: &[u8], i: usize, cur_pos: u32, mut cand: u32) -> (usize, usize) {
+    fn find_match(&self, input: &[u8], i: usize, cur_pos: u64, mut cand: u64) -> (usize, usize) {
         let avail = input.len() - i;
         if avail < MIN_MATCH {
             return (0, 0);
         }
         let max_len = avail.min(MAX_MATCH);
-        let max_dist = (cur_pos as usize).min(WINDOW_SIZE - 1);
+        let max_dist = cur_pos.min((WINDOW_SIZE - 1) as u64) as usize;
         let mut best_len = MIN_MATCH - 1;
         let mut best_dist = 0usize;
         let mut steps = 0usize;
 
         while cand != NO_POS && steps < MAX_CHAIN {
-            let dist = cur_pos.wrapping_sub(cand) as usize;
-            if dist == 0 || dist > max_dist {
+            if cand >= cur_pos {
                 break;
             }
-            // Quick check at best_len and first byte before full scan.
-            let win_end = (cand as usize).wrapping_add(best_len) & WINDOW_MASK;
+            let dist_u64 = cur_pos - cand;
+            if dist_u64 == 0 || dist_u64 > max_dist as u64 {
+                break;
+            }
+            let dist = dist_u64 as usize;
+            // Quick check at best_len and first byte before full scan, handling
+            // overlapping RLE matches where `best_len >= dist`.
+            let end_byte = if best_len < dist {
+                self.window[(cand as usize).wrapping_add(best_len) & WINDOW_MASK]
+            } else {
+                input[i + best_len - dist]
+            };
             let win_start = (cand as usize) & WINDOW_MASK;
-            if self.window[win_end] == input[i + best_len] && self.window[win_start] == input[i] {
+            if end_byte == input[i + best_len] && self.window[win_start] == input[i] {
                 let mut mlen = 1usize;
                 while mlen < max_len {
-                    let wb = if cand.wrapping_add(mlen as u32) < cur_pos {
+                    let wb = if mlen < dist {
                         self.window[(cand as usize).wrapping_add(mlen) & WINDOW_MASK]
                     } else {
                         // Overlap with bytes just encoded from `input` (RLE-style match).
@@ -282,7 +291,7 @@ impl ZlibEncoder {
                 }
             }
             let next = self.prev[(cand as usize) & WINDOW_MASK];
-            if next == cand || cur_pos.wrapping_sub(next) as usize <= dist {
+            if next == NO_POS || next >= cand {
                 break;
             }
             cand = next;
@@ -595,7 +604,7 @@ impl ZlibDecoder {
         let hlit = br.read_bits(5)? as usize + 257;
         let hdist = br.read_bits(5)? as usize + 1;
         let hclen = br.read_bits(4)? as usize + 4;
-        if hlit > 286 || hdist > 30 {
+        if hlit > 286 || hdist > 32 {
             return Err(ZlibError::BadStream);
         }
         let mut cl_lengths = [0u8; 19];
@@ -670,12 +679,12 @@ impl ZlibDecoder {
         }
     }
 
-    /// Decode one `Z_SYNC_FLUSH`-terminated chunk from a persistent RFB zlib stream.
-    pub fn decompress_chunk(
+    fn decompress_inner(
         &mut self,
         input: &[u8],
         out: &mut Vec<u8>,
         max_out: usize,
+        require_final: bool,
     ) -> Result<(), ZlibError> {
         let mut slice = input;
         if !self.header_read {
@@ -710,8 +719,12 @@ impl ZlibDecoder {
                     for &b in raw {
                         self.push_byte(b, out, max_out)?;
                     }
-                    // Empty stored block marks Z_SYNC_FLUSH boundary.
-                    if len == 0 && bfinal == 0 && br.remaining_aligned_bytes() == 0 {
+                    // Empty stored block marks Z_SYNC_FLUSH boundary in streaming mode only.
+                    if !require_final
+                        && len == 0
+                        && bfinal == 0
+                        && br.remaining_aligned_bytes() == 0
+                    {
                         self.adler.update(&out[start_out..]);
                         return Ok(());
                     }
@@ -740,11 +753,22 @@ impl ZlibDecoder {
         }
     }
 
-    /// One-shot RFC 1950 zlib decompression with strict output ceiling.
+    /// Decode one `Z_SYNC_FLUSH`-terminated chunk from a persistent RFB zlib stream.
+    pub fn decompress_chunk(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        max_out: usize,
+    ) -> Result<(), ZlibError> {
+        self.decompress_inner(input, out, max_out, false)
+    }
+
+    /// One-shot RFC 1950 zlib decompression with strict output ceiling,
+    /// requiring a final (`BFINAL = 1`) block and verified Adler-32 trailer.
     pub fn decompress_oneshot(input: &[u8], max_out: usize) -> Result<Vec<u8>, ZlibError> {
         let mut dec = ZlibDecoder::new();
         let mut out = Vec::new();
-        dec.decompress_chunk(input, &mut out, max_out)?;
+        dec.decompress_inner(input, &mut out, max_out, true)?;
         Ok(out)
     }
 }
@@ -803,6 +827,270 @@ mod tests {
         assert_eq!(
             ZlibDecoder::decompress_oneshot(&valid, 1024),
             Err(ZlibError::ChecksumMismatch)
+        );
+    }
+
+    #[test]
+    fn streaming_roundtrips_across_u32_max_boundary() {
+        let mut enc = ZlibEncoder::new();
+        let mut dec = ZlibDecoder::new();
+
+        // Warm up a full 32 KiB window so both encoder and decoder share identical history.
+        let mut warmup = Vec::with_capacity(WINDOW_SIZE);
+        for i in 0..WINDOW_SIZE {
+            warmup.push(((i * 31 + 7) & 0xFF) as u8);
+        }
+        let mut wire = Vec::new();
+        enc.compress_sync_flush(&warmup, &mut wire);
+        let mut decoded = Vec::new();
+        dec.decompress_chunk(&wire, &mut decoded, WINDOW_SIZE + 1024)
+            .unwrap();
+        assert_eq!(decoded, warmup);
+        assert_eq!(enc.total, WINDOW_SIZE as u64);
+
+        // Shift encoder stream position by an exact multiple of WINDOW_SIZE so
+        // modulo-WINDOW_SIZE ring alignment stays identical while `total` sits
+        // right below `u32::MAX`.
+        let delta: u64 = (u64::from(u32::MAX) + 1) - (WINDOW_SIZE as u64) - (WINDOW_SIZE as u64);
+        assert_eq!(delta % (WINDOW_SIZE as u64), 0);
+        enc.total += delta;
+        for slot in &mut enc.head {
+            if *slot != NO_POS {
+                *slot += delta;
+            }
+        }
+        for slot in &mut enc.prev {
+            if *slot != NO_POS {
+                *slot += delta;
+            }
+        }
+
+        // Advance to 128 bytes before `u32::MAX + 1`, then stream across the 4 GiB boundary
+        // with repeated patterns, cross-boundary back-references, and overlapping RLE runs.
+        let pre_chunk = b"Ferrite-boundary-prefix-0123456789ABCDEF".repeat(816);
+        assert_eq!(pre_chunk.len(), 32_640);
+        wire.clear();
+        enc.compress_sync_flush(&pre_chunk, &mut wire);
+        decoded.clear();
+        dec.decompress_chunk(&wire, &mut decoded, 64 * 1024)
+            .unwrap();
+        assert_eq!(decoded, pre_chunk);
+        assert!(enc.total < u64::from(u32::MAX));
+        assert!(u64::from(u32::MAX) - enc.total < 256);
+
+        let mut crossing = Vec::new();
+        crossing.extend_from_slice(b"Ferrite-boundary-prefix-0123456789ABCDEF");
+        crossing.extend_from_slice(&[0xBB; 300]);
+        crossing.extend_from_slice(b"XYZXYZXYZXYZXYZXYZXYZXYZXYZXYZ");
+        crossing.extend_from_slice(&pre_chunk[pre_chunk.len() - 512..]);
+
+        wire.clear();
+        enc.compress_sync_flush(&crossing, &mut wire);
+        assert!(enc.total > u64::from(u32::MAX));
+        decoded.clear();
+        dec.decompress_chunk(&wire, &mut decoded, 64 * 1024)
+            .unwrap();
+        assert_eq!(decoded, crossing);
+
+        // One more chunk well past 4 GiB matching bytes encoded both before and after u32::MAX.
+        let mut after = Vec::new();
+        after.extend_from_slice(&[0xBB; 200]);
+        after.extend_from_slice(b"Ferrite-boundary-prefix-0123456789ABCDEF");
+        after.extend_from_slice(b"post-4GiB-tail");
+        wire.clear();
+        enc.compress_sync_flush(&after, &mut wire);
+        decoded.clear();
+        dec.decompress_chunk(&wire, &mut decoded, 64 * 1024)
+            .unwrap();
+        assert_eq!(decoded, after);
+    }
+
+    #[test]
+    fn oneshot_rejects_sync_flush_and_truncated_streams() {
+        let mut enc = ZlibEncoder::new();
+        let mut sync_only = Vec::new();
+        enc.compress_sync_flush(b"sync flush payload without final block", &mut sync_only);
+        assert_eq!(
+            ZlibDecoder::decompress_oneshot(&sync_only, 4096),
+            Err(ZlibError::UnexpectedEof)
+        );
+
+        // Truncated one-shot stream missing its Adler-32 trailer must be rejected.
+        let full = ZlibEncoder::compress_oneshot(b"needs adler32");
+        assert_eq!(
+            ZlibDecoder::decompress_oneshot(&full[..full.len() - 2], 4096),
+            Err(ZlibError::UnexpectedEof)
+        );
+
+        // A valid stream with an interior empty stored block followed by BFINAL=1 + Adler-32 succeeds.
+        let mut with_final = sync_only;
+        let mut bw = BitWriter::new(&mut with_final);
+        bw.write_bits(1, 1); // BFINAL = 1
+        bw.write_bits(0, 2); // BTYPE = 00 (stored)
+        bw.align_byte();
+        bw.out.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+        let mut adler = Adler32::new();
+        adler.update(b"sync flush payload without final block");
+        with_final.extend_from_slice(&adler.finish().to_be_bytes());
+        assert_eq!(
+            ZlibDecoder::decompress_oneshot(&with_final, 4096).unwrap(),
+            b"sync flush payload without final block"
+        );
+    }
+
+    #[test]
+    fn overlapping_rle_matches_compress_tightly_after_stale_window() {
+        let mut enc = ZlibEncoder::new();
+        let mut dec = ZlibDecoder::new();
+
+        // Populate the entire 32 KiB window with 0x55 so stale bytes differ from 0xAA.
+        let stale = vec![0x55u8; WINDOW_SIZE];
+        let mut wire = Vec::new();
+        enc.compress_sync_flush(&stale, &mut wire);
+        let mut out = Vec::new();
+        dec.decompress_chunk(&wire, &mut out, WINDOW_SIZE + 1024)
+            .unwrap();
+        assert_eq!(out, stale);
+
+        // Now compress a long run of 0xAA: overlapping RLE matches (dist=1 <= best_len)
+        // must not be falsely rejected against stale 0x55 bytes in the ring window.
+        let run = vec![0xAAu8; 1024];
+        wire.clear();
+        enc.compress_sync_flush(&run, &mut wire);
+        assert!(
+            wire.len() < 48,
+            "overlapping RLE should compress 1024 identical bytes tightly, got {} bytes",
+            wire.len()
+        );
+        out.clear();
+        dec.decompress_chunk(&wire, &mut out, 4096).unwrap();
+        assert_eq!(out, run);
+    }
+
+    #[test]
+    fn dynamic_huffman_allows_hdist_32_and_rejects_distance_symbol_30() {
+        // Build a minimal valid dynamic Huffman zlib stream with hdist = 32 (5-bit field = 31).
+        // Literals: symbol 65 ('A') -> 1-bit code 0, symbol 256 (EOB) -> 1-bit code 1.
+        // Distance table: 32 entries where symbol 0 -> 1-bit code 0, symbol 30 -> 1-bit code 1.
+        fn build_dynamic_stream(use_bad_dist_30: bool) -> Vec<u8> {
+            let mut out = vec![0x78, 0x01];
+            {
+                let mut bw = BitWriter::new(&mut out);
+                bw.write_bits(1, 1); // BFINAL = 1
+                bw.write_bits(2, 2); // BTYPE = 10 (dynamic)
+                bw.write_bits(0, 5); // HLIT = 257 (0 + 257)
+                bw.write_bits(31, 5); // HDIST = 32 (31 + 1)
+                bw.write_bits(15, 4); // HCLEN = 19 (15 + 4)
+
+                // Code-length alphabet: assign 2-bit codes to symbols 0, 1, 18 so we can
+                // emit runs of zeros cleanly. CL_ORDER positions:
+                // 16(0),17(1),18(2),0(3),8(4),...,1(17),15(18)
+                let mut cl_len = [0u8; 19];
+                cl_len[0] = 2; // code 00
+                cl_len[1] = 2; // code 01
+                cl_len[18] = 1; // code 1? Wait: make 0->2, 1->2, 18->1 (canonical: 18=0, 0=10, 1=11)
+                // Verify Kraft sum: 1/2 + 1/4 + 1/4 = 1.
+                for &sym in &CL_ORDER {
+                    bw.write_bits(u32::from(cl_len[sym]), 3);
+                }
+                // Canonical codes for cl_len: sym 18 -> 1 bit (0), sym 0 -> 2 bits (10 -> LSB 01), sym 1 -> 2 bits (11)
+                let write_cl_0 = |bw: &mut BitWriter<'_>| bw.write_bits(0b01, 2);
+                let write_cl_1 = |bw: &mut BitWriter<'_>| bw.write_bits(0b11, 2);
+                let write_cl_18_zeros = |bw: &mut BitWriter<'_>, count: u32| {
+                    assert!((11..=138).contains(&count));
+                    bw.write_bits(0, 1);
+                    bw.write_bits(count - 11, 7);
+                };
+
+                // Emit 257 literal/length code lengths:
+                // 0..64: 65 zeros
+                write_cl_18_zeros(&mut bw, 65);
+                // 65 ('A'): len 1
+                write_cl_1(&mut bw);
+                // 66..255: 190 zeros = 138 + 52
+                write_cl_18_zeros(&mut bw, 138);
+                write_cl_18_zeros(&mut bw, 52);
+                // 256 (EOB): len 1 (or if use_bad_dist_30, also need sym 257 -> use HLIT=258!)
+                write_cl_1(&mut bw);
+
+                // Emit 32 distance code lengths (HDIST = 32):
+                // dist 0 -> len 1, dist 1..=29 -> 29 zeros, dist 30 -> len 1, dist 31 -> 0
+                write_cl_1(&mut bw);
+                write_cl_18_zeros(&mut bw, 29);
+                write_cl_1(&mut bw);
+                write_cl_0(&mut bw);
+
+                if !use_bad_dist_30 {
+                    // Emit 'A' (code 0), 'A' (code 0), EOB (code 1)
+                    bw.write_bits(0, 1);
+                    bw.write_bits(0, 1);
+                    bw.write_bits(1, 1);
+                }
+                bw.align_byte();
+            }
+            let mut adler = Adler32::new();
+            adler.update(b"AA");
+            out.extend_from_slice(&adler.finish().to_be_bytes());
+            out
+        }
+
+        let valid_hdist32 = build_dynamic_stream(false);
+        assert_eq!(
+            ZlibDecoder::decompress_oneshot(&valid_hdist32, 1024).unwrap(),
+            b"AA"
+        );
+
+        // Now build a dynamic stream with HLIT=258 (enabling length sym 257) and HDIST=32
+        // that actually emits distance symbol 30, confirming decode-time rejection.
+        let mut bad = vec![0x78, 0x01];
+        {
+            let mut bw = BitWriter::new(&mut bad);
+            bw.write_bits(1, 1); // BFINAL = 1
+            bw.write_bits(2, 2); // BTYPE = 10
+            bw.write_bits(1, 5); // HLIT = 258 (symbols 0..=257)
+            bw.write_bits(31, 5); // HDIST = 32
+            bw.write_bits(15, 4); // HCLEN = 19
+
+            // CL symbols: 18->1 (code 0), 0->2 (code 10 -> LSB 01), 1->3 (110 -> LSB 011), 2->3 (111)
+            let mut cl_len = [0u8; 19];
+            cl_len[18] = 1;
+            cl_len[0] = 2;
+            cl_len[1] = 3;
+            cl_len[2] = 3;
+            for &sym in &CL_ORDER {
+                bw.write_bits(u32::from(cl_len[sym]), 3);
+            }
+            let write_cl_0 = |bw: &mut BitWriter<'_>| bw.write_bits(0b01, 2);
+            let write_cl_1 = |bw: &mut BitWriter<'_>| bw.write_bits(0b011, 3);
+            let write_cl_2 = |bw: &mut BitWriter<'_>| bw.write_bits(0b111, 3);
+            let write_cl_18_zeros = |bw: &mut BitWriter<'_>, count: u32| {
+                bw.write_bits(0, 1);
+                bw.write_bits(count - 11, 7);
+            };
+
+            // Lit/len: 65('A') -> len 1 (code 0), 256(EOB) -> len 2 (code 10 -> LSB 01), 257(len=3) -> len 2 (code 11)
+            write_cl_18_zeros(&mut bw, 65);
+            write_cl_1(&mut bw);
+            write_cl_18_zeros(&mut bw, 138);
+            write_cl_18_zeros(&mut bw, 52);
+            write_cl_2(&mut bw);
+            write_cl_2(&mut bw);
+
+            // Dist (32): dist 0 -> len 1 (code 0), dist 30 -> len 1 (code 1)
+            write_cl_1(&mut bw);
+            write_cl_18_zeros(&mut bw, 29);
+            write_cl_1(&mut bw);
+            write_cl_0(&mut bw);
+
+            // Data: literal 'A' (0), length 257 (11), distance symbol 30 (1)
+            bw.write_bits(0, 1);
+            bw.write_bits(0b11, 2);
+            bw.write_bits(1, 1);
+            bw.align_byte();
+        }
+        assert_eq!(
+            ZlibDecoder::decompress_oneshot(&bad, 1024),
+            Err(ZlibError::BadStream)
         );
     }
 }

@@ -184,6 +184,11 @@ pub enum ExtendedClipboard {
     },
     /// Peer provides UTF-8 clipboard text.
     ProvideText(String),
+    /// Peer provided clipboard data without `EXT_CLIP_TEXT` (non-text format, ignored).
+    ProvideOther {
+        /// Format bitmask carried by the frame.
+        formats: u32,
+    },
 }
 
 /// Screen descriptor inside `SetDesktopSize`.
@@ -478,7 +483,9 @@ pub fn parse_extended_clipboard(payload: &[u8]) -> Result<ExtendedClipboard, Rfb
     }
     if action & EXT_CLIP_PROVIDE != 0 {
         if flags & EXT_CLIP_TEXT == 0 {
-            return Ok(ExtendedClipboard::ProvideText(String::new()));
+            return Ok(ExtendedClipboard::ProvideOther {
+                formats: flags & 0xFFFF,
+            });
         }
         let decompressed = ZlibDecoder::decompress_oneshot(body, MAX_CLIPBOARD + 8)
             .map_err(|_| RfbError::BadExtendedClipboard)?;
@@ -508,6 +515,18 @@ pub fn parse_extended_clipboard(payload: &[u8]) -> Result<ExtendedClipboard, Rfb
     Err(RfbError::BadExtendedClipboard)
 }
 
+/// Truncate a UTF-8 string to at most `max_bytes` bytes on a valid char boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Write `ServerInit` message to `out`.
 pub fn write_server_init(
     width: u16,
@@ -519,10 +538,9 @@ pub fn write_server_init(
     out.extend_from_slice(&width.to_be_bytes());
     out.extend_from_slice(&height.to_be_bytes());
     out.extend_from_slice(&pixel_format.to_bytes());
-    let name_bytes = name.as_bytes();
-    let len = name_bytes.len().min(256);
-    out.extend_from_slice(&(len as u32).to_be_bytes());
-    out.extend_from_slice(&name_bytes[..len]);
+    let name_bytes = truncate_utf8(name, 256).as_bytes();
+    out.extend_from_slice(&(name_bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(name_bytes);
 }
 
 /// Write `SetColourMapEntries` message for 8-bit indexed color mode.
@@ -586,11 +604,11 @@ pub fn write_ext_clipboard_request(out: &mut Vec<u8>) {
 
 /// Write Extended Clipboard `PROVIDE` carrying zlib-compressed UTF-8 text.
 pub fn write_ext_clipboard_provide_text(text: &str, out: &mut Vec<u8>) {
-    let bytes = text.as_bytes();
-    let cap = bytes.len().min(MAX_CLIPBOARD);
+    let bytes = truncate_utf8(text, MAX_CLIPBOARD).as_bytes();
+    let cap = bytes.len();
     let mut raw = Vec::with_capacity(4 + cap + 1);
     raw.extend_from_slice(&((cap + 1) as u32).to_be_bytes());
-    raw.extend_from_slice(&bytes[..cap]);
+    raw.extend_from_slice(bytes);
     raw.push(0); // NUL terminator per Extended Clipboard spec
     let compressed = ZlibEncoder::compress_oneshot(&raw);
     write_ext_clipboard_frame(EXT_CLIP_PROVIDE | EXT_CLIP_TEXT, &compressed, out);
@@ -655,5 +673,62 @@ mod tests {
             parse_client_message(&huge_cut),
             Err(RfbError::LimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn extended_clipboard_ignores_non_text_provide_frames() {
+        // EXT_CLIP_PROVIDE with a non-text format bit (e.g. HTML = 1 << 2) and arbitrary body.
+        let non_text_flags = EXT_CLIP_PROVIDE | (1 << 2);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&non_text_flags.to_be_bytes());
+        payload.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(
+            parse_extended_clipboard(&payload),
+            Ok(ExtendedClipboard::ProvideOther { formats: 1 << 2 })
+        );
+
+        // EXT_CLIP_PROVIDE with zero format bits also parses as ProvideOther, never ProvideText("").
+        let empty_flags = EXT_CLIP_PROVIDE.to_be_bytes();
+        assert_eq!(
+            parse_extended_clipboard(&empty_flags),
+            Ok(ExtendedClipboard::ProvideOther { formats: 0 })
+        );
+    }
+
+    #[test]
+    fn utf8_truncation_aligns_to_char_boundaries_in_init_and_clipboard() {
+        // 255 ASCII bytes + 3-byte '€' straddling the 256-byte ServerInit desktop name cap.
+        let mut long_name = "a".repeat(255);
+        long_name.push('€');
+        long_name.push_str("tail");
+        let mut init = Vec::new();
+        write_server_init(
+            640,
+            480,
+            PixelFormat::DEFAULT_BGRA32_LE,
+            &long_name,
+            &mut init,
+        );
+        let name_len = u32::from_be_bytes([init[20], init[21], init[22], init[23]]) as usize;
+        assert_eq!(name_len, 255);
+        let decoded_name = core::str::from_utf8(&init[24..24 + name_len]).unwrap();
+        assert_eq!(decoded_name, "a".repeat(255));
+
+        // 4-byte emoji '😀' straddling the MAX_CLIPBOARD cap in write_ext_clipboard_provide_text.
+        let mut long_clip = "x".repeat(MAX_CLIPBOARD - 2);
+        long_clip.push('😀');
+        long_clip.push_str("extra");
+        let mut wire = Vec::new();
+        write_ext_clipboard_provide_text(&long_clip, &mut wire);
+        wire[0] = c2s::CLIENT_CUT_TEXT;
+        let (msg, consumed) = parse_client_message(&wire).unwrap().unwrap();
+        assert_eq!(consumed, wire.len());
+        match msg {
+            ClientMessage::ExtendedClipboard(ExtendedClipboard::ProvideText(text)) => {
+                assert_eq!(text.len(), MAX_CLIPBOARD - 2);
+                assert_eq!(text, "x".repeat(MAX_CLIPBOARD - 2));
+            }
+            other => panic!("expected ProvideText, got {other:?}"),
+        }
     }
 }

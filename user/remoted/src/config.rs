@@ -3,6 +3,7 @@
 use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 
+use fe_ulib::env;
 use fe_ulib::fs;
 use fe_ulib::prelude::*;
 use fe_ulib::process;
@@ -86,7 +87,41 @@ pub struct RemotedConfig {
     /// `fe-display` socket name (empty uses `fe_display::socket_name()`).
     pub display_socket: Option<String>,
     /// UID of the graphical session owner allowed alongside root (uid 0).
+    ///
+    /// When `remoted` runs as a regular user, this defaults to `process::getuid()`.
+    /// When launched as root (uid 0, e.g. from a system service), it checks
+    /// `FERRITE_SESSION_UID` and `SUDO_UID`, otherwise defaulting to `0` (root-only,
+    /// fail-closed) until configured via `session_uid` in `/etc/remoted.conf` or
+    /// `--session-uid`.
     pub session_uid: u32,
+}
+
+fn resolve_default_session_uid(
+    effective_uid: u32,
+    ferrite_session_uid: Option<&str>,
+    sudo_uid: Option<&str>,
+) -> u32 {
+    if effective_uid != 0 {
+        return effective_uid;
+    }
+    for candidate in [ferrite_session_uid, sudo_uid].into_iter().flatten() {
+        if let Ok(uid) = candidate.trim().parse::<u32>()
+            && uid != 0
+        {
+            return uid;
+        }
+    }
+    0
+}
+
+fn default_session_uid() -> u32 {
+    let uid = process::getuid();
+    if uid != 0 {
+        return uid;
+    }
+    let ferrite_uid = env::var("FERRITE_SESSION_UID").ok();
+    let sudo_uid = env::var("SUDO_UID").ok();
+    resolve_default_session_uid(uid, ferrite_uid.as_deref(), sudo_uid.as_deref())
 }
 
 impl Default for RemotedConfig {
@@ -97,7 +132,7 @@ impl Default for RemotedConfig {
             max_clients: MAX_CLIENTS_LIMIT,
             desktop_name: DEFAULT_DESKTOP_NAME.to_owned(),
             display_socket: None,
-            session_uid: process::getuid(),
+            session_uid: default_session_uid(),
         }
     }
 }
@@ -219,7 +254,12 @@ pub fn apply_config_text(cfg: &mut RemotedConfig, text: &str) -> Result<(), Conf
         cfg.desktop_name = name.to_owned();
     }
 
-    if let Some(display) = parsed.get("display").filter(|s| !s.is_empty()) {
+    if let Some(display) = parsed
+        .get("display_socket")
+        .or_else(|| parsed.get("display-socket"))
+        .or_else(|| parsed.get("display"))
+        .filter(|s| !s.is_empty())
+    {
         cfg.display_socket = Some(display.to_owned());
     }
 
@@ -269,6 +309,12 @@ pub fn cli_command() -> Command {
             "Maximum simultaneous viewers (1..=4)",
         )
         .option(None, "display", "NAME", "Display socket name")
+        .option(
+            None,
+            "display-socket",
+            "NAME",
+            "Display socket name (alias for --display)",
+        )
         .option(None, "name", "TITLE", "Desktop name advertised to viewers")
         .option(
             None,
@@ -339,7 +385,10 @@ pub fn load_config<S: AsRef<str>>(args: &[S]) -> Result<RemotedConfig, ConfigErr
         cfg.max_clients = n;
     }
 
-    if let Some(display) = matches.value("display") {
+    if let Some(display) = matches
+        .value("display-socket")
+        .or_else(|| matches.value("display"))
+    {
         cfg.display_socket = Some(display.to_owned());
     }
 
@@ -430,5 +479,37 @@ mod tests {
         let mut cfg = RemotedConfig::default();
         assert!(apply_config_text(&mut cfg, "max_clients = 5\n").is_err());
         assert!(apply_config_text(&mut cfg, "max_clients = 0\n").is_err());
+    }
+
+    #[test]
+    fn accepts_both_display_and_display_socket_keys_and_flags() {
+        let mut cfg1 = RemotedConfig::default();
+        apply_config_text(&mut cfg1, "display = disp-a\n").unwrap();
+        assert_eq!(cfg1.display_socket.as_deref(), Some("disp-a"));
+
+        let mut cfg2 = RemotedConfig::default();
+        apply_config_text(&mut cfg2, "display_socket = disp-b\n").unwrap();
+        assert_eq!(cfg2.display_socket.as_deref(), Some("disp-b"));
+
+        let cli1 = load_config(&["--display", "sock-1"]).unwrap();
+        assert_eq!(cli1.display_socket.as_deref(), Some("sock-1"));
+
+        let cli2 = load_config(&["--display-socket", "sock-2"]).unwrap();
+        assert_eq!(cli2.display_socket.as_deref(), Some("sock-2"));
+    }
+
+    #[test]
+    fn resolves_default_session_uid_cleanly_for_user_and_root_launch() {
+        assert_eq!(
+            resolve_default_session_uid(1000, Some("2000"), Some("3000")),
+            1000
+        );
+        assert_eq!(
+            resolve_default_session_uid(0, Some("1001"), Some("1002")),
+            1001
+        );
+        assert_eq!(resolve_default_session_uid(0, None, Some("1002")), 1002);
+        assert_eq!(resolve_default_session_uid(0, Some("invalid"), None), 0);
+        assert_eq!(resolve_default_session_uid(0, None, None), 0);
     }
 }

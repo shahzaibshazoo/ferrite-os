@@ -145,7 +145,9 @@ pub fn lookup_uid_from_proc_net_tcp(
     let mut fallback: Option<u32> = None;
     for line in text.lines().skip(1) {
         let mut fields = line.split_whitespace();
-        let _sl = fields.next()?;
+        let Some(_sl) = fields.next() else {
+            continue;
+        };
         let Some(local_tok) = fields.next() else {
             continue;
         };
@@ -278,7 +280,10 @@ mod tests {
         let loopback_hex = u32::from_ne_bytes([127, 0, 0, 1]);
         let text = format!(
             "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             \n\
+               \t  \n\
              0: {loopback_hex:08X}:170C {loopback_hex:08X}:A48B 01 00000000:00000000 00:00000000 00000000 1000 0 111\n\
+             \n\
              1: {loopback_hex:08X}:A48B {loopback_hex:08X}:170C 01 00000000:00000000 00:00000000 00000000 1005 0 222\n"
         );
         let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0xA48B);
