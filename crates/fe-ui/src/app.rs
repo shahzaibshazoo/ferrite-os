@@ -271,31 +271,32 @@ impl Proxy {
     }
 }
 
-/// Loads the system IBM Plex font files from `/usr/share/fonts/plex` when present.
+/// Loads the system IBM Plex font files from `/usr/share/fonts/plex` when present,
+/// falling back to the repository `third_party/fonts/plex` directory on host runs.
 pub fn load_system_fonts() -> FontSet {
     let mut set = FontSet::new();
-    let files = [
-        (
-            Family::Sans,
-            "/usr/share/fonts/plex/IBMPlexSans-Regular.ttf",
-        ),
-        (Family::Sans, "/usr/share/fonts/plex/IBMPlexSans-Medium.ttf"),
-        (
-            Family::Sans,
-            "/usr/share/fonts/plex/IBMPlexSans-SemiBold.ttf",
-        ),
-        (
-            Family::Mono,
-            "/usr/share/fonts/plex/IBMPlexMono-Regular.ttf",
-        ),
-        (
-            Family::Mono,
-            "/usr/share/fonts/plex/IBMPlexMono-SemiBold.ttf",
-        ),
+    let dirs = [
+        "/usr/share/fonts/plex",
+        "third_party/fonts/plex",
+        "../../third_party/fonts/plex",
     ];
-    for (family, path) in files {
-        if let Ok(bytes) = fs::read(path) {
-            let _ = set.add(family, bytes);
+    let files = [
+        (Family::Sans, "IBMPlexSans-Regular.ttf"),
+        (Family::Sans, "IBMPlexSans-Medium.ttf"),
+        (Family::Sans, "IBMPlexSans-SemiBold.ttf"),
+        (Family::Mono, "IBMPlexMono-Regular.ttf"),
+        (Family::Mono, "IBMPlexMono-SemiBold.ttf"),
+    ];
+    for (family, name) in files {
+        for dir in dirs {
+            let mut path = String::with_capacity(dir.len() + 1 + name.len());
+            path.push_str(dir);
+            path.push('/');
+            path.push_str(name);
+            if let Ok(bytes) = fs::read(&path) {
+                let _ = set.add(family, bytes);
+                break;
+            }
         }
     }
     set
@@ -646,6 +647,33 @@ fn sync_native_overlays(
     for layer in native_layers {
         let id = layer.id();
         let pos = if let Some(idx) = win.overlays.iter().position(|o| o.id == id) {
+            let old_rect = win.overlays[idx].rect;
+            let ov_win = win.overlays[idx].window;
+            if layer.is_popup() {
+                let old_x = round_f32(old_rect.x * scale) as i32;
+                let old_y = round_f32(old_rect.y * scale) as i32;
+                let new_x = round_f32(layer.rect.x * scale) as i32;
+                let new_y = round_f32(layer.rect.y * scale) as i32;
+                if old_x != new_x || old_y != new_y {
+                    conn.send(&Request::Move {
+                        window: ov_win,
+                        x: new_x,
+                        y: new_y,
+                    })?;
+                }
+            }
+            let old_w = (round_f32(old_rect.w * scale) as u32).max(1);
+            let old_h = (round_f32(old_rect.h * scale) as u32).max(1);
+            let new_w = (round_f32(layer.rect.w * scale) as u32).max(1);
+            let new_h = (round_f32(layer.rect.h * scale) as u32).max(1);
+            if old_w != new_w || old_h != new_h {
+                conn.send(&Request::Resize {
+                    window: ov_win,
+                    width: new_w,
+                    height: new_h,
+                })?;
+                win.overlays[idx].damage_tracker.invalidate();
+            }
             win.overlays[idx].rect = layer.rect;
             idx
         } else {
@@ -720,34 +748,43 @@ fn sync_native_overlays(
     Ok(())
 }
 
-fn translate_overlay_event(event: UiEvent, origin: RectF) -> UiEvent {
+fn translate_overlay_event(event: UiEvent, origin: RectF) -> Option<UiEvent> {
     let shift = |p: Point| Point::new(p.x + origin.x, p.y + origin.y);
     match event {
-        UiEvent::PointerEnter { pos } => UiEvent::PointerEnter { pos: shift(pos) },
-        UiEvent::PointerMove { pos } => UiEvent::PointerMove { pos: shift(pos) },
+        UiEvent::PointerEnter { pos } => Some(UiEvent::PointerEnter { pos: shift(pos) }),
+        UiEvent::PointerMove { pos } => Some(UiEvent::PointerMove { pos: shift(pos) }),
+        UiEvent::PointerLeave => Some(UiEvent::PointerLeave),
         UiEvent::PointerButton {
             pos,
             button,
             pressed,
             clicks,
             modifiers,
-        } => UiEvent::PointerButton {
+        } => Some(UiEvent::PointerButton {
             pos: shift(pos),
             button,
             pressed,
             clicks,
             modifiers,
-        },
+        }),
         UiEvent::Scroll {
             pos,
             delta,
             modifiers,
-        } => UiEvent::Scroll {
+        } => Some(UiEvent::Scroll {
             pos: shift(pos),
             delta,
             modifiers,
-        },
-        other => other,
+        }),
+        UiEvent::Key(key) => Some(UiEvent::Key(key)),
+        UiEvent::Text(text) => Some(UiEvent::Text(text)),
+        UiEvent::PopupDismissed | UiEvent::CloseRequested => Some(UiEvent::PopupDismissed),
+        UiEvent::Configure { .. }
+        | UiEvent::Focus(_)
+        | UiEvent::AppearanceChanged(_)
+        | UiEvent::Clipboard(_)
+        | UiEvent::Wake
+        | UiEvent::Tick(_) => None,
     }
 }
 
@@ -767,6 +804,10 @@ fn handle_compositor_event<A: App>(
                     win.buffer.width() as f32 * inv,
                     win.buffer.height() as f32 * inv,
                 );
+            }
+            win.damage_tracker.invalidate();
+            for ov in &mut win.overlays {
+                ov.damage_tracker.invalidate();
             }
             win.needs_update = true;
         }
@@ -799,10 +840,13 @@ fn handle_compositor_event<A: App>(
                     }
                     if let Event::Configure { width, height, .. } = event {
                         ov.buffer.resize(*width, *height)?;
+                        ov.damage_tracker.invalidate();
                         win.needs_update = true;
+                        return Ok(());
                     }
-                    if let Some(ui_event) = UiEvent::from_display(event, theme_ctx.scale) {
-                        let mapped = translate_overlay_event(ui_event, ov.rect);
+                    if let Some(ui_event) = UiEvent::from_display(event, theme_ctx.scale)
+                        && let Some(mapped) = translate_overlay_event(ui_event, ov.rect)
+                    {
                         app.on_window_event(win.id, &mapped);
                         win.input.apply_event(mapped);
                         win.needs_update = true;
@@ -827,4 +871,371 @@ fn handle_compositor_event<A: App>(
         target.needs_update = true;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{DialogSpec, OverlayKind, OverlayLayer, PopupSpec};
+    use crate::event::{KeyAction, KeyEvent, Modifiers, PointerButton, WindowState};
+    use crate::geom::{Point, RectF, Size};
+    use alloc::format;
+    use fe_display::Listener;
+    use fe_ulib::process;
+
+    #[derive(Default)]
+    struct RecordingApp {
+        events: Vec<(WindowId, UiEvent)>,
+    }
+
+    impl App for RecordingApp {
+        fn update(&mut self, _ui: &mut Ui<'_>) {}
+
+        fn on_window_event(&mut self, window_id: WindowId, event: &UiEvent) {
+            self.events.push((window_id, event.clone()));
+        }
+    }
+
+    fn drain_requests(client: &mut fe_display::ClientConn) -> Vec<Request> {
+        let mut out = Vec::new();
+        for _ in 0..20 {
+            let _ = client.read();
+            let mut got_any = false;
+            while let Ok(Some(req)) = client.next_request(0) {
+                out.push(req);
+                got_any = true;
+            }
+            if !got_any && !out.is_empty() {
+                break;
+            }
+            fe_ulib::thread::sleep(Duration::from_millis(2));
+        }
+        out
+    }
+
+    #[test]
+    fn sync_native_overlays_moves_popups_but_never_moves_dialogs() {
+        let sock = format!("fe-ui-ov-move-test-{}", process::id());
+        let listener = Listener::bind(&sock).expect("bind test display socket");
+        let server_thread = fe_ulib::thread::spawn(move || {
+            let mut client = loop {
+                if let Some(c) = listener.accept().expect("accept") {
+                    break c;
+                }
+                fe_ulib::thread::sleep(Duration::from_millis(2));
+            };
+            loop {
+                client.read().expect("read hello");
+                if let Some(Request::Hello { .. }) = client.next_request(0).expect("decode hello") {
+                    client
+                        .send(&Event::Welcome(fe_display::Welcome {
+                            version: fe_display::PROTOCOL_VERSION,
+                            screen: fe_display::Size::new(1280, 720),
+                            appearance: fe_display::Appearance::default(),
+                            keyboard: String::from("us"),
+                        }))
+                        .expect("send welcome");
+                    break;
+                }
+                fe_ulib::thread::sleep(Duration::from_millis(2));
+            }
+            client
+        });
+
+        let mut conn =
+            Connection::connect_to(&sock, "org.ferrite.fe-ui-test", Duration::from_secs(2))
+                .expect("client connects");
+        let mut client = server_thread.join().expect("server handshake completes");
+
+        let parent_id = conn
+            .create_window(WindowSpec::new(WindowKind::Normal, 400, 300, "Parent"))
+            .expect("create parent");
+        let _ = drain_requests(&mut client);
+
+        let mut win = RuntimeWindow::new(parent_id, primary_window_key(), Size::new(400.0, 300.0));
+        let theme_ctx = ThemeContext::default();
+        let fonts = FontSet::new();
+        let mut glyphs = GlyphCache::new(64);
+        let mut shadows = ShadowCache::new();
+
+        let popup_id = Id::new("test_popup");
+        let dialog_id = Id::new("test_dialog");
+        let initial_layers = vec![
+            OverlayLayer {
+                kind: OverlayKind::Popup(PopupSpec {
+                    id: popup_id,
+                    anchor: RectF::new(10.0, 10.0, 80.0, 20.0),
+                    size: Size::new(120.0, 80.0),
+                    label: String::from("Menu"),
+                }),
+                rect: RectF::new(10.0, 34.0, 120.0, 80.0),
+                paint: PaintList::new(),
+                widgets: Vec::new(),
+            },
+            OverlayLayer {
+                kind: OverlayKind::Dialog(DialogSpec {
+                    id: dialog_id,
+                    title: String::from("Settings"),
+                    size: Size::new(200.0, 140.0),
+                    modal: true,
+                    native_window: true,
+                }),
+                rect: RectF::new(100.0, 80.0, 200.0, 140.0),
+                paint: PaintList::new(),
+                widgets: Vec::new(),
+            },
+        ];
+
+        sync_native_overlays(
+            &mut conn,
+            &mut win,
+            &initial_layers,
+            &theme_ctx,
+            &fonts,
+            &mut glyphs,
+            &mut shadows,
+        )
+        .expect("initial overlay sync");
+        let _ = drain_requests(&mut client);
+
+        let popup_win = win
+            .overlays
+            .iter()
+            .find(|o| o.id == popup_id)
+            .expect("popup window created")
+            .window;
+        let dialog_win = win
+            .overlays
+            .iter()
+            .find(|o| o.id == dialog_id)
+            .expect("dialog window created")
+            .window;
+
+        // Move both popup and dialog, and also resize the dialog.
+        let updated_layers = vec![
+            OverlayLayer {
+                kind: initial_layers[0].kind.clone(),
+                rect: RectF::new(42.0, 68.0, 120.0, 80.0),
+                paint: PaintList::new(),
+                widgets: Vec::new(),
+            },
+            OverlayLayer {
+                kind: initial_layers[1].kind.clone(),
+                rect: RectF::new(140.0, 110.0, 240.0, 140.0),
+                paint: PaintList::new(),
+                widgets: Vec::new(),
+            },
+        ];
+
+        sync_native_overlays(
+            &mut conn,
+            &mut win,
+            &updated_layers,
+            &theme_ctx,
+            &fonts,
+            &mut glyphs,
+            &mut shadows,
+        )
+        .expect("updated overlay sync");
+        let reqs = drain_requests(&mut client);
+
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                Request::Move { window, x: 42, y: 68 } if *window == popup_win
+            )),
+            "popup position change must send Request::Move: {reqs:?}"
+        );
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| matches!(r, Request::Move { window, .. } if *window == dialog_win)),
+            "dialog must never receive Request::Move: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| matches!(
+                r,
+                Request::Resize { window, width: 240, height: 140 } if *window == dialog_win
+            )),
+            "dialog size change should still send Request::Resize: {reqs:?}"
+        );
+    }
+
+    #[test]
+    fn overlay_compositor_events_configure_buffer_dismiss_close_and_filter_parent_events() {
+        let parent_id: WindowId = 1;
+        let ov_win_id: WindowId = 2;
+        let ov_rect = RectF::new(100.0, 50.0, 180.0, 120.0);
+
+        let mut win = RuntimeWindow::new(parent_id, primary_window_key(), Size::new(640.0, 480.0));
+        win.input.window_focused = true;
+        win.overlays.push(NativeOverlayWindow {
+            id: Id::new("ov"),
+            window: ov_win_id,
+            rect: ov_rect,
+            buffer: WindowBuffer::new(ov_win_id),
+            damage_tracker: DamageTracker::new(),
+        });
+
+        let mut windows = vec![win];
+        let mut theme_ctx = ThemeContext::default();
+        let mut app = RecordingApp::default();
+
+        // 1. Event::Configure updates ov.buffer only and emits NO parent UiEvent::Configure.
+        handle_compositor_event(
+            &Event::Configure {
+                window: ov_win_id,
+                width: 220,
+                height: 150,
+                state: WindowState::default(),
+            },
+            &mut windows,
+            &mut theme_ctx,
+            &mut app,
+        )
+        .expect("configure succeeds");
+        assert_eq!(windows[0].overlays[0].buffer.width(), 220);
+        assert_eq!(windows[0].overlays[0].buffer.height(), 150);
+        assert_eq!(windows[0].logical_size, Size::new(640.0, 480.0));
+        assert!(app.events.is_empty());
+
+        // 2. Event::CloseRequested maps to PopupDismissed and never sets parent close_requested.
+        handle_compositor_event(
+            &Event::CloseRequested { window: ov_win_id },
+            &mut windows,
+            &mut theme_ctx,
+            &mut app,
+        )
+        .expect("close requested succeeds");
+        assert!(!windows[0].input.close_requested);
+        assert!(windows[0].input.popup_dismissed);
+        assert_eq!(app.events, vec![(parent_id, UiEvent::PopupDismissed)]);
+
+        // 3. Event::Focus on overlay is NOT forwarded to parent.
+        app.events.clear();
+        handle_compositor_event(
+            &Event::Focus {
+                window: ov_win_id,
+                focused: false,
+            },
+            &mut windows,
+            &mut theme_ctx,
+            &mut app,
+        )
+        .expect("focus event succeeds");
+        assert!(windows[0].input.window_focused);
+        assert!(app.events.is_empty());
+
+        // 4. Pointer, scroll, key, and dismissal events are forwarded with translated coordinates.
+        handle_compositor_event(
+            &Event::Button {
+                window: ov_win_id,
+                x: 15,
+                y: 25,
+                button: fe_abi::input::BTN_LEFT,
+                pressed: true,
+                clicks: 1,
+                modifiers: Modifiers::NONE,
+            },
+            &mut windows,
+            &mut theme_ctx,
+            &mut app,
+        )
+        .expect("button event succeeds");
+        handle_compositor_event(
+            &Event::Wheel {
+                window: ov_win_id,
+                x: 10,
+                y: 20,
+                dx: 0,
+                dy: -2,
+                modifiers: Modifiers::NONE,
+            },
+            &mut windows,
+            &mut theme_ctx,
+            &mut app,
+        )
+        .expect("wheel event succeeds");
+        handle_compositor_event(
+            &Event::Key {
+                window: ov_win_id,
+                code: fe_abi::input::KEY_ENTER,
+                action: KeyAction::Pressed,
+                modifiers: Modifiers::NONE,
+                symbol: None,
+                text: String::new(),
+            },
+            &mut windows,
+            &mut theme_ctx,
+            &mut app,
+        )
+        .expect("key event succeeds");
+        handle_compositor_event(
+            &Event::PopupDismissed { window: ov_win_id },
+            &mut windows,
+            &mut theme_ctx,
+            &mut app,
+        )
+        .expect("popup dismissed succeeds");
+
+        assert_eq!(app.events.len(), 4);
+        assert_eq!(
+            app.events[0],
+            (
+                parent_id,
+                UiEvent::PointerButton {
+                    pos: Point::new(115.0, 75.0),
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    clicks: 1,
+                    modifiers: Modifiers::NONE,
+                }
+            )
+        );
+        assert!(matches!(
+            app.events[1],
+            (
+                pid,
+                UiEvent::Scroll {
+                    pos,
+                    ..
+                }
+            ) if pid == parent_id && pos == Point::new(110.0, 70.0)
+        ));
+        assert_eq!(
+            app.events[2],
+            (
+                parent_id,
+                UiEvent::Key(KeyEvent {
+                    code: fe_abi::input::KEY_ENTER,
+                    action: KeyAction::Pressed,
+                    modifiers: Modifiers::NONE,
+                    symbol: None,
+                    text: String::new(),
+                })
+            )
+        );
+        assert_eq!(app.events[3], (parent_id, UiEvent::PopupDismissed));
+
+        // 5. Direct Text event translation passes through, and non-input events return None.
+        assert_eq!(
+            translate_overlay_event(UiEvent::Text(String::from("hi")), ov_rect),
+            Some(UiEvent::Text(String::from("hi")))
+        );
+        assert_eq!(
+            translate_overlay_event(UiEvent::Focus(false), ov_rect),
+            None
+        );
+        assert_eq!(
+            translate_overlay_event(
+                UiEvent::Configure {
+                    width: 100.0,
+                    height: 100.0,
+                    state: WindowState::default(),
+                },
+                ov_rect
+            ),
+            None
+        );
+    }
 }
