@@ -342,6 +342,7 @@ fn head_all_but_last_bytes(mut input: Input, omit: u64) -> fe_ulib::Result<()> {
     if let Input::File(ref f) = input
         && let Ok(meta) = f.metadata()
         && meta.is_file()
+        && meta.len() > 0
     {
         let keep = meta.len().saturating_sub(omit);
         return head_first_bytes(input, keep);
@@ -506,21 +507,63 @@ impl NlFormat {
         }
     }
 
-    fn format(self, n: i64, width: usize) -> String {
+    fn write_with(self, n: i64, width: usize, mut emit: impl FnMut(&[u8])) {
         match self {
-            Self::Left => format!("{n:<width$}"),
-            Self::Right => format!("{n:>width$}"),
+            Self::Left => {
+                let digits = format!("{n}");
+                emit(digits.as_bytes());
+                emit_repeat(b' ', width.saturating_sub(digits.len()), emit);
+            }
+            Self::Right => {
+                let digits = format!("{n}");
+                emit_repeat(b' ', width.saturating_sub(digits.len()), &mut emit);
+                emit(digits.as_bytes());
+            }
             Self::RightZero => {
                 if n < 0 {
-                    let abs = n.unsigned_abs();
-                    let w = width.saturating_sub(1);
-                    format!("-{abs:0w$}")
+                    let abs = format!("{}", n.unsigned_abs());
+                    emit(b"-");
+                    emit_repeat(
+                        b'0',
+                        width.saturating_sub(1).saturating_sub(abs.len()),
+                        &mut emit,
+                    );
+                    emit(abs.as_bytes());
                 } else {
-                    format!("{n:0width$}")
+                    let digits = format!("{n}");
+                    emit_repeat(b'0', width.saturating_sub(digits.len()), &mut emit);
+                    emit(digits.as_bytes());
                 }
             }
         }
     }
+
+    #[cfg(test)]
+    fn format(self, n: i64, width: usize) -> String {
+        let mut out = Vec::new();
+        self.write_with(n, width, |chunk| out.extend_from_slice(chunk));
+        String::from_utf8(out).unwrap()
+    }
+}
+
+fn emit_repeat(byte: u8, mut count: usize, mut emit: impl FnMut(&[u8])) {
+    const CHUNK: usize = 4096;
+    if count == 0 {
+        return;
+    }
+    let buf = [byte; CHUNK];
+    while count > 0 {
+        let step = count.min(CHUNK);
+        emit(&buf[..step]);
+        count -= step;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NlSection {
+    Header,
+    Body,
+    Footer,
 }
 
 /// The `nl` command: number lines of files.
@@ -532,6 +575,18 @@ pub fn nl(args: &[String]) -> i32 {
             "body-numbering",
             "STYLE",
             "Use STYLE for numbering body lines (a, t, n, pBRE)",
+        )
+        .option(
+            'f',
+            "footer-numbering",
+            "STYLE",
+            "Use STYLE for numbering footer lines (a, t, n, pBRE)",
+        )
+        .option(
+            'h',
+            "header-numbering",
+            "STYLE",
+            "Use STYLE for numbering header lines (a, t, n, pBRE)",
         )
         .option(
             'i',
@@ -585,7 +640,15 @@ pub fn nl(args: &[String]) -> i32 {
         Err(code) => return code,
     };
 
-    let style = match NlStyle::parse(m.value("body-numbering").unwrap_or("t")) {
+    let body_style = match NlStyle::parse(m.value("body-numbering").unwrap_or("t")) {
+        Ok(s) => s,
+        Err(msg) => return usage("nl", msg),
+    };
+    let header_style = match NlStyle::parse(m.value("header-numbering").unwrap_or("n")) {
+        Ok(s) => s,
+        Err(msg) => return usage("nl", msg),
+    };
+    let footer_style = match NlStyle::parse(m.value("footer-numbering").unwrap_or("n")) {
         Ok(s) => s,
         Err(msg) => return usage("nl", msg),
     };
@@ -651,13 +714,13 @@ pub fn nl(args: &[String]) -> i32 {
     };
     let sep = m.value("number-separator").unwrap_or("\t");
     let no_renumber = m.flag("no-renumber");
-    let blank_pad = " ".repeat(width + sep.len());
+    let blank_pad_len = width.saturating_add(sep.len());
 
     let files = or_stdin(m.positionals());
+    let mut section = NlSection::Body;
     let mut line_no = start;
     let mut blank_run: u64 = 0;
     let mut line = Vec::new();
-    let mut out = Vec::new();
     let mut failed = false;
 
     for path in &files {
@@ -672,14 +735,30 @@ pub fn nl(args: &[String]) -> i32 {
         loop {
             match next_line(&mut reader, b'\n', &mut line) {
                 Ok(Some(ended)) => {
-                    if !no_renumber && (line == b"\\:\\:\\:" || line == b"\\:\\:" || line == b"\\:")
-                    {
-                        line_no = start;
+                    let next_section = if line == b"\\:\\:\\:" {
+                        Some(NlSection::Header)
+                    } else if line == b"\\:\\:" {
+                        Some(NlSection::Body)
+                    } else if line == b"\\:" {
+                        Some(NlSection::Footer)
+                    } else {
+                        None
+                    };
+                    if let Some(sec) = next_section {
+                        section = sec;
+                        if !no_renumber {
+                            line_no = start;
+                        }
                         blank_run = 0;
                         put(b"\n");
                         continue;
                     }
-                    let should_number = match &style {
+                    let style = match section {
+                        NlSection::Header => &header_style,
+                        NlSection::Body => &body_style,
+                        NlSection::Footer => &footer_style,
+                    };
+                    let should_number = match style {
                         NlStyle::None => false,
                         NlStyle::NonEmpty => !line.is_empty(),
                         NlStyle::All => {
@@ -701,19 +780,16 @@ pub fn nl(args: &[String]) -> i32 {
                             re.is_match(hay.text())
                         }
                     };
-                    out.clear();
                     if should_number {
-                        let num = num_fmt.format(line_no, width);
-                        out.extend_from_slice(num.as_bytes());
-                        out.extend_from_slice(sep.as_bytes());
+                        num_fmt.write_with(line_no, width, put);
+                        put(sep.as_bytes());
                         line_no = line_no.wrapping_add(incr);
                     } else {
-                        out.extend_from_slice(blank_pad.as_bytes());
+                        emit_repeat(b' ', blank_pad_len, put);
                     }
                     let _ = ended;
-                    out.extend_from_slice(&line);
-                    out.push(b'\n');
-                    put(&out);
+                    put(&line);
+                    put(b"\n");
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -858,15 +934,44 @@ fn tac_slice_fixed(data: &[u8], sep: &[u8], before: bool, mut emit: impl FnMut(&
     }
 }
 
+fn find_first_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    if needle.len() == 1 {
+        let target = needle[0];
+        return haystack.iter().position(|&b| b == target);
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn emit_reversed(slice: &[u8], scratch: &mut Vec<u8>) {
+    for chunk in slice.rchunks(BLOCK) {
+        scratch.clear();
+        scratch.extend(chunk.iter().rev().copied());
+        put(scratch);
+    }
+}
+
 /// Stream a seekable regular file backwards in blocks for `tac` with a fixed separator.
-fn tac_file_backwards(file: &mut File, sep: &[u8], before: bool) -> fe_ulib::Result<()> {
-    let total = file.seek(SeekFrom::End(0))?;
+/// Accumulates unprocessed bytes in reversed order inside one growing buffer so long
+/// lines without separators remain O(N) instead of copying `carry` quadratically.
+fn tac_file_backwards(
+    file: &mut File,
+    total: u64,
+    sep: &[u8],
+    before: bool,
+) -> fe_ulib::Result<()> {
     if total == 0 {
         return Ok(());
     }
+    let m = sep.len();
+    let rev_sep: Vec<u8> = sep.iter().rev().copied().collect();
     let mut pos = total;
-    let mut carry: Vec<u8> = Vec::new();
+    let mut rev_buf: Vec<u8> = Vec::new();
+    let mut scanned: usize = 0;
     let mut buf = vec![0u8; BLOCK];
+    let mut scratch = Vec::with_capacity(BLOCK);
 
     while pos > 0 {
         let read_len = usize::try_from(pos.min(BLOCK as u64)).unwrap_or(BLOCK);
@@ -880,52 +985,62 @@ fn tac_file_backwards(file: &mut File, sep: &[u8], before: bool) -> fe_ulib::Res
             }
             got += n;
         }
-        // Prepend newly read block before `carry`.
-        let mut combined = Vec::with_capacity(got + carry.len());
-        combined.extend_from_slice(&buf[..got]);
-        combined.extend_from_slice(&carry);
-        carry.clear();
+        buf[..got].reverse();
+        rev_buf.extend_from_slice(&buf[..got]);
 
-        if pos == 0 {
-            tac_slice_fixed(&combined, sep, before, put);
-            break;
-        }
-
-        // Keep at least up to the first separator (plus overlap for multi-byte sep)
-        // in `carry` so a separator split across blocks is never missed.
+        let mut consumed = 0usize;
         if before {
-            let mut end = combined.len();
-            while end > sep.len() {
-                if let Some(idx) = find_last_subslice(&combined[sep.len() - 1..end], sep) {
-                    let abs = idx + (sep.len() - 1);
-                    put(&combined[abs..end]);
-                    end = abs;
+            loop {
+                let search_from = consumed.max(scanned);
+                if search_from + m > rev_buf.len() {
+                    scanned = rev_buf.len().saturating_sub(m - 1).max(consumed);
+                    break;
+                }
+                if let Some(rel) = find_first_subslice(&rev_buf[search_from..], &rev_sep) {
+                    let cut = search_from + rel + m;
+                    emit_reversed(&rev_buf[consumed..cut], &mut scratch);
+                    consumed = cut;
+                    scanned = cut;
                 } else {
+                    scanned = rev_buf.len().saturating_sub(m - 1).max(consumed);
                     break;
                 }
             }
-            carry.extend_from_slice(&combined[..end]);
         } else {
-            let mut end = combined.len();
-            while end > sep.len() {
-                let search_end = if end >= sep.len() && &combined[end - sep.len()..end] == sep {
-                    end - sep.len()
-                } else {
-                    end
-                };
-                if search_end < sep.len() {
+            loop {
+                if rev_buf.len() - consumed < m {
                     break;
                 }
-                if let Some(idx) = find_last_subslice(&combined[sep.len() - 1..search_end], sep) {
-                    let start = idx + (sep.len() - 1) + sep.len();
-                    put(&combined[start..end]);
-                    end = start;
+                let after_trailing = if &rev_buf[consumed..consumed + m] == rev_sep.as_slice() {
+                    consumed + m
                 } else {
+                    consumed
+                };
+                let search_from = after_trailing.max(scanned);
+                if search_from + m > rev_buf.len() {
+                    scanned = rev_buf.len().saturating_sub(m - 1).max(after_trailing);
+                    break;
+                }
+                if let Some(rel) = find_first_subslice(&rev_buf[search_from..], &rev_sep) {
+                    let cut = search_from + rel;
+                    emit_reversed(&rev_buf[consumed..cut], &mut scratch);
+                    consumed = cut;
+                    scanned = cut;
+                } else {
+                    scanned = rev_buf.len().saturating_sub(m - 1).max(after_trailing);
                     break;
                 }
             }
-            carry.extend_from_slice(&combined[..end]);
         }
+
+        if consumed > 0 {
+            rev_buf.drain(..consumed);
+            scanned = scanned.saturating_sub(consumed);
+        }
+    }
+
+    if !rev_buf.is_empty() {
+        emit_reversed(&rev_buf, &mut scratch);
     }
     Ok(())
 }
@@ -1050,9 +1165,11 @@ pub fn tac(args: &[String]) -> i32 {
         };
         if regex.is_none()
             && let Input::File(ref mut f) = input
-            && f.metadata().is_ok_and(|meta| meta.is_file())
+            && f.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+            && let Ok(total) = f.seek(SeekFrom::End(0))
         {
-            if let Err(e) = tac_file_backwards(f, sep_bytes, before) {
+            if let Err(e) = tac_file_backwards(f, total, sep_bytes, before) {
                 warn!("tac", "{}: {e}", display_name(path));
                 failed = true;
             }

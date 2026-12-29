@@ -10,8 +10,59 @@ use crate::util::{options, put, quote, usage, warn};
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Token {
     Byte(u8),
-    Repeat(u8, Option<usize>),
+    Repeat(u8, Option<u64>),
     Class(&'static str),
+}
+
+#[derive(Clone, Debug, Default)]
+struct RunSet {
+    runs: Vec<(u8, u128)>,
+    total_len: u128,
+}
+
+impl RunSet {
+    fn is_empty(&self) -> bool {
+        self.total_len == 0
+    }
+
+    fn push_run(&mut self, byte: u8, count: u128) {
+        if count == 0 {
+            return;
+        }
+        if let Some(last) = self.runs.last_mut()
+            && last.0 == byte
+        {
+            last.1 = last.1.saturating_add(count);
+        } else {
+            self.runs.push((byte, count));
+        }
+        self.total_len = self.total_len.saturating_add(count);
+    }
+
+    fn last_byte(&self) -> Option<u8> {
+        self.runs.last().map(|&(b, _)| b)
+    }
+
+    fn to_flags(&self) -> [bool; 256] {
+        let mut flags = [false; 256];
+        for &(b, count) in &self.runs {
+            if count > 0 {
+                flags[b as usize] = true;
+            }
+        }
+        flags
+    }
+
+    fn complement(&self) -> Self {
+        let present = self.to_flags();
+        let mut out = Self::default();
+        for (b, &is_in) in present.iter().enumerate() {
+            if !is_in {
+                out.push_run(b as u8, 1);
+            }
+        }
+        out
+    }
 }
 
 fn expand_class(name: &str, out: &mut Vec<u8>) -> bool {
@@ -150,14 +201,14 @@ fn parse_one_byte(bytes: &[u8], i: &mut usize) -> u8 {
     }
 }
 
-fn parse_repeat_count(s: &str) -> Option<usize> {
+fn parse_repeat_count(s: &str) -> Option<u64> {
     if s.is_empty() {
         return Some(0);
     }
     if s.starts_with('0') && s.len() > 1 {
-        usize::from_str_radix(s, 8).ok()
+        u64::from_str_radix(s, 8).ok()
     } else {
-        s.parse::<usize>().ok()
+        s.parse::<u64>().ok()
     }
 }
 
@@ -202,24 +253,32 @@ fn parse_set(spec: &str, allow_indefinite: bool) -> Result<Vec<Token>, String> {
                 j += 1;
                 if let Some(close_rel) = bytes[j..].iter().position(|&b| b == b']') {
                     let count_str = core::str::from_utf8(&bytes[j..j + close_rel]).unwrap_or("");
-                    if count_str.is_empty() || count_str == "0" {
-                        if !allow_indefinite {
-                            return Err(String::from(
-                                "the [c*] repeat construct may not appear in string1",
-                            ));
-                        }
-                        if has_indefinite {
-                            return Err(String::from(
-                                "only one [c*] repeat construct may appear in string2",
-                            ));
-                        }
-                        has_indefinite = true;
-                        tokens.push(Token::Repeat(ch, None));
+                    let parsed_count = if count_str.is_empty() {
+                        Some(0)
                     } else {
-                        let Some(n) = parse_repeat_count(count_str) else {
+                        parse_repeat_count(count_str)
+                    };
+                    match parsed_count {
+                        Some(0) => {
+                            if !allow_indefinite {
+                                return Err(String::from(
+                                    "the [c*] repeat construct may not appear in string1",
+                                ));
+                            }
+                            if has_indefinite {
+                                return Err(String::from(
+                                    "only one [c*] repeat construct may appear in string2",
+                                ));
+                            }
+                            has_indefinite = true;
+                            tokens.push(Token::Repeat(ch, None));
+                        }
+                        Some(n) => {
+                            tokens.push(Token::Repeat(ch, Some(n)));
+                        }
+                        None => {
                             return Err(format!("invalid repeat count {}", quote(count_str)));
-                        };
-                        tokens.push(Token::Repeat(ch, Some(n)));
+                        }
                     }
                     i = j + close_rel + 1;
                     continue;
@@ -248,53 +307,37 @@ fn parse_set(spec: &str, allow_indefinite: bool) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
-fn expand_tokens(tokens: &[Token], target_len: Option<usize>) -> Vec<u8> {
-    let fixed_len: usize = tokens
-        .iter()
-        .map(|t| match t {
+fn expand_tokens(tokens: &[Token], target_len: Option<u128>) -> RunSet {
+    let mut fixed_len: u128 = 0;
+    for t in tokens {
+        let len: u128 = match t {
             Token::Byte(_) => 1,
-            Token::Repeat(_, Some(n)) => *n,
+            Token::Repeat(_, Some(n)) => u128::from(*n),
             Token::Repeat(_, None) => 0,
             Token::Class(name) => {
                 let mut tmp = Vec::new();
                 expand_class(name, &mut tmp);
-                tmp.len()
+                tmp.len() as u128
             }
-        })
-        .sum();
+        };
+        fixed_len = fixed_len.saturating_add(len);
+    }
     let fill_len = target_len.unwrap_or(0).saturating_sub(fixed_len);
 
-    let mut out = Vec::with_capacity(fixed_len + fill_len);
+    let mut out = RunSet::default();
+    let mut class_buf = Vec::new();
     for t in tokens {
         match t {
-            Token::Byte(b) => out.push(*b),
-            Token::Repeat(b, Some(n)) => {
-                for _ in 0..*n {
-                    out.push(*b);
-                }
-            }
-            Token::Repeat(b, None) => {
-                for _ in 0..fill_len {
-                    out.push(*b);
-                }
-            }
+            Token::Byte(b) => out.push_run(*b, 1),
+            Token::Repeat(b, Some(n)) => out.push_run(*b, u128::from(*n)),
+            Token::Repeat(b, None) => out.push_run(*b, fill_len),
             Token::Class(name) => {
-                expand_class(name, &mut out);
+                class_buf.clear();
+                expand_class(name, &mut class_buf);
+                for &b in &class_buf {
+                    out.push_run(b, 1);
+                }
             }
-        }
-    }
-    out
-}
-
-fn complement_set(set: &[u8]) -> Vec<u8> {
-    let mut present = [false; 256];
-    for &b in set {
-        present[b as usize] = true;
-    }
-    let mut out = Vec::with_capacity(256);
-    for (b, &is_in) in present.iter().enumerate() {
-        if !is_in {
-            out.push(b as u8);
         }
     }
     out
@@ -318,16 +361,12 @@ impl TrTables {
         let t1 = parse_set(set1_spec, false)?;
         let mut s1 = expand_tokens(&t1, None);
         if complement {
-            s1 = complement_set(&s1);
+            s1 = s1.complement();
         }
 
         if delete && !squeeze {
-            let mut del = [false; 256];
-            for b in s1 {
-                del[b as usize] = true;
-            }
             return Ok(Self {
-                delete: Some(del),
+                delete: Some(s1.to_flags()),
                 translate: None,
                 squeeze: None,
             });
@@ -337,39 +376,27 @@ impl TrTables {
             let spec2 = set2_spec.ok_or_else(|| String::from("missing operand after string1"))?;
             let t2 = parse_set(spec2, false)?;
             let s2 = expand_tokens(&t2, None);
-            let mut del = [false; 256];
-            for b in s1 {
-                del[b as usize] = true;
-            }
-            let mut sq = [false; 256];
-            for b in s2 {
-                sq[b as usize] = true;
-            }
             return Ok(Self {
-                delete: Some(del),
+                delete: Some(s1.to_flags()),
                 translate: None,
-                squeeze: Some(sq),
+                squeeze: Some(s2.to_flags()),
             });
         }
 
         if squeeze && set2_spec.is_none() {
-            let mut sq = [false; 256];
-            for b in s1 {
-                sq[b as usize] = true;
-            }
             return Ok(Self {
                 delete: None,
                 translate: None,
-                squeeze: Some(sq),
+                squeeze: Some(s1.to_flags()),
             });
         }
 
         // Translation mode (with optional squeeze on set2).
         let spec2 = set2_spec.ok_or_else(|| String::from("missing operand after string1"))?;
         let t2 = parse_set(spec2, true)?;
-        let s2 = expand_tokens(&t2, Some(s1.len()));
+        let s2 = expand_tokens(&t2, Some(s1.total_len));
 
-        if !s1.is_empty() && s2.is_empty() {
+        if !truncate && !s1.is_empty() && s2.is_empty() {
             return Err(String::from(
                 "when not truncating set1, string2 must be non-empty",
             ));
@@ -380,29 +407,45 @@ impl TrTables {
             *slot = i as u8;
         }
         let limit = if truncate {
-            s1.len().min(s2.len())
+            s1.total_len.min(s2.total_len)
         } else {
-            s1.len()
+            s1.total_len
         };
-        for i in 0..limit {
-            let src = s1[i];
-            let dst = if i < s2.len() {
-                s2[i]
+        let s2_last = s2.last_byte();
+        let mut i1 = 0usize;
+        let mut rem1 = s1.runs.first().map_or(0, |r| r.1);
+        let mut i2 = 0usize;
+        let mut rem2 = s2.runs.first().map_or(0, |r| r.1);
+        let mut done: u128 = 0;
+
+        while done < limit && i1 < s1.runs.len() {
+            while i1 < s1.runs.len() && rem1 == 0 {
+                i1 += 1;
+                rem1 = s1.runs.get(i1).map_or(0, |r| r.1);
+            }
+            if i1 >= s1.runs.len() {
+                break;
+            }
+            while i2 < s2.runs.len() && rem2 == 0 {
+                i2 += 1;
+                rem2 = s2.runs.get(i2).map_or(0, |r| r.1);
+            }
+            let src = s1.runs[i1].0;
+            let remaining_total = limit - done;
+            let (step, dst) = if i2 < s2.runs.len() {
+                let s = rem1.min(rem2).min(remaining_total);
+                rem2 -= s;
+                (s, s2.runs[i2].0)
             } else {
-                *s2.last().unwrap_or(&src)
+                let s = rem1.min(remaining_total);
+                (s, s2_last.unwrap_or(src))
             };
+            rem1 -= step;
+            done += step;
             map[src as usize] = dst;
         }
 
-        let sq = if squeeze {
-            let mut flags = [false; 256];
-            for b in s2 {
-                flags[b as usize] = true;
-            }
-            Some(flags)
-        } else {
-            None
-        };
+        let sq = if squeeze { Some(s2.to_flags()) } else { None };
 
         Ok(Self {
             delete: None,

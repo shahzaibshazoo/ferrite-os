@@ -57,7 +57,7 @@ impl Counter {
                 self.line_width = 0;
                 self.in_word = false;
             }
-            '\r' => {
+            '\r' | '\x0b' | '\x0c' => {
                 if self.line_width > self.counts.max_line {
                     self.counts.max_line = self.line_width;
                 }
@@ -66,9 +66,6 @@ impl Counter {
             }
             '\t' => {
                 self.line_width += 8 - (self.line_width % 8);
-                self.in_word = false;
-            }
-            '\x0c' | '\x0b' => {
                 self.in_word = false;
             }
             c if c.is_whitespace() => {
@@ -255,6 +252,7 @@ fn count_input(input: &mut Input, flags: WcFlags) -> fe_ulib::Result<Counts> {
         && let Input::File(f) = input
         && let Ok(meta) = f.metadata()
         && meta.is_file()
+        && meta.len() > 0
     {
         return Ok(Counts {
             bytes: meta.len(),

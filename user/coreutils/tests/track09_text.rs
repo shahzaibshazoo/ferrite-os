@@ -1283,3 +1283,210 @@ fn less_backward_search_line_jump_chop_and_multifile() {
     let status = child.wait().expect("wait less adv");
     assert!(status.success());
 }
+
+#[test]
+fn review_batch1_tr_truncate_and_huge_repeat() {
+    // Finding #8: tr -t abc "" exits 0 and outputs input unchanged.
+    let out = run_ferrite("tr", &["-t", "abc", ""], Some(b"abcxyz\n"), None);
+    assert!(
+        out.status.success(),
+        "tr -t abc empty failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"abcxyz\n");
+
+    // Finding #8: huge repeat counts [c*n] must not OOM or panic.
+    let out = run_ferrite(
+        "tr",
+        &["[a*18446744073709551615]b", "[x*18446744073709551615]y"],
+        Some(b"abz\n"),
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "tr huge repeat failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"xyz\n");
+
+    let out = run_ferrite("tr", &["ab", "[x*600000000]"], Some(b"abc\n"), None);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"xxc\n");
+}
+
+#[test]
+fn review_batch1_nl_streaming_width_and_sections() {
+    // Finding #15: nl -w 500000000 on empty input must not allocate 500MB / OOM.
+    let out = run_ferrite("nl", &["-w", "500000000"], Some(b""), None);
+    assert!(
+        out.status.success(),
+        "nl -w 500000000 failed: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"");
+
+    // Finding #15: default header/footer styles are n (body t), and -p still recognizes
+    // section delimiters without resetting line numbers.
+    let input = b"body1\n\\:\\:\\:\nhead1\n\\:\\:\nbody2\n\\:\nfoot1\n\\:\\:\nbody3\n";
+    let out = run_ferrite("nl", &[], Some(input), None);
+    assert!(out.status.success());
+    assert_eq!(
+        out.stdout,
+        b"     1\tbody1\n\n       head1\n\n     1\tbody2\n\n       foot1\n\n     1\tbody3\n"
+    );
+
+    let out_p = run_ferrite("nl", &["-p"], Some(input), None);
+    assert!(out_p.status.success());
+    assert_eq!(
+        out_p.stdout,
+        b"     1\tbody1\n\n       head1\n\n     2\tbody2\n\n       foot1\n\n     3\tbody3\n"
+    );
+}
+
+#[test]
+fn review_batch1_proc_virtual_files_and_wc_control_width() {
+    // Finding #16: virtual zero-size regular files like /proc/cmdline.
+    let proc_path = Path::new("/proc/cmdline");
+    if let Ok(actual) = fs::read(proc_path)
+        && !actual.is_empty()
+    {
+        let out_wc = run_ferrite("wc", &["-c", "/proc/cmdline"], None, None);
+        assert!(out_wc.status.success());
+        let expected_wc = format!("{} /proc/cmdline\n", actual.len());
+        assert_eq!(String::from_utf8_lossy(&out_wc.stdout), expected_wc);
+
+        let want = actual.len().min(10);
+        let out_tail = run_ferrite(
+            "tail",
+            &["-c", &want.to_string(), "/proc/cmdline"],
+            None,
+            None,
+        );
+        assert!(out_tail.status.success());
+        assert_eq!(out_tail.stdout, &actual[actual.len() - want..]);
+
+        if actual.len() > 2 {
+            let out_head = run_ferrite("head", &["-c", "-2", "/proc/cmdline"], None, None);
+            assert!(out_head.status.success());
+            assert_eq!(out_head.stdout, &actual[..actual.len() - 2]);
+        }
+
+        let out_tac = run_ferrite("tac", &["/proc/cmdline"], None, None);
+        assert!(out_tac.status.success());
+        assert_eq!(out_tac.stdout.len(), actual.len());
+    }
+
+    // Finding #20a: wc -L resets line width on \x0b and \x0c.
+    let out_vt = run_ferrite("wc", &["-L"], Some(b"abcd\x0bxy\n"), None);
+    assert!(out_vt.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_vt.stdout).trim(), "4");
+
+    let out_ff = run_ferrite("wc", &["-L"], Some(b"abcd\x0cxy\n"), None);
+    assert!(out_ff.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_ff.stdout).trim(), "4");
+
+    let out_vt2 = run_ferrite("wc", &["-L"], Some(b"ab\x0bxyz12\n"), None);
+    assert!(out_vt2.status.success());
+    assert_eq!(String::from_utf8_lossy(&out_vt2.stdout).trim(), "5");
+}
+
+#[test]
+fn review_batch1_tail_missing_file_no_duplicate_header() {
+    // Finding #17: tail -f missing.txt f1 f2 must not duplicate header for f2 on append.
+    let tmp = TempDir::new("tail_hdr");
+    let missing = tmp.path("missing.txt");
+    let f1 = tmp.write("f1.txt", b"one\n");
+    let f2 = tmp.write("f2.txt", b"two\n");
+
+    let mut child = Command::new(bin())
+        .args([
+            "tail",
+            "-f",
+            "-s",
+            "0.05",
+            missing.to_str().unwrap(),
+            f1.to_str().unwrap(),
+            f2.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tail -f");
+
+    thread::sleep(Duration::from_millis(180));
+    {
+        let mut handle = fs::OpenOptions::new().append(true).open(&f2).unwrap();
+        handle.write_all(b"two-more\n").unwrap();
+    }
+    thread::sleep(Duration::from_millis(220));
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let hdr2 = format!("==> {} <==", f2.to_str().unwrap());
+    let count = text.matches(&hdr2).count();
+    assert_eq!(
+        count, 1,
+        "duplicate header for f2 in tail -f: count={count} stdout={text:?}"
+    );
+    assert!(
+        text.contains("two-more\n"),
+        "tail -f missed appended line: stdout={text:?}"
+    );
+}
+
+#[test]
+fn review_batch1_tac_long_line_and_multibyte_boundary() {
+    // Finding #19: tac on long line (2 MiB) and multi-byte separator crossing 64 KiB block boundary.
+    let tmp = TempDir::new("tac_long");
+    let mut big = vec![b'A'; 2 * 1024 * 1024];
+    big.extend_from_slice(b"\nsecond\n");
+    let p_big = tmp.write("big.txt", &big);
+    let start = Instant::now();
+    let out = run_ferrite("tac", &[p_big.to_str().unwrap()], None, None);
+    assert!(out.status.success());
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "tac took too long on 2 MiB line: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(out.stdout.len(), big.len());
+    assert!(out.stdout.starts_with(b"second\n"));
+    assert_eq!(
+        &out.stdout[7..big.len() - 1],
+        &vec![b'A'; 2 * 1024 * 1024][..]
+    );
+    assert_eq!(out.stdout[big.len() - 1], b'\n');
+
+    // Multi-byte separator split right across 64 KiB boundary.
+    let mut split_data = vec![b'x'; 65535];
+    split_data.extend_from_slice(b"SEP");
+    split_data.extend_from_slice(&vec![b'y'; 65535]);
+    split_data.extend_from_slice(b"SEPtail");
+    let p_split = tmp.write("split.txt", &split_data);
+    let out_after = run_ferrite("tac", &["-s", "SEP", p_split.to_str().unwrap()], None, None);
+    assert!(out_after.status.success());
+    let mut exp_after = Vec::new();
+    exp_after.extend_from_slice(b"tail");
+    exp_after.extend_from_slice(&vec![b'y'; 65535]);
+    exp_after.extend_from_slice(b"SEP");
+    exp_after.extend_from_slice(&vec![b'x'; 65535]);
+    exp_after.extend_from_slice(b"SEP");
+    assert_eq!(out_after.stdout, exp_after);
+
+    let out_before = run_ferrite(
+        "tac",
+        &["-b", "-s", "SEP", p_split.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert!(out_before.status.success());
+    let mut exp_before = Vec::new();
+    exp_before.extend_from_slice(b"SEPtail");
+    exp_before.extend_from_slice(b"SEP");
+    exp_before.extend_from_slice(&vec![b'y'; 65535]);
+    exp_before.extend_from_slice(&vec![b'x'; 65535]);
+    assert_eq!(out_before.stdout, exp_before);
+}

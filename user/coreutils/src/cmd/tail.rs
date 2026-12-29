@@ -236,7 +236,7 @@ fn tail_seekable(file: &mut File, mode: TailMode, delim: u8, flush: bool) -> fe_
     }
 }
 
-fn tail_stream(mut input: Input, mode: TailMode, delim: u8, flush: bool) -> fe_ulib::Result<()> {
+fn tail_stream(input: &mut Input, mode: TailMode, delim: u8, flush: bool) -> fe_ulib::Result<u64> {
     let emit = |bytes: &[u8]| -> fe_ulib::Result<()> {
         if flush {
             put_now(bytes)
@@ -245,10 +245,11 @@ fn tail_stream(mut input: Input, mode: TailMode, delim: u8, flush: bool) -> fe_u
             Ok(())
         }
     };
+    let mut total_read: u64 = 0;
     match mode {
         TailMode::LastLines(0) | TailMode::LastBytes(0) => {
-            blocks(&mut input, |_| {})?;
-            Ok(())
+            blocks(input, |chunk| total_read += chunk.len() as u64)?;
+            Ok(total_read)
         }
         TailMode::LastLines(n) => {
             let limit = usize::try_from(n).unwrap_or(usize::MAX);
@@ -260,6 +261,7 @@ fn tail_stream(mut input: Input, mode: TailMode, delim: u8, flush: bool) -> fe_u
                 if r == 0 {
                     break;
                 }
+                total_read += r as u64;
                 if queue.len() == limit {
                     queue.pop_front();
                 }
@@ -268,7 +270,7 @@ fn tail_stream(mut input: Input, mode: TailMode, delim: u8, flush: bool) -> fe_u
             for line in &queue {
                 emit(line)?;
             }
-            Ok(())
+            Ok(total_read)
         }
         TailMode::FromLine(n) => {
             let skip = n.saturating_sub(1);
@@ -279,8 +281,9 @@ fn tail_stream(mut input: Input, mode: TailMode, delim: u8, flush: bool) -> fe_u
                 buf.clear();
                 let r = reader.read_until(delim, &mut buf)?;
                 if r == 0 {
-                    return Ok(());
+                    return Ok(total_read);
                 }
+                total_read += r as u64;
                 skipped += 1;
             }
             loop {
@@ -289,14 +292,16 @@ fn tail_stream(mut input: Input, mode: TailMode, delim: u8, flush: bool) -> fe_u
                 if r == 0 {
                     break;
                 }
+                total_read += r as u64;
                 emit(&buf)?;
             }
-            Ok(())
+            Ok(total_read)
         }
         TailMode::LastBytes(n) => {
             let limit = usize::try_from(n).unwrap_or(usize::MAX);
             let mut ring: VecDeque<u8> = VecDeque::new();
-            blocks(&mut input, |chunk| {
+            blocks(input, |chunk| {
+                total_read += chunk.len() as u64;
                 if chunk.len() >= limit {
                     ring.clear();
                     ring.extend(&chunk[chunk.len() - limit..]);
@@ -315,7 +320,7 @@ fn tail_stream(mut input: Input, mode: TailMode, delim: u8, flush: bool) -> fe_u
             if !b.is_empty() {
                 emit(b)?;
             }
-            Ok(())
+            Ok(total_read)
         }
         TailMode::FromByte(n) => {
             let mut skip = n.saturating_sub(1);
@@ -325,6 +330,7 @@ fn tail_stream(mut input: Input, mode: TailMode, delim: u8, flush: bool) -> fe_u
                 if r == 0 {
                     break;
                 }
+                total_read += r as u64;
                 if skip >= r as u64 {
                     skip -= r as u64;
                 } else {
@@ -333,7 +339,7 @@ fn tail_stream(mut input: Input, mode: TailMode, delim: u8, flush: bool) -> fe_u
                     emit(&buf[start..r])?;
                 }
             }
-            Ok(())
+            Ok(total_read)
         }
     }
 }
@@ -595,7 +601,7 @@ pub fn tail(args: &[String]) -> i32 {
     let mut last_printed: Option<usize> = None;
     let mut follow_entries: Vec<FollowEntry> = Vec::new();
 
-    for (idx, path) in files.iter().enumerate() {
+    for path in &files {
         let mut input = match open(path) {
             Ok(i) => i,
             Err(e) => {
@@ -636,11 +642,17 @@ pub fn tail(args: &[String]) -> i32 {
             }
         }
         printed_any = true;
-        last_printed = Some(idx);
+        last_printed = None;
 
+        let file_meta = match &input {
+            Input::File(f) => f.metadata().ok(),
+            Input::Stdin => None,
+        };
         if let Input::File(ref mut f) = input
-            && let Ok(meta) = f.metadata()
+            && let Some(ref meta) = file_meta
             && meta.is_file()
+            && meta.len() > 0
+            && f.seek(SeekFrom::End(0)).is_ok()
         {
             match tail_seekable(f, mode, delim, flush) {
                 Ok(pos) => {
@@ -656,6 +668,7 @@ pub fn tail(args: &[String]) -> i32 {
                             ino: meta.ino(),
                             missing_reported: false,
                         });
+                        last_printed = Some(follow_entries.len() - 1);
                     }
                 }
                 Err(e) => {
@@ -664,20 +677,43 @@ pub fn tail(args: &[String]) -> i32 {
                 }
             }
         } else {
-            let is_stdin = matches!(input, Input::Stdin);
-            if let Err(e) = tail_stream(input, mode, delim, flush) {
-                warn!("tail", "error reading {}: {e}", quote(display_name(path)));
-                failed = true;
-            } else if follow_mode != FollowMode::None && is_stdin {
-                follow_entries.push(FollowEntry {
-                    path: path.clone(),
-                    is_stdin: true,
-                    file: None,
-                    pos: 0,
-                    dev: 0,
-                    ino: 0,
-                    missing_reported: false,
-                });
+            match tail_stream(&mut input, mode, delim, flush) {
+                Err(e) => {
+                    warn!("tail", "error reading {}: {e}", quote(display_name(path)));
+                    failed = true;
+                }
+                Ok(pos) => {
+                    if follow_mode != FollowMode::None {
+                        match input {
+                            Input::Stdin => {
+                                follow_entries.push(FollowEntry {
+                                    path: path.clone(),
+                                    is_stdin: true,
+                                    file: None,
+                                    pos: 0,
+                                    dev: 0,
+                                    ino: 0,
+                                    missing_reported: false,
+                                });
+                                last_printed = Some(follow_entries.len() - 1);
+                            }
+                            Input::File(owned) => {
+                                if let Some(ref meta) = file_meta {
+                                    follow_entries.push(FollowEntry {
+                                        path: path.clone(),
+                                        is_stdin: false,
+                                        file: Some(owned),
+                                        pos,
+                                        dev: meta.dev(),
+                                        ino: meta.ino(),
+                                        missing_reported: false,
+                                    });
+                                    last_printed = Some(follow_entries.len() - 1);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
