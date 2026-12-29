@@ -15,3 +15,4 @@ extern crate std;
 pub mod auth;
 pub mod config;
 pub mod hostkey;
+pub mod sftp;
