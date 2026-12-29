@@ -1,6 +1,6 @@
 //! `tar`: POSIX ustar and GNU archive creation, listing and safe extraction.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 
 use fe_ulib::abi::fs::FileType;
@@ -358,15 +358,33 @@ fn write_octal(field: &mut [u8], value: u64) -> bool {
         field[digits] = 0;
         true
     } else {
-        // GNU base-256 extension for sizes or timestamps exceeding octal range.
+        // GNU base-256 extension for values exceeding octal range.
+        if field.is_empty() {
+            return false;
+        }
+        let payload_len = field.len() - 1;
+        let bytes = value.to_be_bytes();
+        let n = bytes.len().min(payload_len);
+        if bytes[..bytes.len() - n].iter().any(|&b| b != 0) {
+            return false;
+        }
         field.fill(0);
         field[0] = 0x80;
-        let bytes = value.to_be_bytes();
-        let dst_start = field.len().saturating_sub(bytes.len());
-        let src_start = bytes.len().saturating_sub(field.len() - 1);
-        field[dst_start..].copy_from_slice(&bytes[src_start..]);
+        let dst_start = field.len() - n;
+        field[dst_start..].copy_from_slice(&bytes[bytes.len() - n..]);
         true
     }
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 fn write_str_field(field: &mut [u8], text: &str) {
@@ -395,9 +413,12 @@ fn parse_number_field(field: &[u8]) -> Option<u64> {
     }
     // Base-256 positive integer extension.
     if field[0] & 0x80 != 0 {
-        let mut acc: u64 = 0;
+        if field[0] & 0x40 != 0 {
+            return None;
+        }
+        let mut acc = u64::from(field[0] & 0x7f);
         for &b in &field[1..] {
-            acc = acc.checked_shl(8)?.checked_add(u64::from(b))?;
+            acc = acc.checked_mul(256)?.checked_add(u64::from(b))?;
         }
         return Some(acc);
     }
@@ -620,7 +641,7 @@ fn write_member(
         Some(pair) => pair,
         None => {
             write_gnu_long_header(out, b'L', &archive_name)?;
-            ("", &archive_name[..archive_name.len().min(100)])
+            ("", &archive_name[..floor_char_boundary(&archive_name, 100)])
         }
     };
 
@@ -880,6 +901,22 @@ impl ArchiveIn {
         }
         Ok(data)
     }
+
+    fn finish_and_verify(&mut self) -> Result<(), String> {
+        match self {
+            ArchiveIn::Plain(_) => Ok(()),
+            ArchiveIn::Gzip(r) => {
+                let mut scratch = vec![0u8; BLOCK];
+                loop {
+                    match r.read_chunk(&mut scratch) {
+                        Ok(0) => return Ok(()),
+                        Ok(_) => {}
+                        Err(e) => return Err(format!("{e}")),
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn open_archive_in(opts: &TarOpts) -> Result<ArchiveIn, String> {
@@ -923,7 +960,7 @@ struct PaxAttrs {
     gname: Option<String>,
 }
 
-fn parse_pax_records(data: &[u8], dst: &mut PaxAttrs) {
+fn parse_pax_records(data: &[u8], dst: &mut PaxAttrs) -> Result<(), String> {
     let mut pos = 0;
     while pos < data.len() {
         let Some(sp) = data[pos..].iter().position(|&b| b == b' ') else {
@@ -946,7 +983,12 @@ fn parse_pax_records(data: &[u8], dst: &mut PaxAttrs) {
             match key {
                 "path" => dst.path = Some(val.into()),
                 "linkpath" => dst.linkpath = Some(val.into()),
-                "size" => dst.size = val.parse().ok(),
+                "size" => {
+                    let parsed = val
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid PAX size value {}", quote(val)))?;
+                    dst.size = Some(parsed);
+                }
                 "mtime" => {
                     let secs_part = val.split('.').next().unwrap_or(val);
                     dst.mtime = secs_part.parse().ok();
@@ -960,6 +1002,7 @@ fn parse_pax_records(data: &[u8], dst: &mut PaxAttrs) {
         }
         pos += rec_len;
     }
+    Ok(())
 }
 
 /// Sanitize an archive member path for extraction.
@@ -987,35 +1030,129 @@ fn safe_extract_path(raw: &str, strip: usize) -> Result<Option<String>, &'static
     Ok(Some(kept.join("/")))
 }
 
-/// Ensure a symlink target stays within the extraction directory root.
-fn safe_symlink_target(rel_link: &str, target: &str) -> Result<(), &'static str> {
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Ensure a symlink target stays within the extraction directory root, resolving any
+/// existing symlink components on disk under `dest_root` with a hop limit.
+fn safe_symlink_target_in_root(
+    dest_root: Option<&str>,
+    rel_link: &str,
+    target: &str,
+) -> Result<(), &'static str> {
     if target.contains('\0') {
         return Err("symlink target contains NUL byte");
     }
     if target.starts_with('/') {
         return Err("absolute symlink target escapes destination");
     }
-    let mut depth: isize = 0;
+    let rel_link_parts: Vec<&str> = rel_link
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let mut cur: Vec<String> = Vec::new();
     if let Some(parent) = path::parent(rel_link) {
         for seg in parent.split('/') {
             if !seg.is_empty() && seg != "." {
-                depth += 1;
+                cur.push(String::from(seg));
             }
         }
     }
-    for seg in target.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err("symlink target escapes extraction directory");
-                }
+    let mut pending: VecDeque<String> = target.split('/').map(String::from).collect();
+    let mut hops = 0usize;
+
+    while let Some(seg) = pending.pop_front() {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if cur.pop().is_none() {
+                return Err("symlink target escapes extraction directory");
             }
-            _ => depth += 1,
+            continue;
+        }
+        cur.push(seg);
+        let is_self = cur.len() == rel_link_parts.len()
+            && cur
+                .iter()
+                .zip(rel_link_parts.iter())
+                .all(|(a, b)| a.as_str() == *b);
+        if is_self {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err("symlink target causes symlink loop");
+            }
+            cur.pop();
+            for s in target.split('/').rev() {
+                pending.push_front(String::from(s));
+            }
+            continue;
+        }
+        if let Some(root) = dest_root {
+            let mut disk = String::from(root);
+            for part in &cur {
+                disk = join(&disk, part);
+            }
+            match fs::symlink_metadata(&disk) {
+                Ok(m) if m.is_symlink() => {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err("symlink target causes symlink loop");
+                    }
+                    let link_dest = fs::read_link(&disk)
+                        .map_err(|_| "cannot inspect existing symlink target")?;
+                    if link_dest.contains('\0') {
+                        return Err("symlink target contains NUL byte");
+                    }
+                    if link_dest.starts_with('/') {
+                        return Err("symlink target escapes extraction directory");
+                    }
+                    cur.pop();
+                    for s in link_dest.split('/').rev() {
+                        pending.push_front(String::from(s));
+                    }
+                }
+                Ok(_) | Err(Errno::ENOENT | Errno::ENOTDIR) => {}
+                Err(Errno::ELOOP) => return Err("symlink target causes symlink loop"),
+                Err(_) => return Err("cannot inspect symlink target path"),
+            }
         }
     }
     Ok(())
+}
+
+/// Ensure a symlink target stays within the extraction directory root.
+#[cfg(test)]
+fn safe_symlink_target(rel_link: &str, target: &str) -> Result<(), &'static str> {
+    safe_symlink_target_in_root(None, rel_link, target)
+}
+
+/// Walk every component (parents and leaf) of a hardlink source under `dest_root`
+/// and refuse if any component is a symlink or if the leaf is a directory.
+fn validate_hardlink_source(dest_root: &str, safe_orig: &str) -> Result<String, String> {
+    let parts: Vec<&str> = safe_orig.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Err(String::from("empty hard link source path"));
+    }
+    let mut cur = String::from(dest_root);
+    for (idx, seg) in parts.iter().enumerate() {
+        cur = join(&cur, seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|e| format!("{}: {e}", quote(&cur)))?;
+        if meta.is_symlink() {
+            return Err(format!(
+                "refusing hard link through symlink {}",
+                quote(&cur)
+            ));
+        }
+        let is_leaf = idx + 1 == parts.len();
+        if is_leaf {
+            if meta.is_dir() {
+                return Err(format!("refusing hard link to directory {}", quote(&cur)));
+            }
+        } else if !meta.is_dir() {
+            return Err(format!("{} is not a directory", quote(&cur)));
+        }
+    }
+    Ok(cur)
 }
 
 /// Verify that no existing parent component under `dest_root` is a symbolic link
@@ -1090,6 +1227,10 @@ fn read_archive(opts: &TarOpts) -> i32 {
         if header.iter().all(|&b| b == 0) {
             zero_blocks += 1;
             if zero_blocks >= 2 {
+                if let Err(e) = input.finish_and_verify() {
+                    warn!("tar", "{e}");
+                    return 1;
+                }
                 break;
             }
             continue;
@@ -1140,7 +1281,10 @@ fn read_archive(opts: &TarOpts) -> i32 {
             match input.read_limited_vec(raw_size, 256 * 1024) {
                 Ok(data) => {
                     let mut attrs = pax_next.take().unwrap_or_default();
-                    parse_pax_records(&data, &mut attrs);
+                    if let Err(e) = parse_pax_records(&data, &mut attrs) {
+                        warn!("tar", "{e}");
+                        return 1;
+                    }
                     pax_next = Some(attrs);
                 }
                 Err(e) => {
@@ -1152,7 +1296,12 @@ fn read_archive(opts: &TarOpts) -> i32 {
         }
         if typeflag == b'g' {
             match input.read_limited_vec(raw_size, 256 * 1024) {
-                Ok(data) => parse_pax_records(&data, &mut pax_global),
+                Ok(data) => {
+                    if let Err(e) = parse_pax_records(&data, &mut pax_global) {
+                        warn!("tar", "{e}");
+                        return 1;
+                    }
+                }
                 Err(e) => {
                     warn!("tar", "{e}");
                     return 1;
@@ -1388,9 +1537,14 @@ fn read_archive(opts: &TarOpts) -> i32 {
         match typeflag {
             b'5' => {
                 match fs::create_dir(&target_path) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        deferred_dirs.push((target_path, mode, mtime_secs));
+                    }
                     Err(Errno::EEXIST)
-                        if fs::symlink_metadata(&target_path).is_ok_and(|m| m.is_dir()) => {}
+                        if fs::symlink_metadata(&target_path).is_ok_and(|m| m.is_dir()) =>
+                    {
+                        deferred_dirs.push((target_path, mode, mtime_secs));
+                    }
                     Err(e) => {
                         warn!(
                             "tar",
@@ -1400,7 +1554,6 @@ fn read_archive(opts: &TarOpts) -> i32 {
                         failed = true;
                     }
                 }
-                deferred_dirs.push((target_path, mode, mtime_secs));
                 if padded_data > 0
                     && let Err(e) = input.skip_bytes(padded_data)
                 {
@@ -1409,13 +1562,34 @@ fn read_archive(opts: &TarOpts) -> i32 {
                 }
             }
             b'0' | 0 => {
-                let mut oo = OpenOptions::new();
-                oo.write(true);
-                if opts.keep_old {
-                    oo.create_new(true);
-                } else {
-                    oo.create(true).truncate(true);
+                if !opts.keep_old
+                    && let Ok(existing) = fs::symlink_metadata(&target_path)
+                {
+                    if existing.is_dir() {
+                        warn!("tar", "{}: cannot overwrite directory", quote(&target_path));
+                        failed = true;
+                        if padded_data > 0
+                            && let Err(e) = input.skip_bytes(padded_data)
+                        {
+                            warn!("tar", "{e}");
+                            return 1;
+                        }
+                        continue;
+                    }
+                    if let Err(e) = fs::remove_file(&target_path) {
+                        warn!("tar", "{}: {e}", quote(&target_path));
+                        failed = true;
+                        if padded_data > 0
+                            && let Err(e) = input.skip_bytes(padded_data)
+                        {
+                            warn!("tar", "{e}");
+                            return 1;
+                        }
+                        continue;
+                    }
                 }
+                let mut oo = OpenOptions::new();
+                oo.write(true).create_new(true);
                 let file_mode = if opts.preserve_perms {
                     mode
                 } else {
@@ -1483,7 +1657,9 @@ fn read_archive(opts: &TarOpts) -> i32 {
                 }
             }
             b'2' => {
-                if let Err(reason) = safe_symlink_target(&rel, &entry_link) {
+                if let Err(reason) =
+                    safe_symlink_target_in_root(Some(&dest_root), &rel, &entry_link)
+                {
                     warn!(
                         "tar",
                         "refusing unsafe symlink {} -> {}: {reason}",
@@ -1509,16 +1685,25 @@ fn read_archive(opts: &TarOpts) -> i32 {
             }
             b'1' => {
                 match safe_extract_path(&entry_link, opts.strip_components) {
-                    Ok(Some(safe_orig)) => {
-                        let orig_path = join(&dest_root, &safe_orig);
-                        if !opts.keep_old {
-                            let _ = fs::remove_file(&target_path);
+                    Ok(Some(safe_orig)) => match validate_hardlink_source(&dest_root, &safe_orig) {
+                        Ok(orig_path) => {
+                            if !opts.keep_old {
+                                let _ = fs::remove_file(&target_path);
+                            }
+                            if let Err(e) = fs::hard_link(&orig_path, &target_path) {
+                                warn!("tar", "{}: {e}", quote(&target_path));
+                                failed = true;
+                            }
                         }
-                        if let Err(e) = fs::hard_link(&orig_path, &target_path) {
-                            warn!("tar", "{}: {e}", quote(&target_path));
+                        Err(reason) => {
+                            warn!(
+                                "tar",
+                                "refusing unsafe hard link target {}: {reason}",
+                                quote(&entry_link)
+                            );
                             failed = true;
                         }
-                    }
+                    },
                     Ok(None) => {}
                     Err(reason) => {
                         warn!(
@@ -1636,8 +1821,41 @@ mod tests {
         let rec1 = "22 path=long/name.txt\n";
         let rec2 = "16 size=1234567\n";
         let data = format!("{rec1}{rec2}");
-        parse_pax_records(data.as_bytes(), &mut attrs);
+        parse_pax_records(data.as_bytes(), &mut attrs).unwrap();
         assert_eq!(attrs.path.as_deref(), Some("long/name.txt"));
         assert_eq!(attrs.size, Some(1_234_567));
+
+        let mut bad_attrs = PaxAttrs::default();
+        let bad_rec = "36 size=999999999999999999999999999\n";
+        assert!(parse_pax_records(bad_rec.as_bytes(), &mut bad_attrs).is_err());
+    }
+
+    #[test]
+    fn write_octal_base256_eight_byte_field() {
+        let mut field = [0u8; 8];
+        assert!(write_octal(&mut field, 2_097_152));
+        assert_eq!(field[0], 0x80);
+        assert_eq!(parse_number_field(&field), Some(2_097_152));
+
+        // Value exceeding 7 payload bytes must return false without panicking.
+        let mut small = [0u8; 8];
+        assert!(!write_octal(&mut small, 1u64 << 56));
+    }
+
+    #[test]
+    fn parse_number_field_rejects_base256_overflow_and_negative() {
+        // 2^64 in a 12-byte base-256 field (0x80 followed by 0, 0, 1, and eight 0x00 bytes).
+        let overflow = [0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(parse_number_field(&overflow), None);
+
+        // Negative base-256 value (sign bit 0x40 set).
+        let negative = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(parse_number_field(&negative), None);
+
+        // u64::MAX in a 12-byte base-256 field is valid.
+        let max_valid = [
+            0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert_eq!(parse_number_field(&max_valid), Some(u64::MAX));
     }
 }

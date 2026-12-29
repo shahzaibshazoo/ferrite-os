@@ -1232,3 +1232,214 @@ fn find_newline_filename_newer_comma_and_quit() {
     assert!(q.status.success());
     assert_eq!(stdout_str(&q).lines().count(), 1);
 }
+
+#[test]
+fn tar_regression_hardlink_symlink_and_inode_escapes() {
+    let tmp = TempDir::new("tar_reg_escapes");
+    let victim = tmp.write("outside_victim.txt", b"untouched");
+
+    // 1a. Pre-existing directory symlink + hardlink escape
+    let d1 = tmp.mkdir("d1");
+    symlink(tmp.path(), d1.join("extdir")).unwrap();
+    let hl_dir_sym = build_raw_tar(&[
+        ("evil_hl", b'1', b"", "extdir/outside_victim.txt"),
+        ("evil_hl", b'0', b"pwned", ""),
+    ]);
+    tmp.write("hl_dir_sym.tar", &hl_dir_sym);
+    let r1 = run_cu(
+        "tar",
+        &["-xf", "hl_dir_sym.tar", "-C", "d1"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        !r1.status.success(),
+        "hardlink through pre-existing dir symlink must fail"
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+    // 1b. Hardlink targeting a symlink leaf must be refused
+    let d1b = tmp.mkdir("d1b");
+    let hl_leaf_sym = build_raw_tar(&[
+        ("real.txt", b'0', b"ok", ""),
+        ("sym", b'2', b"", "real.txt"),
+        ("hl_to_sym", b'1', b"", "sym"),
+    ]);
+    tmp.write("hl_leaf_sym.tar", &hl_leaf_sym);
+    let r1b = run_cu(
+        "tar",
+        &["-xf", "hl_leaf_sym.tar", "-C", "d1b"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!r1b.status.success(), "hardlink to symlink leaf must fail");
+    assert!(fs::symlink_metadata(d1b.join("hl_to_sym")).is_err());
+
+    // 2a. Chained symlink escape on disk (sub/up -> .., then sub/esc -> up/../outside_victim.txt)
+    let d2 = tmp.mkdir("d2");
+    let sym_chain = build_raw_tar(&[
+        ("sub", b'5', b"", ""),
+        ("sub/up", b'2', b"", ".."),
+        ("sub/esc", b'2', b"", "up/../outside_victim.txt"),
+    ]);
+    tmp.write("sym_chain.tar", &sym_chain);
+    let r2 = run_cu(
+        "tar",
+        &["-xf", "sym_chain.tar", "-C", "d2"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!r2.status.success(), "chained symlink escape must fail");
+    assert!(fs::symlink_metadata(d2.join("sub/esc")).is_err());
+
+    // 2b. Symlink loop must be rejected
+    let d2b = tmp.mkdir("d2b");
+    let sym_loop = build_raw_tar(&[("a", b'2', b"", "b"), ("b", b'2', b"", "a")]);
+    tmp.write("sym_loop.tar", &sym_loop);
+    let r2b = run_cu(
+        "tar",
+        &["-xf", "sym_loop.tar", "-C", "d2b"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!r2b.status.success(), "symlink loop must be rejected");
+    assert!(fs::symlink_metadata(d2b.join("b")).is_err());
+
+    // 2c. Regular file extraction must unlink existing hardlink rather than mutating inode in place
+    let d3 = tmp.mkdir("d3");
+    let external = tmp.write("shared_outside.txt", b"original_inode_data");
+    fs::hard_link(&external, d3.join("target.txt")).unwrap();
+    let overwrite_tar = build_raw_tar(&[("target.txt", b'0', b"new_extracted_data", "")]);
+    tmp.write("overwrite.tar", &overwrite_tar);
+    let r3 = run_cu(
+        "tar",
+        &["-xf", "overwrite.tar", "-C", "d3"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        r3.status.success(),
+        "overwrite extract failed: {}",
+        stderr_str(&r3)
+    );
+    assert_eq!(
+        fs::read(d3.join("target.txt")).unwrap(),
+        b"new_extracted_data"
+    );
+    assert_eq!(
+        fs::read(&external).unwrap(),
+        b"original_inode_data",
+        "existing hardlinked external inode must NOT be mutated in place"
+    );
+}
+
+#[test]
+fn tar_regression_utf8_long_name_pax_overflow_gzip_crc_and_dir_collision() {
+    let tmp = TempDir::new("tar_reg_misc");
+
+    // 4. Multibyte UTF-8 filename > 100 bytes where byte 100 falls mid-codepoint
+    // 35 x U+4E2D (3 bytes each) = 105 bytes; byte 100 is inside a 3-byte char.
+    let utf8_name = format!("{}.txt", "\u{4e2d}".repeat(35));
+    assert!(utf8_name.len() > 100);
+    assert!(!utf8_name.is_char_boundary(100));
+    tmp.write(&format!("utf8src/{utf8_name}"), b"utf8 payload");
+    let c_utf8 = run_cu(
+        "tar",
+        &["-cf", "utf8.tar", "-C", "utf8src", &utf8_name],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        c_utf8.status.success(),
+        "tar -cf panicked/failed on multibyte >100B filename: {}",
+        stderr_str(&c_utf8)
+    );
+    let dst_utf8 = tmp.mkdir("utf8dst");
+    let x_utf8 = run_cu(
+        "tar",
+        &["-xf", "utf8.tar", "-C", "utf8dst"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        x_utf8.status.success(),
+        "tar -xf utf8 failed: {}",
+        stderr_str(&x_utf8)
+    );
+    assert_eq!(
+        fs::read(dst_utf8.join(&utf8_name)).unwrap(),
+        b"utf8 payload"
+    );
+
+    // 6. PAX size overflow must be a fatal archive error, not silently fall back to ustar size
+    let pax_body = b"36 size=999999999999999999999999999\n";
+    let pax_tar = build_raw_tar(&[
+        ("PaxHeader/f", b'x', pax_body, ""),
+        ("f.txt", b'0', b"", ""),
+    ]);
+    tmp.write("pax_overflow.tar", &pax_tar);
+    tmp.mkdir("paxdst");
+    let r_pax = run_cu(
+        "tar",
+        &["-xf", "pax_overflow.tar", "-C", "paxdst"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        !r_pax.status.success(),
+        "PAX overflowing size must fail instead of falling back to ustar size"
+    );
+
+    // 8. tar -xzf on GNU-padded (10 KiB) archive with corrupted gzip CRC32 trailer must fail
+    let mut padded_tar = build_raw_tar(&[("hello.txt", b'0', b"hello world\n", "")]);
+    padded_tar.resize(10_240, 0);
+    let gz = run_cu("gzip", &["-c"], Some(tmp.path()), Some(&padded_tar));
+    assert!(gz.status.success());
+    let mut corrupt_tgz = gz.stdout;
+    let crc_idx = corrupt_tgz.len() - 8;
+    corrupt_tgz[crc_idx] ^= 0xff;
+    tmp.write("corrupt_padded.tar.gz", &corrupt_tgz);
+    tmp.mkdir("gzdst");
+    let r_gz = run_cu(
+        "tar",
+        &["-xzf", "corrupt_padded.tar.gz", "-C", "gzdst"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        !r_gz.status.success(),
+        "tar -xzf must detect corrupted gzip CRC32 on padded archives"
+    );
+
+    // 12. deferred_dirs must not chmod a non-directory file on directory collision
+    let dst_col = tmp.mkdir("coldst");
+    let collider = dst_col.join("collide");
+    fs::write(&collider, b"regular file").unwrap();
+    fs::set_permissions(&collider, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut dir_hdr = tar_header("collide/", b'5', 0, "");
+    dir_hdr[100..108].copy_from_slice(b"0000700\0");
+    dir_hdr[148..156].fill(b' ');
+    let sum: u32 = dir_hdr.iter().map(|&b| u32::from(b)).sum();
+    let chk = format!("{sum:06o}\0 ");
+    dir_hdr[148..156].copy_from_slice(chk.as_bytes());
+    let mut col_tar = Vec::new();
+    col_tar.extend_from_slice(&dir_hdr);
+    col_tar.resize(col_tar.len() + 1024, 0);
+    tmp.write("collide.tar", &col_tar);
+    let r_col = run_cu(
+        "tar",
+        &["-xpf", "collide.tar", "-C", "coldst"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!r_col.status.success());
+    let mode_after = fs::symlink_metadata(&collider)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(
+        mode_after, 0o644,
+        "regular file permissions must not be mutated by failed directory entry"
+    );
+}
