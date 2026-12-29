@@ -222,3 +222,16 @@ Hardware I/O on the 40-pin Raspberry Pi header is exposed through character devi
 Every header pin has at most one owner at a time, bound to an open `/dev/gpio` descriptor. Claiming an already-owned pin fails with `EBUSY`. Closing the descriptor automatically disables edge detection on its claimed pins, returns them to input mode, and releases ownership.
 
 System call `SET_SCHED` (`101`) allows processes running as `root` or in group `gpio` to place a thread into `SCHED_REALTIME` with a bounded CPU budget (`budget_us` in `100..=50_000`, `period_us` in `1_000..=1_000_000`, `budget_us * 100 <= period_us * 80`). When a realtime user thread consumes its budget within the current period, the scheduler demotes it to `SCHED_FAIR` until the next period starts so user code cannot starve the kernel or interactive sessions.
+
+## 11. Local AI engine, daemon, CLI and desktop assistant
+
+Local machine learning inference runs in pure Rust (`crates/fe-ai`, `#![no_std]` with `alloc`) with zero C or C++ code. On AArch64 targets, inner dot products use base ARMv8.0-A NEON (`vfmaq_f32` and `vaddvq_f32`) with no `aes`, `sha2`, `dotprod`, or `fp16` instructions so the same binary runs on both Cortex-A72 (Raspberry Pi 4) and Cortex-A53 (Raspberry Pi 3 Model B+).
+
+| Component | Path | Role |
+|---|---|---|
+| `fe-ai` | `crates/fe-ai` | `F32`/`F16`/`Q8_0`/`Q4_0` tensors, NEON + multi-thread matmul, GGUF v2/v3 parser, BPE tokenizer, Llama-family transformer with KV cache, sampling, chat templates, lightweight CNN image classifier |
+| `aid` | `user/aid` | Background daemon serving `/run/aid.sock` and `127.0.0.1:11434` (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`, `/v1/classify`) |
+| `ai` | `user/ai` | Command-line client (`ai status`, `ai models`, `ai inspect`, `ai ask`, `ai chat`, `ai classify`) supporting both `aid` and direct offline `--model` execution |
+| `assistant` | `user/assistant` | Desktop `fe-ui` chat and model-status assistant (`/usr/share/applications/assistant.conf`) |
+
+All network listeners in `aid` bind strictly to `127.0.0.1` (default port `11434`) and local Unix socket `/run/aid.sock`. Requests for missing models return HTTP 404 or 503 with an explicit error message rather than synthetic responses.

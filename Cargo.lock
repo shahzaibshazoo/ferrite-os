@@ -55,6 +55,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai"
+version = "0.1.0"
+dependencies = [
+ "fe-ai",
+ "fe-image",
+ "fe-ulib",
+]
+
+[[package]]
+name = "aid"
+version = "0.1.0"
+dependencies = [
+ "fe-ai",
+ "fe-ulib",
+]
+
+[[package]]
 name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -65,6 +82,20 @@ dependencies = [
  "cpufeatures",
  "password-hash",
  "zeroize",
+]
+
+[[package]]
+name = "assistant"
+version = "0.1.0"
+dependencies = [
+ "fe-abi",
+ "fe-ai",
+ "fe-display",
+ "fe-font",
+ "fe-gfx",
+ "fe-theme",
+ "fe-ui",
+ "fe-ulib",
 ]
 
 [[package]]
@@ -450,6 +481,14 @@ name = "fe-abi"
 version = "0.1.0"
 
 [[package]]
+name = "fe-ai"
+version = "0.1.0"
+dependencies = [
+ "fe-ulib",
+ "libm",
+]
+
+[[package]]
 name = "fe-bcm"
 version = "0.1.0"
 dependencies = [
@@ -535,6 +574,14 @@ version = "0.1.0"
 dependencies = [
  "fe-abi",
  "fe-hal",
+]
+
+[[package]]
+name = "fe-pins"
+version = "0.1.0"
+dependencies = [
+ "fe-abi",
+ "fe-ulib",
 ]
 
 [[package]]
@@ -995,6 +1042,29 @@ checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
 dependencies = [
  "base64ct",
  "ctutils",
+]
+
+[[package]]
+name = "pinctl"
+version = "0.1.0"
+dependencies = [
+ "fe-abi",
+ "fe-pins",
+ "fe-ulib",
+]
+
+[[package]]
+name = "pins"
+version = "0.1.0"
+dependencies = [
+ "fe-abi",
+ "fe-display",
+ "fe-font",
+ "fe-gfx",
+ "fe-pins",
+ "fe-theme",
+ "fe-ui",
+ "fe-ulib",
 ]
 
 [[package]]

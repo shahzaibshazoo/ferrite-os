@@ -1,0 +1,10 @@
+[package]
+name = "fe-ai"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Pure-Rust local AI inference engine (GGUF, Q4_0/Q8_0/F16/F32, NEON matmul, transformer, vision)"
+
+[dependencies]
+fe-ulib = { workspace = true }
+libm = "0.2"
