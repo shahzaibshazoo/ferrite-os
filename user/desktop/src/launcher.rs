@@ -37,8 +37,10 @@ pub struct LauncherItem {
     pub title: String,
     /// Secondary subtitle (category, settings section or file path).
     pub subtitle: String,
-    /// Command line executed on launch.
+    /// Command line executed on launch (or program path when `args` is `Some`).
     pub exec: String,
+    /// Pre-split argument vector for entries such as recent files whose paths may contain spaces or quotes.
+    pub args: Option<Vec<String>>,
     /// Icon name (`fe-theme` app icon for applications, line icon for others).
     pub icon: String,
     /// Category of entry.
@@ -50,12 +52,14 @@ pub struct LauncherItem {
 /// Action returned when the user interacts with the launcher overlay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LauncherAction {
-    /// Launch the selected command line.
+    /// Launch the selected command line or structured `(program, args)`.
     Launch {
         /// Display title of the launched item.
         title: String,
-        /// Command line to execute.
+        /// Command line to execute (or program path when `args` is `Some`).
         exec: String,
+        /// Optional pre-split argument vector passed directly without re-splitting.
+        args: Option<Vec<String>>,
     },
     /// User pressed Lock or Power in the launcher footer.
     Power(PowerAction),
@@ -222,6 +226,7 @@ impl Launcher {
         Some(LauncherAction::Launch {
             title: item.title,
             exec: item.exec,
+            args: item.args,
         })
     }
 
@@ -327,7 +332,7 @@ impl Launcher {
         let mut action: Option<LauncherAction> = None;
         let inner = panel_rect.inset(metrics.space_4);
         let layout = fe_ui::StackLayout::column(metrics.space_3);
-        let search_id = ui.make_id(("text_field", "Search applications"));
+        let search_id = ui.make_id(("text_field", "search"));
 
         ui.with_rect(inner, layout, |ui| {
             // Search input row
@@ -461,6 +466,7 @@ impl Launcher {
                         action = Some(LauncherAction::Launch {
                             title: item.title.clone(),
                             exec: item.exec.clone(),
+                            args: item.args.clone(),
                         });
                     }
                 }
@@ -551,6 +557,7 @@ impl Launcher {
                         action = Some(LauncherAction::Launch {
                             title: item.title.clone(),
                             exec: item.exec.clone(),
+                            args: item.args.clone(),
                         });
                     }
                 }
@@ -600,6 +607,7 @@ pub fn search_items(
                 title: app.name.clone(),
                 subtitle: app.category.clone(),
                 exec: app.exec.clone(),
+                args: None,
                 icon: app.icon.clone(),
                 kind: LauncherKind::Application,
                 score: 0,
@@ -641,6 +649,7 @@ pub fn search_items(
                 title: app.name.clone(),
                 subtitle: app.category.clone(),
                 exec: app.exec.clone(),
+                args: None,
                 icon: app.icon.clone(),
                 kind: LauncherKind::Application,
                 score,
@@ -665,6 +674,7 @@ pub fn search_items(
                 title: page.title.clone(),
                 subtitle: String::from("Settings"),
                 exec: page.exec.clone(),
+                args: None,
                 icon: String::from("settings"),
                 kind: LauncherKind::Settings,
                 score,
@@ -675,16 +685,12 @@ pub fn search_items(
     for recent in registry.recent_files() {
         if let Some(m) = fuzzy_match(trimmed, &recent.name) {
             let (prog, args) = handlers.resolve(&recent.path);
-            let mut exec = prog;
-            for arg in args {
-                exec.push(' ');
-                exec.push_str(&arg);
-            }
             items.push(LauncherItem {
                 id: format!("file:{}", recent.path),
                 title: recent.name.clone(),
                 subtitle: recent.path.clone(),
-                exec,
+                exec: prog,
+                args: Some(args),
                 icon: fe_theme::icon_for_file(&recent.name, false).to_string(),
                 kind: LauncherKind::RecentFile,
                 score: m.score.saturating_add(20),

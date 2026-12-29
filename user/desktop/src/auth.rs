@@ -740,18 +740,40 @@ impl AuthScreen {
 
         if trigger_submit {
             action = self.submit(backend, now);
+            let pw_id = ui.make_id(("text_field", "Password"));
+            ui.state_mut().remove(pw_id);
+            self.scrub_widget_state = false;
         }
 
-        // Bottom strip: network status + greeter power buttons.
+        // Bottom strip: network status (in a high-contrast surface pill) + greeter power buttons.
         let footer_rect = RectF::new(
             screen_rect.x + metrics.space_4,
             screen_rect.y + screen_rect.h - 44.0,
             (screen_rect.w - metrics.space_8).max(200.0),
             36.0,
         );
+        let net_label = format!("Network: {}", snapshot.network.summary());
         ui.with_rect(footer_rect, StackLayout::row(metrics.space_3), |ui| {
-            let net_label = format!("Network: {}", snapshot.network.summary());
-            ui.label_styled(&net_label, LabelStyle::Caption);
+            let pill_w = (net_label.len() as f32 * 7.2 + 24.0).clamp(140.0, 340.0);
+            let pill_rect = ui.allocate(Size::new(pill_w, 28.0));
+            {
+                let mut p = ui.painter();
+                p.fill_round_rect(pill_rect, metrics.radius_control, colors.surface2);
+                p.stroke_round_rect(pill_rect, metrics.radius_control, metrics.line, colors.line);
+                let mut style = fonts.caption;
+                style.color = colors.text.premultiplied();
+                p.text_layout(
+                    Point::new(pill_rect.x + 10.0, pill_rect.y + 6.0),
+                    &net_label,
+                    style,
+                    &crate::config::layout_opts(
+                        Some((pill_rect.w - 20.0).max(40.0)),
+                        Ellipsis::End,
+                        Align::Left,
+                        Wrap::None,
+                    ),
+                );
+            }
             if self.mode == AuthScreenMode::Greeter {
                 if ui.button_styled("Restart", ButtonStyle::Normal).clicked {
                     action = Some(AuthScreenAction::Power(PowerAction::Reboot));
@@ -970,12 +992,21 @@ impl FirstBootWizard {
         backend: &mut dyn AuthBackend,
         root_dir: &str,
     ) -> Result<FirstBootComplete, String> {
-        // Re-validate critical inputs before committing.
+        // Re-validate all critical inputs before committing.
+        if TimeZone::find(&self.timezone).is_none() {
+            return Err(String::from("Invalid time zone."));
+        }
         if !is_valid_hostname(&self.hostname) {
             return Err(String::from("Invalid computer name."));
         }
+        if !self.full_name.is_empty() && !valid_full_name(&self.full_name) {
+            return Err(String::from("Full name contains invalid characters."));
+        }
         if !valid_name(&self.username) {
             return Err(String::from("Invalid user name."));
+        }
+        if let Err(e) = check_new_password(self.password.as_bytes()) {
+            return Err(format!("Password is not valid: {e}"));
         }
         if !constant_time_bytes_eq(self.password.as_bytes(), self.confirm_password.as_bytes()) {
             return Err(String::from("Passwords do not match."));
@@ -1000,11 +1031,21 @@ impl FirstBootWizard {
             accent: self.accent,
             ..AppearanceConfig::default()
         };
+        let config_dir =
+            crate::config::join_under_root(root_dir, &format!("{}/.config", user.home));
         let home_conf = crate::config::join_under_root(
             root_dir,
             &format!("{}/.config/appearance.conf", user.home),
         );
         let _ = appearance.save_file(&home_conf);
+        // Transfer ownership from root to the newly created user (tolerate EPERM in unprivileged host tests).
+        for target in [&config_dir, &home_conf] {
+            if let Err(e) = fe_ulib::fs::chown(target, Some(user.uid), Some(user.gid))
+                && e != fe_ulib::Errno::EPERM
+            {
+                let _ = e;
+            }
+        }
 
         Ok(FirstBootComplete {
             user,
@@ -1223,6 +1264,7 @@ impl FirstBootWizard {
                 ui.label_styled(err, LabelStyle::Danger);
             }
 
+            let prev_step = self.step;
             ui.separator();
             ui.row(|ui| {
                 if self.step.prev().is_some() && ui.button("Back").clicked {
@@ -1239,6 +1281,14 @@ impl FirstBootWizard {
                     self.validate_and_advance();
                 }
             });
+            if (prev_step == FirstBootStep::Account && self.step != FirstBootStep::Account)
+                || completed.is_some()
+            {
+                let pw_id = ui.make_id(("text_field", "New password"));
+                let cf_id = ui.make_id(("text_field", "Confirm password"));
+                ui.state_mut().remove(pw_id);
+                ui.state_mut().remove(cf_id);
+            }
         });
 
         completed

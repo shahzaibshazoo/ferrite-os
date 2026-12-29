@@ -20,7 +20,7 @@ One program with several roles, started as "desktop greeter" by init and "deskto
 `user/desktop` is implemented as a `#![no_std]` and `#![forbid(unsafe_code)]` Rust library (`src/lib.rs`) paired with two binaries: `desktop` (`src/main.rs`) for `greeter`, `session`, `lock` and `open` roles, and `open` (`src/bin/open.rs`) for direct file launching.
 
 Modules under `user/desktop/src/`:
-- `config.rs`: parses and serializes `~/.config/appearance.conf` and `/etc/ferrite/system.conf`, clamps interface scale to `1.0..=2.0`, supports configurable bottom or top panel edge, and provides `AppearanceWatcher` to detect on-disk config edits and sync with `fe-theme` and `fe-display`.
+- `config.rs`: parses and serializes `~/.config/appearance.conf` and `/etc/ferrite.conf`, clamps interface scale to `1.0..=2.0`, supports configurable bottom or top panel edge, and provides `AppearanceWatcher` to detect on-disk config edits and sync with `fe-theme` and `fe-display`.
 - `apps.rs`: loads `/usr/share/applications/*.conf` and `~/.local/share/applications/*.conf` (with built-in fallback), tracks settings pages and recent files, and parses `handlers.conf` for file-type resolution.
 - `ipc.rs`: implements the `init` control socket text protocol (`reboot` and `poweroff`), probes network status and CPU/thermal metrics through `fe-ulib::sys` and `fe-ulib::net`, and launches applications with quoted argument parsing.
 - `wallpaper.rs`: renders theme-reactive computed `fe-theme` wallpapers, `solid:#RRGGBB`, `gradient:#RRGGBB,#RRGGBB`, and PNG/JPEG/QOI/BMP/GIF/PNM image files with aspect-fill cover scaling (`scale_cover`), memory caching, QOI disk caching under `~/.cache`, and a desktop right-click context menu.
@@ -41,5 +41,5 @@ Verified on branch `t32-desktop`:
 - `cargo fmt --check -p desktop`: passed
 - `cargo clippy -p desktop --tests -- -D warnings`: passed
 - `cargo clippy -p desktop --target aarch64-unknown-none -- -D warnings`: passed
-- `cargo test -p desktop`: 30 passed, 0 failed, 0 ignored (unit, headless `fe-ui::testing::TestApp` at 1280x720, 1920x1080 and 1024x600 in Core Light and Core Dark, real temp `fe-users::Database`, real `LocalListener` mock `init` socket, and live `fe-display::Listener` mock compositor tests)
+- `cargo test -p desktop`: 37 passed, 0 failed, 0 ignored (unit, headless `fe-ui::testing::TestApp` at 1280x720, 1920x1080 and 1024x600 in Core Light and Core Dark, real temp `fe-users::Database`, real `LocalListener` mock `init` socket, and live `fe-display::Listener` mock compositor tests)
 - `cargo build -p desktop --release --target aarch64-unknown-none`: passed

@@ -306,6 +306,25 @@ pub trait CommandLauncher {
     /// Launches `exec_line` (command plus space-separated arguments).
     fn launch(&mut self, exec_line: &str) -> Result<u32, String>;
 
+    /// Launches `program` with pre-split `args` directly without string re-parsing.
+    fn launch_argv(&mut self, program: &str, args: &[String]) -> Result<u32, String> {
+        if program.is_empty() || program.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(String::from("empty or invalid program"));
+        }
+        if args
+            .iter()
+            .any(|a| a.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err(String::from("invalid control character in argument"));
+        }
+        let mut line = String::from(program);
+        for arg in args {
+            line.push(' ');
+            line.push_str(arg);
+        }
+        self.launch(&line)
+    }
+
     /// Reaps any terminated child processes without blocking.
     fn reap(&mut self) {}
 }
@@ -319,7 +338,20 @@ impl CommandLauncher for ProcessLauncher {
         let Some((program, args)) = split_exec_line(exec_line) else {
             return Err(String::from("empty or invalid command"));
         };
-        let mut cmd = Command::new(&program);
+        self.launch_argv(&program, &args)
+    }
+
+    fn launch_argv(&mut self, program: &str, args: &[String]) -> Result<u32, String> {
+        if program.is_empty() || program.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(String::from("empty or invalid program"));
+        }
+        if args
+            .iter()
+            .any(|a| a.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err(String::from("invalid control character in argument"));
+        }
+        let mut cmd = Command::new(program);
         cmd.args(args.iter().map(String::as_str));
         let child = cmd
             .spawn()
@@ -335,8 +367,10 @@ impl CommandLauncher for ProcessLauncher {
 /// Recording launcher for headless and unit tests.
 #[derive(Clone, Debug, Default)]
 pub struct MockLauncher {
-    /// Every command line requested through [`CommandLauncher::launch`].
+    /// Every command line requested through [`CommandLauncher::launch`] or [`CommandLauncher::launch_argv`].
     pub launched: Vec<String>,
+    /// Exact structured `(program, args)` invocations recorded without re-splitting.
+    pub launched_argv: Vec<(String, Vec<String>)>,
     next_pid: u32,
 }
 
@@ -345,6 +379,7 @@ impl MockLauncher {
     pub fn new() -> MockLauncher {
         MockLauncher {
             launched: Vec::new(),
+            launched_argv: Vec::new(),
             next_pid: 100,
         }
     }
@@ -352,17 +387,40 @@ impl MockLauncher {
 
 impl CommandLauncher for MockLauncher {
     fn launch(&mut self, exec_line: &str) -> Result<u32, String> {
-        if split_exec_line(exec_line).is_none() {
+        let Some((program, args)) = split_exec_line(exec_line) else {
             return Err(String::from("invalid command"));
-        }
+        };
         self.launched.push(exec_line.to_string());
+        self.launched_argv.push((program, args));
+        self.next_pid = self.next_pid.saturating_add(1);
+        Ok(self.next_pid)
+    }
+
+    fn launch_argv(&mut self, program: &str, args: &[String]) -> Result<u32, String> {
+        if program.is_empty() || program.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(String::from("invalid program"));
+        }
+        if args
+            .iter()
+            .any(|a| a.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err(String::from("invalid control character in argument"));
+        }
+        let mut summary = program.to_string();
+        for a in args {
+            summary.push(' ');
+            summary.push_str(a);
+        }
+        self.launched.push(summary);
+        self.launched_argv
+            .push((program.to_string(), args.to_vec()));
         self.next_pid = self.next_pid.saturating_add(1);
         Ok(self.next_pid)
     }
 }
 
-/// Splits an application `exec` command line into `(program, args)` while rejecting control chars
-/// and shell metacharacters. Supports simple single and double quoting.
+/// Splits an application `exec` command line into `(program, args)` while rejecting ASCII control
+/// bytes (`< 0x20` or `0x7f`). Supports single and double quoting without shell expansion.
 pub fn split_exec_line(line: &str) -> Option<(String, Vec<String>)> {
     if line.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;

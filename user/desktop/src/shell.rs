@@ -439,6 +439,106 @@ impl DesktopShell {
         }
     }
 
+    fn launch_item(&mut self, exec: &str, args: Option<&[String]>) {
+        match args {
+            Some(argv) => match self.cmd_launcher.launch_argv(exec, argv) {
+                Ok(_) => {
+                    self.last_error = None;
+                    let mut summary = exec.to_string();
+                    for a in argv {
+                        summary.push(' ');
+                        summary.push_str(a);
+                    }
+                    self.outbound
+                        .push(DesktopOutbound::Launched { exec: summary });
+                }
+                Err(msg) => {
+                    self.last_error = Some(msg);
+                }
+            },
+            None => self.launch_exec(exec),
+        }
+    }
+
+    /// True when the live multi-window runtime should display a `WindowKind::Overlay` window.
+    pub fn needs_overlay_window(&self) -> bool {
+        self.mode == DesktopMode::Session
+            && (self.launcher.is_open()
+                || self.bar.has_active_overlay()
+                || self.watcher.config().night_light)
+    }
+
+    /// True when the live multi-window runtime should display a `WindowKind::Notification` window.
+    pub fn needs_notification_window(&self) -> bool {
+        self.mode == DesktopMode::Session
+            && (!self.notifications.active().is_empty() || self.notifications.is_panel_open())
+    }
+
+    fn apply_bar_actions(&mut self, bar_actions: Vec<BarAction>) {
+        for act in bar_actions {
+            match act {
+                BarAction::ToggleLauncher => {
+                    self.notifications.set_panel_open(false);
+                    self.launcher.toggle();
+                }
+                BarAction::ActivateWindow(h) => {
+                    self.outbound.push(DesktopOutbound::ActivateWindow(h));
+                }
+                BarAction::MinimiseWindow(h) => {
+                    self.outbound.push(DesktopOutbound::MinimiseWindow(h));
+                }
+                BarAction::CloseWindow(h) => {
+                    self.outbound.push(DesktopOutbound::CloseWindow(h));
+                }
+                BarAction::LaunchApp(exec) => self.launch_exec(&exec),
+                BarAction::PinApp(id) => {
+                    if self.bar.pin_app(&id) {
+                        let pinned = self.bar.pinned_apps().to_vec();
+                        self.mutate_appearance(|c| c.pinned_apps = pinned);
+                    }
+                }
+                BarAction::UnpinApp(id) => {
+                    if self.bar.unpin_app(&id) {
+                        let pinned = self.bar.pinned_apps().to_vec();
+                        self.mutate_appearance(|c| c.pinned_apps = pinned);
+                    }
+                }
+                BarAction::ToggleNotifications => {
+                    self.launcher.close();
+                    self.notifications.toggle_panel();
+                }
+                BarAction::SetTheme(tid) => self.mutate_appearance(|c| c.theme = tid),
+                BarAction::SetAccent(acc) => self.mutate_appearance(|c| c.accent = acc),
+                BarAction::SetDoNotDisturb(on) => {
+                    self.mutate_appearance(|c| c.do_not_disturb = on);
+                }
+                BarAction::SetNightLight(on) => self.mutate_appearance(|c| c.night_light = on),
+                BarAction::Power(pa) => self.handle_power_action(pa),
+            }
+        }
+    }
+
+    fn apply_notification_actions(&mut self, notif_actions: Vec<NotificationAction>) {
+        for na in notif_actions {
+            match na {
+                NotificationAction::Activated { app_id, .. } => {
+                    if let Some(win) = self
+                        .bar
+                        .windows()
+                        .iter()
+                        .find(|w| w.app_id == app_id)
+                        .map(|w| w.window)
+                    {
+                        self.outbound.push(DesktopOutbound::ActivateWindow(win));
+                    }
+                }
+                NotificationAction::Closed(id) => {
+                    self.outbound.push(DesktopOutbound::CloseNotification(id));
+                }
+            }
+        }
+    }
+
     fn handle_power_action(&mut self, action: PowerAction) {
         match action {
             PowerAction::Lock => self.lock(),
@@ -509,13 +609,18 @@ impl DesktopShell {
         }
     }
 
-    /// Renders the complete desktop layer stack into `ui` (used both by the headless `TestApp`
-    /// harness and as the unified frame renderer).
+    /// Ticks periodic timers and renders the complete desktop layer stack into `ui`
+    /// (used by the headless `TestApp` harness).
     pub fn render_composite(&mut self, ui: &mut Ui<'_>) {
         let elapsed = ui.input().elapsed;
         let dt = ui.input().dt;
         self.tick(elapsed, dt);
+        self.render_composite_no_tick(ui);
+    }
 
+    /// Renders the complete desktop layer stack into `ui` without invoking `tick`
+    /// (used when the caller already ticked this frame, such as `DesktopRuntime`).
+    pub fn render_composite_no_tick(&mut self, ui: &mut Ui<'_>) {
         let screen = RectF::new(0.0, 0.0, ui.window_size().w, ui.window_size().h);
 
         // Background layer: wallpaper always covers the full screen.
@@ -558,53 +663,7 @@ impl DesktopShell {
                     self.launcher.is_open(),
                     &user_name,
                 );
-                for act in bar_actions {
-                    match act {
-                        BarAction::ToggleLauncher => {
-                            self.notifications.set_panel_open(false);
-                            self.launcher.toggle();
-                        }
-                        BarAction::ActivateWindow(h) => {
-                            self.outbound.push(DesktopOutbound::ActivateWindow(h));
-                        }
-                        BarAction::MinimiseWindow(h) => {
-                            self.outbound.push(DesktopOutbound::MinimiseWindow(h));
-                        }
-                        BarAction::CloseWindow(h) => {
-                            self.outbound.push(DesktopOutbound::CloseWindow(h));
-                        }
-                        BarAction::LaunchApp(exec) => self.launch_exec(&exec),
-                        BarAction::PinApp(id) => {
-                            if self.bar.pin_app(&id) {
-                                let pinned = self.bar.pinned_apps().to_vec();
-                                self.mutate_appearance(|c| c.pinned_apps = pinned);
-                            }
-                        }
-                        BarAction::UnpinApp(id) => {
-                            if self.bar.unpin_app(&id) {
-                                let pinned = self.bar.pinned_apps().to_vec();
-                                self.mutate_appearance(|c| c.pinned_apps = pinned);
-                            }
-                        }
-                        BarAction::ToggleNotifications => {
-                            self.launcher.close();
-                            self.notifications.toggle_panel();
-                        }
-                        BarAction::SetTheme(tid) => {
-                            self.mutate_appearance(|c| c.theme = tid);
-                        }
-                        BarAction::SetAccent(acc) => {
-                            self.mutate_appearance(|c| c.accent = acc);
-                        }
-                        BarAction::SetDoNotDisturb(on) => {
-                            self.mutate_appearance(|c| c.do_not_disturb = on);
-                        }
-                        BarAction::SetNightLight(on) => {
-                            self.mutate_appearance(|c| c.night_light = on);
-                        }
-                        BarAction::Power(pa) => self.handle_power_action(pa),
-                    }
-                }
+                self.apply_bar_actions(bar_actions);
 
                 // Notification layer: toasts + optional drawer panel.
                 let mut notif_actions = self.notifications.show_toasts(ui, work_area);
@@ -620,24 +679,7 @@ impl DesktopShell {
                         self.snapshot.unix_secs,
                     ));
                 }
-                for na in notif_actions {
-                    match na {
-                        NotificationAction::Activated { app_id, .. } => {
-                            if let Some(win) = self
-                                .bar
-                                .windows()
-                                .iter()
-                                .find(|w| w.app_id == app_id)
-                                .map(|w| w.window)
-                            {
-                                self.outbound.push(DesktopOutbound::ActivateWindow(win));
-                            }
-                        }
-                        NotificationAction::Closed(id) => {
-                            self.outbound.push(DesktopOutbound::CloseNotification(id));
-                        }
-                    }
-                }
+                self.apply_notification_actions(notif_actions);
 
                 // Overlay layer: application launcher.
                 if let Some(la) = self
@@ -645,7 +687,9 @@ impl DesktopShell {
                     .show(ui, work_area, &self.registry, &self.handlers)
                 {
                     match la {
-                        LauncherAction::Launch { exec, .. } => self.launch_exec(&exec),
+                        LauncherAction::Launch { exec, args, .. } => {
+                            self.launch_item(&exec, args.as_deref());
+                        }
                         LauncherAction::Power(PowerAction::PowerOff) => {
                             self.bar.set_power_dialog_open(true);
                         }
@@ -730,19 +774,14 @@ impl DesktopShell {
         }
     }
 
-    /// Renders only the panel bar layer (for dedicated `WindowKind::Bar` window).
+    /// Renders only the 44 px panel strip (for dedicated `WindowKind::Bar` window).
     pub fn render_bar_layer(&mut self, ui: &mut Ui<'_>) {
         if self.mode != DesktopMode::Session {
             return;
         }
         let rect = RectF::new(0.0, 0.0, ui.window_size().w, ui.window_size().h);
         let appearance_clone = self.watcher.config().clone();
-        let user_name = self
-            .active_user
-            .as_ref()
-            .map_or("", |u| u.name.as_str())
-            .to_string();
-        let bar_actions = self.bar.show(
+        let bar_actions = self.bar.show_strip(
             ui,
             rect,
             &self.registry,
@@ -751,49 +790,79 @@ impl DesktopShell {
             &self.timezone,
             self.notifications.unread_count(),
             self.launcher.is_open(),
+        );
+        self.apply_bar_actions(bar_actions);
+    }
+
+    /// Renders interactive overlays above application windows (launcher, bar popovers, power dialog,
+    /// and night-light tint) for the dedicated `WindowKind::Overlay` window.
+    pub fn render_overlay_layer(&mut self, ui: &mut Ui<'_>) {
+        if self.mode != DesktopMode::Session {
+            return;
+        }
+        let screen = RectF::new(0.0, 0.0, ui.window_size().w, ui.window_size().h);
+        let work_area = self.bar.work_area(screen);
+        let appearance_clone = self.watcher.config().clone();
+        let user_name = self
+            .active_user
+            .as_ref()
+            .map_or("", |u| u.name.as_str())
+            .to_string();
+
+        let bar_actions = self.bar.show_overlays(
+            ui,
+            screen,
+            &self.snapshot,
+            &appearance_clone,
+            &self.timezone,
             &user_name,
         );
-        for act in bar_actions {
-            match act {
-                BarAction::ToggleLauncher => {
-                    self.notifications.set_panel_open(false);
-                    self.launcher.toggle();
+        self.apply_bar_actions(bar_actions);
+
+        if let Some(la) = self
+            .launcher
+            .show(ui, work_area, &self.registry, &self.handlers)
+        {
+            match la {
+                LauncherAction::Launch { exec, args, .. } => {
+                    self.launch_item(&exec, args.as_deref());
                 }
-                BarAction::ActivateWindow(h) => {
-                    self.outbound.push(DesktopOutbound::ActivateWindow(h));
+                LauncherAction::Power(PowerAction::PowerOff) => {
+                    self.bar.set_power_dialog_open(true);
                 }
-                BarAction::MinimiseWindow(h) => {
-                    self.outbound.push(DesktopOutbound::MinimiseWindow(h));
-                }
-                BarAction::CloseWindow(h) => {
-                    self.outbound.push(DesktopOutbound::CloseWindow(h));
-                }
-                BarAction::LaunchApp(exec) => self.launch_exec(&exec),
-                BarAction::PinApp(id) => {
-                    if self.bar.pin_app(&id) {
-                        let pinned = self.bar.pinned_apps().to_vec();
-                        self.mutate_appearance(|c| c.pinned_apps = pinned);
-                    }
-                }
-                BarAction::UnpinApp(id) => {
-                    if self.bar.unpin_app(&id) {
-                        let pinned = self.bar.pinned_apps().to_vec();
-                        self.mutate_appearance(|c| c.pinned_apps = pinned);
-                    }
-                }
-                BarAction::ToggleNotifications => {
-                    self.launcher.close();
-                    self.notifications.toggle_panel();
-                }
-                BarAction::SetTheme(tid) => self.mutate_appearance(|c| c.theme = tid),
-                BarAction::SetAccent(acc) => self.mutate_appearance(|c| c.accent = acc),
-                BarAction::SetDoNotDisturb(on) => {
-                    self.mutate_appearance(|c| c.do_not_disturb = on);
-                }
-                BarAction::SetNightLight(on) => self.mutate_appearance(|c| c.night_light = on),
-                BarAction::Power(pa) => self.handle_power_action(pa),
+                LauncherAction::Power(pa) => self.handle_power_action(pa),
+                LauncherAction::Closed => {}
             }
         }
+
+        if self.watcher.config().night_light {
+            let mut p = ui.painter();
+            p.fill_rect(screen, Color::rgba(255, 168, 76, 16));
+        }
+    }
+
+    /// Renders notification toasts and the notification center drawer for the dedicated
+    /// `WindowKind::Notification` window.
+    pub fn render_notification_layer(&mut self, ui: &mut Ui<'_>) {
+        if self.mode != DesktopMode::Session {
+            return;
+        }
+        let screen = RectF::new(0.0, 0.0, ui.window_size().w, ui.window_size().h);
+        let work_area = self.bar.work_area(screen);
+        let mut notif_actions = self.notifications.show_toasts(ui, work_area);
+        if self.notifications.is_panel_open() {
+            let pw = 340.0f32.min((work_area.w - 16.0).max(240.0));
+            let ph = 380.0f32.min((work_area.h - 16.0).max(200.0));
+            let px = (work_area.x + work_area.w - pw - 8.0).max(work_area.x + 8.0);
+            let py = (work_area.y + work_area.h - ph - 8.0).max(work_area.y + 8.0);
+            let panel_rect = RectF::new(px, py, pw, ph);
+            notif_actions.extend(self.notifications.show_panel(
+                ui,
+                panel_rect,
+                self.snapshot.unix_secs,
+            ));
+        }
+        self.apply_notification_actions(notif_actions);
     }
 }
 

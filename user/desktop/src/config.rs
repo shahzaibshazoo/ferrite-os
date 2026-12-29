@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use fe_display::{Appearance, ScreenEdge};
 use fe_theme::{Accent, DEFAULT_FONT_SIZE, Theme, ThemeId, Wallpaper};
 use fe_ui::ThemeContext;
+use fe_ulib::io::Read;
 use fe_ulib::{Errno, fs, path};
 use fe_util::config::Config;
 
@@ -232,7 +233,10 @@ impl AppearanceConfig {
             self.scale = s.clamp(1.0, 2.0);
         }
         self.reduce_motion = appearance.reduce_motion;
-        if !appearance.wallpaper.is_empty() {
+        if !appearance.wallpaper.is_empty()
+            && appearance.wallpaper.len() <= fe_display::MAX_PATH
+            && !appearance.wallpaper.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
             self.wallpaper = appearance.wallpaper.clone();
         }
         if appearance.font_size != 0 && (10..=28).contains(&appearance.font_size) {
@@ -439,18 +443,26 @@ impl SystemConfig {
         {
             fs::create_dir_all(parent)?;
         }
+        for val in [&self.hostname, &self.timezone, &self.keyboard, &self.theme] {
+            if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(Errno::EINVAL);
+            }
+        }
         let mut cfg = match read_bounded_text(&file, MAX_CONFIG_BYTES) {
             Ok(existing) => Config::parse(&existing),
-            Err(_) => Config::new(),
+            Err(_) => Config::parse("# Ferrite OS system settings\n"),
         };
-        let _ = cfg.set("hostname", &self.hostname);
-        let _ = cfg.set("timezone", &self.timezone);
-        let _ = cfg.set("keyboard", &self.keyboard);
-        let _ = cfg.set("theme", &self.theme);
-        let text = format!(
-            "# Ferrite OS system settings\nhostname = {}\ntimezone = {}\nkeyboard = {}\ntheme = {}\n",
-            self.hostname, self.timezone, self.keyboard, self.theme
-        );
+        cfg.set("hostname", &self.hostname)
+            .map_err(|_| Errno::EINVAL)?;
+        cfg.set("timezone", &self.timezone)
+            .map_err(|_| Errno::EINVAL)?;
+        cfg.set("keyboard", &self.keyboard)
+            .map_err(|_| Errno::EINVAL)?;
+        cfg.set("theme", &self.theme).map_err(|_| Errno::EINVAL)?;
+        let mut text = cfg.to_string();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
         fs::write_atomic(&file, text.as_bytes())
     }
 }
@@ -465,13 +477,28 @@ pub fn join_under_root(root_dir: &str, absolute: &str) -> String {
     }
 }
 
-/// Reads a UTF-8 file up to `max_bytes`, failing with `EFBIG` if oversized.
-pub fn read_bounded_text(file_path: &str, max_bytes: usize) -> fe_ulib::Result<String> {
-    let meta = fs::metadata(file_path)?;
-    if meta.len() as usize > max_bytes {
-        return Err(Errno::EFBIG);
+/// Reads up to `max_bytes` from `file_path` using streaming reads, failing with `EFBIG` if oversized.
+pub fn read_bounded_bytes(file_path: &str, max_bytes: usize) -> fe_ulib::Result<Vec<u8>> {
+    let mut file = fs::File::open(file_path)?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(Errno::EFBIG);
+        }
+        out.extend_from_slice(&buf[..n]);
     }
-    fs::read_to_string(file_path)
+    Ok(out)
+}
+
+/// Reads a UTF-8 file up to `max_bytes` using streaming reads, failing with `EFBIG` if oversized.
+pub fn read_bounded_text(file_path: &str, max_bytes: usize) -> fe_ulib::Result<String> {
+    let bytes = read_bounded_bytes(file_path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| Errno::EINVAL)
 }
 
 /// Deterministic 64-bit FNV-1a hash for change detection and cache keys.

@@ -16,6 +16,7 @@ use fe_ui::{
     WidgetRecord, load_system_fonts, render_paint_list, to_display_rect,
 };
 use fe_ulib::env;
+use fe_ulib::prelude::eprintln;
 use fe_ulib::time::Instant;
 use fe_users::{Database, User};
 
@@ -84,12 +85,13 @@ struct LayerWindow {
     paint: PaintList,
     damage: DamageTracker,
     widgets: Vec<WidgetRecord>,
+    pixel_size: DisplaySize,
     logical_size: Size,
     needs_redraw: bool,
 }
 
 impl LayerWindow {
-    fn new(id: WindowId, key: Id, logical_size: Size) -> LayerWindow {
+    fn new(id: WindowId, key: Id, pixel_size: DisplaySize, logical_size: Size) -> LayerWindow {
         LayerWindow {
             id,
             key,
@@ -99,6 +101,7 @@ impl LayerWindow {
             paint: PaintList::new(),
             damage: DamageTracker::new(),
             widgets: Vec::new(),
+            pixel_size,
             logical_size,
             needs_redraw: true,
         }
@@ -118,6 +121,8 @@ pub struct DesktopRuntime {
     last_frame: Instant,
     desktop_win: Option<LayerWindow>,
     bar_win: Option<LayerWindow>,
+    overlay_win: Option<LayerWindow>,
+    notif_win: Option<LayerWindow>,
     lock_win: Option<LayerWindow>,
     last_reserved_edge: Option<(BarEdge, u32)>,
 }
@@ -142,6 +147,8 @@ impl DesktopRuntime {
             DisplaySize::new(1280, 720)
         };
 
+        let is_session = opts.mode == DesktopMode::Session;
+        let has_home = opts.home_dir.is_some();
         let shell_cfg = ShellConfig {
             mode: opts.mode,
             root_dir: opts.root_dir,
@@ -152,7 +159,15 @@ impl DesktopRuntime {
             execute_init_power: true,
         };
         let mut shell = DesktopShell::new(shell_cfg, backend, probe, launcher);
-        if !welcome.appearance.theme.is_empty() || !welcome.appearance.wallpaper.is_empty() {
+        if is_session {
+            // In session mode, the user's ~/.config/appearance.conf is authoritative: push it to
+            // the compositor instead of letting welcome.appearance overwrite user preferences.
+            let _ = conn.send(&Request::SetAppearance(
+                shell.appearance().to_display_appearance(),
+            ));
+        } else if !has_home
+            && (!welcome.appearance.theme.is_empty() || !welcome.appearance.wallpaper.is_empty())
+        {
             shell.on_appearance_changed(&welcome.appearance);
         }
         let theme_ctx = shell.appearance().to_theme_context();
@@ -173,6 +188,8 @@ impl DesktopRuntime {
             last_frame: now,
             desktop_win: None,
             bar_win: None,
+            overlay_win: None,
+            notif_win: None,
             lock_win: None,
             last_reserved_edge: None,
         };
@@ -200,7 +217,34 @@ impl DesktopRuntime {
         Size::new(self.screen.width as f32 / s, self.screen.height as f32 / s)
     }
 
-    /// Ensures the right set of compositor layer windows exist for the current [`DesktopMode`].
+    fn ensure_layer_size(
+        conn: &mut Connection,
+        win: &mut LayerWindow,
+        width: u32,
+        height: u32,
+        logical_size: Size,
+    ) {
+        if win.pixel_size.width != width || win.pixel_size.height != height {
+            let _ = conn.send(&Request::Resize {
+                window: win.id,
+                width,
+                height,
+            });
+            let _ = win.buffer.resize(width, height);
+            win.pixel_size = DisplaySize::new(width, height);
+            win.logical_size = logical_size;
+            win.damage.invalidate();
+            win.needs_redraw = true;
+        } else if (win.logical_size.w - logical_size.w).abs() > 0.5
+            || (win.logical_size.h - logical_size.h).abs() > 0.5
+        {
+            win.logical_size = logical_size;
+            win.damage.invalidate();
+            win.needs_redraw = true;
+        }
+    }
+
+    /// Ensures the right set of compositor layer windows exist and match screen size for the current [`DesktopMode`].
     pub fn sync_windows(&mut self) -> fe_ulib::Result<()> {
         let scale = self.theme_ctx.scale.max(1.0);
         let logical = self.logical_screen();
@@ -220,9 +264,17 @@ impl DesktopRuntime {
                         self.screen.height,
                         "Desktop",
                     ))?;
-                    let mut lw = LayerWindow::new(id, Id::new("desktop_bg"), logical);
+                    let mut lw = LayerWindow::new(id, Id::new("desktop_bg"), self.screen, logical);
                     let _ = lw.buffer.resize(self.screen.width, self.screen.height);
                     self.desktop_win = Some(lw);
+                } else if let Some(ref mut dw) = self.desktop_win {
+                    Self::ensure_layer_size(
+                        &mut self.conn,
+                        dw,
+                        self.screen.width,
+                        self.screen.height,
+                        logical,
+                    );
                 }
                 // Ensure Bar window + reserved screen inset.
                 if self.bar_win.is_none() {
@@ -235,11 +287,20 @@ impl DesktopRuntime {
                     let mut lw = LayerWindow::new(
                         id,
                         Id::new("desktop_bar"),
+                        DisplaySize::new(self.screen.width, bar_px),
                         Size::new(logical.w, BAR_HEIGHT),
                     );
                     let _ = lw.buffer.resize(self.screen.width, bar_px);
                     self.bar_win = Some(lw);
                     self.last_reserved_edge = None;
+                } else if let Some(ref mut bw) = self.bar_win {
+                    Self::ensure_layer_size(
+                        &mut self.conn,
+                        bw,
+                        self.screen.width,
+                        bar_px,
+                        Size::new(logical.w, BAR_HEIGHT),
+                    );
                 }
                 if let Some(ref bw) = self.bar_win {
                     let edge = self.shell.bar().edge();
@@ -258,12 +319,68 @@ impl DesktopRuntime {
                         self.last_reserved_edge = Some((edge, bar_px));
                     }
                 }
+                // Ensure Overlay window when launcher, bar popovers, power dialog or night light is active.
+                if self.shell.needs_overlay_window() {
+                    if self.overlay_win.is_none() {
+                        let id = self.conn.create_window(WindowSpec::new(
+                            WindowKind::Overlay,
+                            self.screen.width,
+                            self.screen.height,
+                            "Overlay",
+                        ))?;
+                        let mut lw =
+                            LayerWindow::new(id, Id::new("desktop_overlay"), self.screen, logical);
+                        let _ = lw.buffer.resize(self.screen.width, self.screen.height);
+                        self.overlay_win = Some(lw);
+                    } else if let Some(ref mut ow) = self.overlay_win {
+                        Self::ensure_layer_size(
+                            &mut self.conn,
+                            ow,
+                            self.screen.width,
+                            self.screen.height,
+                            logical,
+                        );
+                    }
+                } else if let Some(ow) = self.overlay_win.take() {
+                    let _ = self.conn.send(&Request::Close { window: ow.id });
+                }
+                // Ensure Notification window when toasts or notification center panel are open.
+                if self.shell.needs_notification_window() {
+                    if self.notif_win.is_none() {
+                        let id = self.conn.create_window(WindowSpec::new(
+                            WindowKind::Notification,
+                            self.screen.width,
+                            self.screen.height,
+                            "Notifications",
+                        ))?;
+                        let mut lw =
+                            LayerWindow::new(id, Id::new("desktop_notif"), self.screen, logical);
+                        let _ = lw.buffer.resize(self.screen.width, self.screen.height);
+                        self.notif_win = Some(lw);
+                    } else if let Some(ref mut nw) = self.notif_win {
+                        Self::ensure_layer_size(
+                            &mut self.conn,
+                            nw,
+                            self.screen.width,
+                            self.screen.height,
+                            logical,
+                        );
+                    }
+                } else if let Some(nw) = self.notif_win.take() {
+                    let _ = self.conn.send(&Request::Close { window: nw.id });
+                }
             }
             DesktopMode::Locked | DesktopMode::Greeter | DesktopMode::FirstBoot => {
-                // Hide bar while locked or in greeter.
+                // Hide bar, overlays and notifications while locked or in greeter/first-boot.
                 if let Some(bw) = self.bar_win.take() {
                     let _ = self.conn.send(&Request::Close { window: bw.id });
                     self.last_reserved_edge = None;
+                }
+                if let Some(ow) = self.overlay_win.take() {
+                    let _ = self.conn.send(&Request::Close { window: ow.id });
+                }
+                if let Some(nw) = self.notif_win.take() {
+                    let _ = self.conn.send(&Request::Close { window: nw.id });
                 }
                 if self.lock_win.is_none() {
                     let title = match self.shell.mode() {
@@ -278,12 +395,19 @@ impl DesktopRuntime {
                         self.screen.height,
                         title,
                     ))?;
-                    let mut lw = LayerWindow::new(id, Id::new("desktop_lock"), logical);
+                    let mut lw =
+                        LayerWindow::new(id, Id::new("desktop_lock"), self.screen, logical);
                     let _ = lw.buffer.resize(self.screen.width, self.screen.height);
                     self.lock_win = Some(lw);
-                    if self.shell.mode() == DesktopMode::Locked {
-                        let _ = self.conn.send(&Request::SetLocked { locked: true });
-                    }
+                    let _ = self.conn.send(&Request::SetLocked { locked: true });
+                } else if let Some(ref mut lw) = self.lock_win {
+                    Self::ensure_layer_size(
+                        &mut self.conn,
+                        lw,
+                        self.screen.width,
+                        self.screen.height,
+                        logical,
+                    );
                 }
             }
         }
@@ -334,6 +458,7 @@ impl DesktopRuntime {
                     let _ = self.conn.send(&Request::SetKeyboardLayout { name });
                 }
                 DesktopOutbound::StartSession(user) => {
+                    let _ = self.conn.send(&Request::SetLocked { locked: false });
                     return Ok(Some(RuntimeExit::StartSession(user)));
                 }
                 DesktopOutbound::EndSession => {
@@ -408,6 +533,8 @@ impl DesktopRuntime {
                 let target_id = other.window();
                 for win in [
                     self.lock_win.as_mut(),
+                    self.overlay_win.as_mut(),
+                    self.notif_win.as_mut(),
                     self.bar_win.as_mut(),
                     self.desktop_win.as_mut(),
                 ]
@@ -418,6 +545,7 @@ impl DesktopRuntime {
                         win.buffer.handle_event(&other);
                         if let Event::Configure { width, height, .. } = other {
                             let _ = win.buffer.resize(width, height);
+                            win.pixel_size = DisplaySize::new(width, height);
                             win.logical_size =
                                 Size::new(width as f32 / scale, height as f32 / scale);
                             win.damage.invalidate();
@@ -437,6 +565,8 @@ impl DesktopRuntime {
     fn mark_all_dirty(&mut self) {
         for win in [
             self.lock_win.as_mut(),
+            self.overlay_win.as_mut(),
+            self.notif_win.as_mut(),
             self.bar_win.as_mut(),
             self.desktop_win.as_mut(),
         ]
@@ -462,7 +592,8 @@ impl DesktopRuntime {
                     scale,
                     elapsed,
                     dt,
-                    |ui| self.shell.render_composite(ui),
+                    false,
+                    |ui| self.shell.render_composite_no_tick(ui),
                 )?;
             }
             self.lock_win = Some(lw);
@@ -481,6 +612,7 @@ impl DesktopRuntime {
                     scale,
                     elapsed,
                     dt,
+                    false,
                     |ui| self.shell.render_wallpaper_layer(ui),
                 )?;
             }
@@ -499,10 +631,49 @@ impl DesktopRuntime {
                     scale,
                     elapsed,
                     dt,
+                    false,
                     |ui| self.shell.render_bar_layer(ui),
                 )?;
             }
             self.bar_win = Some(bw);
+        }
+
+        if let Some(mut ow) = self.overlay_win.take() {
+            if ow.needs_redraw {
+                render_layer_window(
+                    &mut ow,
+                    &mut self.conn,
+                    &self.theme_ctx,
+                    &self.fonts,
+                    &mut self.glyphs,
+                    &mut self.shadows,
+                    scale,
+                    elapsed,
+                    dt,
+                    true,
+                    |ui| self.shell.render_overlay_layer(ui),
+                )?;
+            }
+            self.overlay_win = Some(ow);
+        }
+
+        if let Some(mut nw) = self.notif_win.take() {
+            if nw.needs_redraw {
+                render_layer_window(
+                    &mut nw,
+                    &mut self.conn,
+                    &self.theme_ctx,
+                    &self.fonts,
+                    &mut self.glyphs,
+                    &mut self.shadows,
+                    scale,
+                    elapsed,
+                    dt,
+                    true,
+                    |ui| self.shell.render_notification_layer(ui),
+                )?;
+            }
+            self.notif_win = Some(nw);
         }
 
         Ok(())
@@ -520,6 +691,7 @@ fn render_layer_window(
     scale: f32,
     elapsed: Duration,
     dt: Duration,
+    transparent: bool,
     draw: impl FnOnce(&mut Ui<'_>),
 ) -> fe_ulib::Result<()> {
     if win.buffer.is_pending() {
@@ -551,9 +723,16 @@ fn render_layer_window(
     if fresh {
         win.damage.invalidate();
     }
-    let region = win.damage.diff(&win.paint, w, h, scale, false);
+    let region = win.damage.diff(&win.paint, w, h, scale, transparent);
+    if transparent {
+        frame.pixels.fill(0);
+    }
     if let Some(mut surface) = Surface::borrowed(frame.pixels, w, h, w as usize) {
-        let clip = if fresh { None } else { Some(&region) };
+        let clip = if fresh || transparent {
+            None
+        } else {
+            Some(&region)
+        };
         render_paint_list(
             &win.paint,
             &mut surface,
@@ -593,18 +772,35 @@ pub fn run_greeter_service(root_dir: &str, display_socket: Option<&str>) -> fe_u
         let launcher = Box::new(ProcessLauncher);
         let rt = DesktopRuntime::connect(opts, backend, probe, launcher)?;
         match rt.run()? {
-            RuntimeExit::StartSession(user) => {
-                if let Ok(mut session) = db.session(&user, None) {
+            RuntimeExit::StartSession(user) => match db.session(&user, None) {
+                Ok(mut session) => {
                     if let Some(sock) = display_socket {
                         session.set_var("FERRITE_DISPLAY", sock);
                     }
                     let mut cmd = session.command("/bin/desktop");
                     cmd.arg("session");
-                    if let Ok(mut child) = cmd.spawn() {
-                        let _ = child.wait();
+                    if root_dir != "/" {
+                        cmd.arg("--root").arg(root_dir);
+                    }
+                    match cmd.spawn() {
+                        Ok(mut child) => {
+                            let _ = child.wait();
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "desktop greeter: failed to start session for {}: {e}",
+                                user.name
+                            );
+                        }
                     }
                 }
-            }
+                Err(e) => {
+                    eprintln!(
+                        "desktop greeter: failed to open session for {}: {e}",
+                        user.name
+                    );
+                }
+            },
             RuntimeExit::SessionEnded | RuntimeExit::Disconnected => break,
         }
     }
@@ -701,9 +897,15 @@ pub fn run_lock_service(
     )?;
     let _ = rt.conn.send(&Request::SetLocked { locked: true });
     while rt.shell.mode() == DesktopMode::Locked {
-        if rt.step(Some(Duration::from_millis(50)))?.is_some() {
-            break;
+        match rt.step(Some(Duration::from_millis(50))) {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(fe_ulib::Errno::EPIPE | fe_ulib::Errno::ECONNRESET) => break,
+            Err(e) => return Err(e),
         }
+    }
+    if rt.shell.mode() == DesktopMode::Locked {
+        return Err(fe_ulib::Errno::EACCES);
     }
     let _ = rt.conn.send(&Request::SetLocked { locked: false });
     Ok(())

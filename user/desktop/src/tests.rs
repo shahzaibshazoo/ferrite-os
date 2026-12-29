@@ -35,8 +35,8 @@ use crate::auth::{
 use crate::bar::{BAR_HEIGHT, BarPopover, TopBar, format_clock_time};
 use crate::config::{AppearanceConfig, AppearanceWatcher, BarEdge, SystemConfig, join_under_root};
 use crate::ipc::{
-    MockLauncher, MockSystemProbe, NetworkStatus, PowerAction, SystemMetrics, SystemSnapshot,
-    send_init_power, split_exec_line,
+    CommandLauncher, MockLauncher, MockSystemProbe, NetworkStatus, PowerAction, SystemMetrics,
+    SystemSnapshot, send_init_power, split_exec_line,
 };
 use crate::launcher::{LauncherKind, SuperKeyTracker, search_items};
 use crate::notifications::{
@@ -339,7 +339,7 @@ fn handler_table_loads_shipped_handlers_and_resolves_targets() {
 }
 
 #[test]
-fn split_exec_line_handles_quotes_and_escapes() {
+fn split_exec_line_handles_quotes_and_rejects_control_chars() {
     let (prog, args) = split_exec_line("/bin/textedit --title \"My Notes\" '/tmp/a b.txt'")
         .expect("parse exec line");
     assert_eq!(prog, "/bin/textedit");
@@ -1646,4 +1646,459 @@ fn bar_pin_unpin_and_window_upsert_remove() {
     assert_eq!(bar.windows()[0].title, "Documents");
     bar.remove_window(10);
     assert!(bar.windows().is_empty());
+}
+
+#[test]
+fn system_config_save_preserves_unrelated_keys_and_rejects_control_bytes() {
+    let tmp = TempDir::new("sysconf-preserve");
+    let etc = join_under_root(tmp.path(), "/etc");
+    fs::create_dir_all(&etc).expect("mkdir /etc");
+    let conf_path = join_under_root(tmp.path(), "/etc/ferrite.conf");
+    let initial =
+        "# Boot config\nservices = netd,sshd,compositor\nhostname = old-host\ncustom_flag = yes\n";
+    fs::write(&conf_path, initial.as_bytes()).expect("write initial ferrite.conf");
+
+    let cfg = SystemConfig {
+        hostname: String::from("ferrite-pi4"),
+        timezone: String::from("UTC"),
+        keyboard: String::from("us"),
+        theme: String::from("core-dark"),
+    };
+    cfg.save_to_root(tmp.path()).expect("save_to_root");
+    let saved = fs::read_to_string(&conf_path).expect("read saved ferrite.conf");
+    assert!(
+        saved.contains("services = netd,sshd,compositor"),
+        "services key was wiped: {saved}"
+    );
+    assert!(
+        saved.contains("custom_flag = yes"),
+        "custom_flag key was wiped: {saved}"
+    );
+    assert!(
+        saved.contains("# Boot config"),
+        "comment was wiped: {saved}"
+    );
+    assert!(
+        saved.contains("hostname = ferrite-pi4"),
+        "hostname missing: {saved}"
+    );
+    assert!(
+        saved.contains("theme = core-dark"),
+        "theme missing: {saved}"
+    );
+
+    let bad = SystemConfig {
+        hostname: String::from("bad\nhost"),
+        ..cfg
+    };
+    assert_eq!(bad.save_to_root(tmp.path()), Err(fe_ulib::Errno::EINVAL));
+}
+
+#[test]
+fn recent_file_with_spaces_apostrophe_and_leading_dash_uses_structured_argv() {
+    let mut reg = AppRegistry::builtin();
+    reg.record_recent_file("/home/alice/it's my --notes file.txt");
+    reg.record_recent_file("--evil-flag.txt");
+    let handlers = HandlerTable::default();
+
+    // Direct handler resolution prefixes relative leading-dash filename with ./
+    let (prog_dash, args_dash) = handlers.resolve_kind("--evil-flag.txt", false);
+    assert_eq!(prog_dash, "/bin/textedit");
+    assert_eq!(args_dash, vec![String::from("./--evil-flag.txt")]);
+
+    // HandlerTable::open_file rejects control bytes (including NUL and newline)
+    assert_eq!(
+        handlers.open_file("/tmp/a\nb.txt"),
+        Err(fe_ulib::Errno::EINVAL)
+    );
+    assert_eq!(
+        handlers.open_file("/tmp/a\0b.txt"),
+        Err(fe_ulib::Errno::EINVAL)
+    );
+
+    // Launcher preserves exact argv for spaces and apostrophe without re-splitting
+    let hits = search_items("it's my", &reg, &handlers);
+    let item = hits
+        .iter()
+        .find(|i| i.kind == LauncherKind::RecentFile)
+        .expect("recent file match");
+    assert_eq!(item.exec, "/bin/textedit");
+    assert_eq!(
+        item.args.as_deref(),
+        Some(&[String::from("/home/alice/it's my --notes file.txt")][..])
+    );
+
+    let mut mock = MockLauncher::new();
+    let argv = item.args.as_deref().expect("structured argv");
+    mock.launch_argv(&item.exec, argv).expect("launch_argv");
+    assert_eq!(mock.launched_argv.len(), 1);
+    assert_eq!(mock.launched_argv[0].0, "/bin/textedit");
+    assert_eq!(
+        mock.launched_argv[0].1,
+        vec![String::from("/home/alice/it's my --notes file.txt")]
+    );
+}
+
+#[test]
+fn launcher_auto_focuses_search_field_for_immediate_typing() {
+    let tmp = TempDir::new("launcher-autofocus");
+    let (_, user) = setup_temp_users_db(&tmp);
+    let mut shell = build_test_session_shell(&tmp, user);
+    shell.launcher_mut().open();
+
+    let mut app = TestApp::new(DesktopApp::new(shell), TestConfig::new(1280.0, 720.0))
+        .expect("create TestApp");
+    assert!(app.app().shell.launcher().is_open());
+
+    // Type directly without clicking the search input.
+    app.type_text("calc");
+    assert_eq!(
+        app.app().shell.launcher().query(),
+        "calc",
+        "search field did not receive automatic focus on launcher open"
+    );
+    assert!(
+        app.app()
+            .shell
+            .launcher()
+            .results()
+            .first()
+            .is_some_and(|i| i.title == "Calculator"),
+        "expected Calculator as top filtered match"
+    );
+}
+
+#[test]
+fn appearance_display_validation_and_streaming_bounded_read() {
+    let mut cfg = AppearanceConfig::default();
+    let mut bad_disp = cfg.to_display_appearance();
+    bad_disp.wallpaper = String::from("solid:#112233\naccent = red");
+    assert!(!cfg.apply_display_appearance(&bad_disp));
+    assert_ne!(cfg.wallpaper, bad_disp.wallpaper);
+
+    let mut huge_disp = cfg.to_display_appearance();
+    huge_disp.wallpaper = "a".repeat(fe_display::MAX_PATH + 10);
+    assert!(!cfg.apply_display_appearance(&huge_disp));
+
+    let tmp = TempDir::new("bounded-read");
+    let file = format!("{}/big.bin", tmp.path());
+    fs::write(&file, [b'x'; 128]).expect("write test file");
+    assert_eq!(
+        crate::config::read_bounded_bytes(&file, 64),
+        Err(fe_ulib::Errno::EFBIG)
+    );
+    assert_eq!(
+        crate::config::read_bounded_bytes(&file, 128)
+            .expect("exact limit")
+            .len(),
+        128
+    );
+}
+
+#[test]
+fn first_boot_finish_revalidates_all_fields_and_sets_config_owner() {
+    let tmp = TempDir::new("fb-validate");
+    let mut backend = DatabaseAuthBackend::new(tmp.path()).with_disk_throttle(false);
+    let mut wiz = FirstBootWizard::new();
+
+    // Bad timezone fails even if finish() is invoked directly.
+    wiz.set_system_fields(
+        "ferrite-box",
+        "Mars/Olympus",
+        fe_display::keyboard::Layout::Us,
+    );
+    wiz.set_account_fields("Alice", "alice", "StrongPass99!", "StrongPass99!");
+    assert!(wiz.finish(&mut backend, tmp.path()).is_err());
+
+    // Weak/short password fails finish().
+    wiz.set_system_fields("ferrite-box", "UTC", fe_display::keyboard::Layout::Us);
+    wiz.set_account_fields("Alice", "alice", "short", "short");
+    assert!(wiz.finish(&mut backend, tmp.path()).is_err());
+
+    // Valid inputs succeed and write appearance.conf.
+    wiz.set_account_fields("Alice", "alice", "StrongPass99!", "StrongPass99!");
+    let done = wiz.finish(&mut backend, tmp.path()).expect("valid finish");
+    let conf = join_under_root(
+        tmp.path(),
+        &format!("{}/.config/appearance.conf", done.user.home),
+    );
+    assert!(fs::metadata(&conf).is_ok(), "appearance.conf missing");
+    if fe_ulib::process::getuid() == 0 {
+        let meta = fs::metadata(&conf).expect("stat appearance.conf");
+        assert_eq!(meta.uid(), done.user.uid);
+        assert_eq!(meta.gid(), done.user.gid);
+    }
+}
+
+#[test]
+fn runtime_session_creates_overlay_and_notification_windows_and_resizes_on_screen_change() {
+    let tmp = TempDir::new("rt-layers");
+    let (_, user) = setup_temp_users_db(&tmp);
+    let home = join_under_root(tmp.path(), &user.home);
+    let conf_dir = format!("{home}/.config");
+    fs::create_dir_all(&conf_dir).expect("mkdir .config");
+    fs::write(
+        &format!("{conf_dir}/appearance.conf"),
+        b"theme = core-dark\naccent = plum\n",
+    )
+    .expect("write user appearance");
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let uid = fe_ulib::process::getuid();
+    let sock = format!("ferrite-display-test-layers-{uid}-{seq}");
+    let listener = Listener::bind(&sock).expect("bind mock layers display listener");
+
+    let server = thread::spawn(move || {
+        let mut conn = loop {
+            if let Some(c) = listener.accept().expect("accept") {
+                break c;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        let mut saw_user_appearance = false;
+        let mut saw_overlay_win = false;
+        let mut saw_notif_win = false;
+        let mut overlay_committed = false;
+        let mut notif_committed = false;
+        let mut saw_resize = false;
+        let mut overlay_id: Option<WindowId> = None;
+        let mut notif_id: Option<WindowId> = None;
+        let mut sent_screen_change = false;
+        let mut sent_notif = false;
+
+        let deadline = fe_ulib::time::Instant::now() + Duration::from_secs(6);
+        while fe_ulib::time::Instant::now() < deadline {
+            let _ = conn.read();
+            while let Some(req) = conn.next_request(uid).expect("next_request") {
+                match req {
+                    Request::Hello { .. } => {
+                        let welcome_app = Appearance {
+                            theme: String::from("core-light"),
+                            ..Appearance::default()
+                        };
+                        let _ = conn.send(&Event::Welcome(Welcome {
+                            version: PROTOCOL_VERSION,
+                            screen: DisplaySize {
+                                width: 1280,
+                                height: 720,
+                            },
+                            appearance: welcome_app,
+                            keyboard: String::from("us"),
+                        }));
+                    }
+                    Request::SetAppearance(a) => {
+                        if a.theme == "core-dark" && a.accent == "plum" {
+                            saw_user_appearance = true;
+                        }
+                    }
+                    Request::CreateWindow { window, spec } => {
+                        match spec.kind {
+                            WindowKind::Overlay => {
+                                saw_overlay_win = true;
+                                overlay_id = Some(window);
+                            }
+                            WindowKind::Notification => {
+                                saw_notif_win = true;
+                                notif_id = Some(window);
+                            }
+                            _ => {}
+                        }
+                        let _ = conn.send(&Event::Configure {
+                            window,
+                            width: spec.size.width.max(64),
+                            height: spec.size.height.max(44),
+                            state: WindowState::default(),
+                        });
+                    }
+                    Request::Resize { width, height, .. } => {
+                        if width == 1920 && height == 1080 {
+                            saw_resize = true;
+                        }
+                    }
+                    Request::Commit { window, serial, .. } => {
+                        if overlay_id == Some(window) {
+                            overlay_committed = true;
+                        }
+                        if notif_id == Some(window) {
+                            notif_committed = true;
+                        }
+                        let _ = conn.send(&Event::FrameDone { window, serial });
+                    }
+                    _ => {}
+                }
+            }
+
+            if !sent_notif && saw_overlay_win {
+                let _ = conn.send(&Event::NotificationPosted {
+                    id: 77,
+                    app_id: String::from("terminal"),
+                    notification: Notification {
+                        title: String::from("Build finished"),
+                        body: String::from("All checks passed"),
+                        icon: String::from("terminal"),
+                        urgency: Urgency::Normal,
+                    },
+                });
+                sent_notif = true;
+            }
+            if !sent_screen_change && overlay_committed && notif_committed {
+                let _ = conn.send(&Event::ScreenChanged {
+                    screen: DisplaySize {
+                        width: 1920,
+                        height: 1080,
+                    },
+                });
+                sent_screen_change = true;
+            }
+            let _ = conn.flush();
+
+            if saw_user_appearance
+                && saw_overlay_win
+                && saw_notif_win
+                && overlay_committed
+                && notif_committed
+                && saw_resize
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        (
+            saw_user_appearance,
+            saw_overlay_win,
+            saw_notif_win,
+            overlay_committed,
+            notif_committed,
+            saw_resize,
+        )
+    });
+
+    let opts = RuntimeOptions {
+        mode: DesktopMode::Session,
+        root_dir: tmp.path().to_string(),
+        home_dir: Some(home),
+        display_socket: Some(sock),
+        init_socket: String::from("unused-init"),
+        connect_timeout: Duration::from_secs(3),
+        active_user: Some(user),
+    };
+    let backend = Box::new(DatabaseAuthBackend::new(tmp.path()).with_disk_throttle(false));
+    let probe = Box::new(MockSystemProbe::new(sample_snapshot()));
+    let launcher = Box::new(MockLauncher::new());
+
+    let mut rt =
+        DesktopRuntime::connect(opts, backend, probe, launcher).expect("connect DesktopRuntime");
+    assert_eq!(
+        rt.shell().appearance().theme,
+        ThemeId::CoreDark,
+        "welcome appearance must not overwrite user appearance.conf"
+    );
+    rt.shell_mut().launcher_mut().open();
+    for _ in 0..80 {
+        match rt.step(Some(Duration::from_millis(20))) {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(fe_ulib::Errno::EPIPE | fe_ulib::Errno::ECONNRESET) => break,
+            Err(e) => panic!("unexpected runtime error: {e}"),
+        }
+    }
+
+    let (
+        saw_user_appearance,
+        saw_overlay_win,
+        saw_notif_win,
+        overlay_committed,
+        notif_committed,
+        saw_resize,
+    ) = server.join().expect("join mock layers compositor");
+    assert!(
+        saw_user_appearance,
+        "user appearance not pushed to compositor"
+    );
+    assert!(
+        saw_overlay_win,
+        "Overlay window not created when launcher opened"
+    );
+    assert!(
+        saw_notif_win,
+        "Notification window not created on NotificationPosted"
+    );
+    assert!(overlay_committed, "Overlay window never committed");
+    assert!(notif_committed, "Notification window never committed");
+    assert!(saw_resize, "Layer windows not resized on ScreenChanged");
+}
+
+#[test]
+fn run_lock_service_never_unlocks_when_compositor_disconnects_while_locked() {
+    let tmp = TempDir::new("rt-lock-failclosed");
+    let (_, user) = setup_temp_users_db(&tmp);
+    let home = join_under_root(tmp.path(), &user.home);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let uid = fe_ulib::process::getuid();
+    let sock = format!("ferrite-display-test-lockfail-{uid}-{seq}");
+    let listener = Listener::bind(&sock).expect("bind mock lockfail listener");
+
+    let server = thread::spawn(move || {
+        let mut conn = loop {
+            if let Some(c) = listener.accept().expect("accept") {
+                break c;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let mut saw_lock_true = false;
+        let mut saw_lock_false = false;
+        let deadline = fe_ulib::time::Instant::now() + Duration::from_secs(4);
+        while fe_ulib::time::Instant::now() < deadline {
+            let _ = conn.read();
+            while let Some(req) = conn.next_request(uid).expect("next_request") {
+                match req {
+                    Request::Hello { .. } => {
+                        let _ = conn.send(&Event::Welcome(Welcome {
+                            version: PROTOCOL_VERSION,
+                            screen: DisplaySize {
+                                width: 1280,
+                                height: 720,
+                            },
+                            appearance: Appearance::default(),
+                            keyboard: String::from("us"),
+                        }));
+                    }
+                    Request::CreateWindow { window, spec } => {
+                        let _ = conn.send(&Event::Configure {
+                            window,
+                            width: spec.size.width.max(64),
+                            height: spec.size.height.max(64),
+                            state: WindowState::default(),
+                        });
+                    }
+                    Request::SetLocked { locked: true } => {
+                        saw_lock_true = true;
+                    }
+                    Request::SetLocked { locked: false } => {
+                        saw_lock_false = true;
+                    }
+                    _ => {}
+                }
+            }
+            let _ = conn.flush();
+            if saw_lock_true {
+                // Drop connection without authenticating: lock service MUST NOT unlock.
+                drop(conn);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        (saw_lock_true, saw_lock_false)
+    });
+
+    let res = crate::runtime::run_lock_service(tmp.path(), Some(&home), Some(&sock));
+    let (saw_lock_true, saw_lock_false) = server.join().expect("join lockfail server");
+    assert!(saw_lock_true, "lock service never asserted SetLocked(true)");
+    assert!(
+        !saw_lock_false,
+        "lock service erroneously sent SetLocked(false) on disconnect"
+    );
+    assert_eq!(res, Err(fe_ulib::Errno::EACCES));
 }

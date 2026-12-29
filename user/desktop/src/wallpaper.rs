@@ -358,11 +358,7 @@ fn render_gradient(start: Color, end: Color, width: u32, height: u32) -> Image {
 }
 
 fn decode_and_scale_image_file(file_path: &str, target_w: u32, target_h: u32) -> Option<Image> {
-    let meta = fs::metadata(file_path).ok()?;
-    if meta.len() as usize > MAX_WALLPAPER_FILE_BYTES {
-        return None;
-    }
-    let bytes = fs::read(file_path).ok()?;
+    let bytes = crate::config::read_bounded_bytes(file_path, MAX_WALLPAPER_FILE_BYTES).ok()?;
     let limits = Limits {
         max_width: MAX_WALLPAPER_DIM,
         max_height: MAX_WALLPAPER_DIM,
@@ -424,11 +420,7 @@ fn fallback_solid(width: u32, height: u32, color: Color) -> Image {
 }
 
 fn load_qoi_cache(file_path: &str, expected_w: u32, expected_h: u32) -> Option<Image> {
-    let meta = fs::metadata(file_path).ok()?;
-    if meta.len() as usize > MAX_WALLPAPER_FILE_BYTES {
-        return None;
-    }
-    let bytes = fs::read(file_path).ok()?;
+    let bytes = crate::config::read_bounded_bytes(file_path, MAX_WALLPAPER_FILE_BYTES).ok()?;
     if fe_image::detect(&bytes) != Some(Format::Qoi) {
         return None;
     }

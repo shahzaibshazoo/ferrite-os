@@ -1,6 +1,7 @@
 //! Installed application registry, settings pages, recent files and file-type handlers.
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -417,13 +418,18 @@ impl HandlerTable {
         };
         let (program, mut args) =
             split_exec_line(exec).unwrap_or_else(|| (String::from("/bin/textedit"), Vec::new()));
-        args.push(target_path.to_string());
+        let safe_target = if target_path.starts_with('-') {
+            format!("./{target_path}")
+        } else {
+            target_path.to_string()
+        };
+        args.push(safe_target);
         (program, args)
     }
 
     /// Resolves and launches the handler for `target_path` using `fe_ulib::process::Command`.
     pub fn open_file(&self, target_path: &str) -> fe_ulib::Result<u32> {
-        if target_path.trim().is_empty() {
+        if target_path.trim().is_empty() || target_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(Errno::EINVAL);
         }
         let (program, args) = self.resolve(target_path);

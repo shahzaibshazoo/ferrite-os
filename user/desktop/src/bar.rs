@@ -252,6 +252,11 @@ impl TopBar {
         self.power_dialog_open
     }
 
+    /// True when any bar popover, context menu, or power dialog needs an overlay surface above windows.
+    pub fn has_active_overlay(&self) -> bool {
+        self.context_menu_open || self.popover != BarPopover::None || self.power_dialog_open
+    }
+
     /// Opens or closes the power confirmation dialog.
     pub fn set_power_dialog_open(&mut self, open: bool) {
         self.power_dialog_open = open;
@@ -381,6 +386,41 @@ impl TopBar {
         unread_notifications: usize,
         launcher_open: bool,
         user_name: &str,
+    ) -> Vec<BarAction> {
+        let mut actions = self.show_strip(
+            ui,
+            screen_rect,
+            registry,
+            snapshot,
+            appearance,
+            timezone,
+            unread_notifications,
+            launcher_open,
+        );
+        actions.extend(self.show_overlays(
+            ui,
+            screen_rect,
+            snapshot,
+            appearance,
+            timezone,
+            user_name,
+        ));
+        actions
+    }
+
+    /// Renders only the 44 px panel strip inside `screen_rect` (either a dedicated 44 px
+    /// `WindowKind::Bar` window or the full composite screen).
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_strip(
+        &mut self,
+        ui: &mut Ui<'_>,
+        screen_rect: RectF,
+        registry: &AppRegistry,
+        snapshot: &SystemSnapshot,
+        appearance: &AppearanceConfig,
+        timezone: &TimeZone,
+        unread_notifications: usize,
+        launcher_open: bool,
     ) -> Vec<BarAction> {
         let mut actions = Vec::new();
         let bar_rect = self.bar_rect(screen_rect);
@@ -809,12 +849,19 @@ impl TopBar {
                         actions.push(BarAction::LaunchApp(exec.clone()));
                     }
                 } else if resp.secondary_clicked {
+                    // Store anchor y relative to bar_rect.y so it maps cleanly into full-screen overlay coordinates.
+                    let rel_anchor = RectF::new(
+                        item_rect.x,
+                        item_rect.y - bar_rect.y,
+                        item_rect.w,
+                        item_rect.h,
+                    );
                     self.context_target = Some(ContextTarget {
                         app_id: entry.app_id.clone(),
                         exec: entry.exec.clone(),
                         window: entry.window,
                         pinned: entry.pinned,
-                        anchor: item_rect,
+                        anchor: rel_anchor,
                     });
                     self.context_menu_open = true;
                 }
@@ -823,10 +870,34 @@ impl TopBar {
             }
         }
 
+        actions
+    }
+
+    /// Renders open bar popovers (context menu, Quick Settings, Calendar) and the Power dialog
+    /// inside full `screen_rect` (used by the live `WindowKind::Overlay` window and `show()`).
+    pub fn show_overlays(
+        &mut self,
+        ui: &mut Ui<'_>,
+        screen_rect: RectF,
+        snapshot: &SystemSnapshot,
+        appearance: &AppearanceConfig,
+        timezone: &TimeZone,
+        user_name: &str,
+    ) -> Vec<BarAction> {
+        let mut actions = Vec::new();
+        let bar_rect = self.bar_rect(screen_rect);
+        let local = timezone.to_local(snapshot.unix_secs);
+
         // 4. Context menu on bar item (Pin/Unpin, New window, Close).
         if self.context_menu_open
             && let Some(target) = self.context_target.clone()
         {
+            let screen_anchor = RectF::new(
+                target.anchor.x,
+                bar_rect.y + target.anchor.y,
+                target.anchor.w,
+                target.anchor.h,
+            );
             let mut items = Vec::new();
             let mut kinds: Vec<u8> = Vec::new();
             if target.app_id.is_some() {
@@ -848,7 +919,7 @@ impl TopBar {
             }
             if let Some(idx) = ui.context_menu_at(
                 fe_ui::Id::new("bar.win_ctx_menu"),
-                target.anchor,
+                screen_anchor,
                 &mut self.context_menu_open,
                 &items,
             ) && let Some(&kind) = kinds.get(idx)
