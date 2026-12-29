@@ -1,9 +1,18 @@
-//! Clock synchronisation and local name service
-#![cfg_attr(target_os = "none", no_std, no_main)]
-#[cfg(target_os = "none")]
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    loop {}
+//! Network daemon for Ferrite OS: interface management, DHCPv4, resolver
+//! configuration, SNTP clock synchronisation, mDNS responder and local control
+//! IPC.
+#![no_std]
+#![cfg_attr(not(test), no_main)]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod config;
+mod sys_if;
+
+fe_ulib::entry!(main);
+
+fn main() -> i32 {
+    let _ = config::NetdConfig::default();
+    let _ = sys_if::RealSystem::new();
+    0
 }
-#[cfg(not(target_os = "none"))]
-fn main() {}
