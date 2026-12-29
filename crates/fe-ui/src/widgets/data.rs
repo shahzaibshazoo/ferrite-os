@@ -319,6 +319,7 @@ impl Ui<'_> {
         let mut resized = false;
         let handle_w = 8.0_f32;
         let count = columns.len();
+        let mut prev_resizable = false;
 
         for (i, col) in columns.iter_mut().enumerate() {
             let col_w = col.width.max(MIN_COLUMN_WIDTH);
@@ -331,8 +332,12 @@ impl Ui<'_> {
                 if hr.hovered || hr.dragged {
                     self.set_pointer(PointerShape::ResizeHorizontal);
                 }
-                if hr.dragged && hr.drag_delta.x != 0.0 {
-                    let next_w = (col.width + hr.drag_delta.x).clamp(MIN_COLUMN_WIDTH, 800.0);
+                if hr.dragged && !self.input().pointer.primary_pressed() {
+                    let raw_w = match self.input().pointer.pos {
+                        Some(pos) => pos.x - cell.x,
+                        None => col.width + hr.drag_delta.x,
+                    };
+                    let next_w = raw_w.clamp(MIN_COLUMN_WIDTH, 800.0);
                     if (next_w - col.width).abs() > 0.01 {
                         col.width = next_w;
                         resized = true;
@@ -344,12 +349,15 @@ impl Ui<'_> {
                 None
             };
 
-            let hit_w = if col.resizable {
-                (cell.w - handle_w * 0.5).max(16.0)
-            } else {
-                cell.w
-            };
-            let sort_rect = RectF::new(cell.x, cell.y, hit_w, cell.h);
+            let left_inset = if prev_resizable { handle_w * 0.5 } else { 0.0 };
+            let right_inset = if col.resizable { handle_w * 0.5 } else { 0.0 };
+            let sort_rect = RectF::new(
+                cell.x + left_inset,
+                cell.y,
+                (cell.w - left_inset - right_inset).max(16.0),
+                cell.h,
+            );
+            prev_resizable = col.resizable;
             let col_id = id.with_str("col").with_index(i);
             let resp = self.interact(col_id, sort_rect, col.sortable);
             self.record_widget(col_id, "table_column", col.title, cell);

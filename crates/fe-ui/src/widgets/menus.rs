@@ -80,7 +80,30 @@ impl Ui<'_> {
             }
         }
 
-        if enabled && !items.is_empty() {
+        let mut committed_open_key = false;
+        if st.open && enabled && !items.is_empty() {
+            if self.input().key_pressed_or_repeat(KEY_DOWN) {
+                st.highlighted = (st.highlighted + 1) % items.len();
+                self.request_repaint();
+            } else if self.input().key_pressed_or_repeat(KEY_UP) {
+                st.highlighted = if st.highlighted == 0 {
+                    items.len() - 1
+                } else {
+                    st.highlighted - 1
+                };
+                self.request_repaint();
+            } else if self.input().key_pressed(KEY_ENTER) || self.input().key_pressed(KEY_KPENTER) {
+                if *selected != st.highlighted {
+                    *selected = st.highlighted;
+                    resp.changed = true;
+                }
+                st.open = false;
+                committed_open_key = true;
+                self.request_repaint();
+            }
+        }
+
+        if enabled && !items.is_empty() && !committed_open_key {
             if resp.clicked {
                 st.open = !st.open;
                 st.highlighted = (*selected).min(items.len() - 1);
@@ -170,27 +193,6 @@ impl Ui<'_> {
         }
         if resp.keyboard_focused {
             draw_focus_ring(self, rect, metrics.radius_control);
-        }
-
-        if st.open && enabled && !items.is_empty() {
-            if self.input().key_pressed_or_repeat(KEY_DOWN) {
-                st.highlighted = (st.highlighted + 1) % items.len();
-                self.request_repaint();
-            } else if self.input().key_pressed_or_repeat(KEY_UP) {
-                st.highlighted = if st.highlighted == 0 {
-                    items.len() - 1
-                } else {
-                    st.highlighted - 1
-                };
-                self.request_repaint();
-            } else if self.input().key_pressed(KEY_ENTER) || self.input().key_pressed(KEY_KPENTER) {
-                if *selected != st.highlighted {
-                    *selected = st.highlighted;
-                    resp.changed = true;
-                }
-                st.open = false;
-                self.request_repaint();
-            }
         }
 
         if st.open && enabled && !items.is_empty() {

@@ -1113,6 +1113,10 @@ impl Ui<'_> {
             if resp.focused {
                 st.editing = true;
                 let shift = self.input().modifiers.shift;
+                if ctrl_shortcut_key(self.input(), fe_abi::input::KEY_A, 'a', false) {
+                    st.buffer.select_all();
+                    self.request_repaint();
+                }
                 let typed = self.input().text.clone();
                 if !typed.is_empty() {
                     let filtered: String = typed
@@ -1317,7 +1321,11 @@ impl Ui<'_> {
     pub fn progress_bar(&mut self, fraction: f32) -> Response {
         let colors = *self.colors();
         let is_hc = self.theme().id == ThemeId::HighContrast;
-        let width = self.available_size().w.max(80.0);
+        let width = if self.layout_direction() == Direction::Horizontal {
+            self.available_size().w.clamp(80.0, 220.0)
+        } else {
+            self.available_size().w.max(80.0)
+        };
         let rect = self.allocate(Size::new(width, 8.0));
         let id = self.make_id(("progress_bar", rect.y.to_bits()));
         self.record_widget(id, "progress_bar", "", rect);
@@ -1554,7 +1562,7 @@ impl Ui<'_> {
                 if resp.hovered && enabled && !is_last {
                     ui.set_pointer(PointerShape::Hand);
                 }
-                if resp.clicked && enabled {
+                if resp.clicked && enabled && !is_last {
                     clicked = Some(i);
                 }
                 {

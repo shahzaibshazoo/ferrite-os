@@ -147,7 +147,9 @@ impl Ui<'_> {
         let pointer_on_action = reveal_resp.is_some_and(|r| r.hovered || r.pressed)
             || clear_resp.is_some_and(|r| r.hovered || r.pressed);
 
-        let mut resp = self.interact(id, rect, true);
+        let hit_rect = RectF::new(rect.x, rect.y, (right_x - rect.x).max(12.0), rect.h);
+        let mut resp = self.interact(id, hit_rect, true);
+        resp.rect = rect;
         self.record_widget(id, "text_field", label, rect);
 
         if enabled {
@@ -164,6 +166,8 @@ impl Ui<'_> {
         {
             st.reveal_password = !st.reveal_password;
             st.last_activity_ms = now_ms;
+            self.request_focus(id);
+            resp.focused = true;
             self.request_repaint();
         }
 
@@ -238,8 +242,10 @@ impl Ui<'_> {
         // Keyboard editing when focused.
         if resp.focused && enabled {
             let input = self.input().clone();
-            let shift = input.modifiers.shift;
-            let ctrl = input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.meta;
+            let frame_has_cmd_key = input.keys.iter().any(|k| {
+                k.is_pressed_or_repeat()
+                    && (k.modifiers.ctrl || k.modifiers.alt || k.modifiers.meta)
+            });
 
             if ctrl_shortcut_key(&input, KEY_A, 'a', false) {
                 st.buffer.select_all();
@@ -278,49 +284,53 @@ impl Ui<'_> {
                         cursor_moved = true;
                     }
                 }
-                if !input.text.is_empty() && !ctrl {
+                if !input.text.is_empty() && !frame_has_cmd_key {
                     let clean = sanitize_single_line(&input.text);
                     if !clean.is_empty() {
                         changed |= st.buffer.insert(&clean);
                         cursor_moved = true;
                     }
                 }
-                if input.key_pressed_or_repeat(KEY_BACKSPACE) {
+                if let Some(m) = key_pressed_mods(&input, KEY_BACKSPACE, true) {
+                    let ctrl = m.ctrl && !m.alt && !m.meta;
                     if ctrl && st.buffer.selection().is_empty() {
                         st.buffer.move_word_left(true);
                     }
                     changed |= st.buffer.delete_backward();
                     cursor_moved = true;
                 }
-                if input.key_pressed_or_repeat(KEY_DELETE) {
+                if let Some(m) = key_pressed_mods(&input, KEY_DELETE, true) {
+                    let ctrl = m.ctrl && !m.alt && !m.meta;
                     if ctrl && st.buffer.selection().is_empty() {
                         st.buffer.move_word_right(true);
                     }
                     changed |= st.buffer.delete_forward();
                     cursor_moved = true;
                 }
-                if input.key_pressed_or_repeat(KEY_LEFT) {
+                if let Some(m) = key_pressed_mods(&input, KEY_LEFT, true) {
+                    let ctrl = m.ctrl && !m.alt && !m.meta;
                     if ctrl {
-                        st.buffer.move_word_left(shift);
+                        st.buffer.move_word_left(m.shift);
                     } else {
-                        st.buffer.move_left(shift);
+                        st.buffer.move_left(m.shift);
                     }
                     cursor_moved = true;
                 }
-                if input.key_pressed_or_repeat(KEY_RIGHT) {
+                if let Some(m) = key_pressed_mods(&input, KEY_RIGHT, true) {
+                    let ctrl = m.ctrl && !m.alt && !m.meta;
                     if ctrl {
-                        st.buffer.move_word_right(shift);
+                        st.buffer.move_word_right(m.shift);
                     } else {
-                        st.buffer.move_right(shift);
+                        st.buffer.move_right(m.shift);
                     }
                     cursor_moved = true;
                 }
-                if input.key_pressed(KEY_HOME) {
-                    st.buffer.move_line_start(shift);
+                if let Some(m) = key_pressed_mods(&input, KEY_HOME, false) {
+                    st.buffer.move_line_start(m.shift);
                     cursor_moved = true;
                 }
-                if input.key_pressed(KEY_END) {
-                    st.buffer.move_line_end(shift);
+                if let Some(m) = key_pressed_mods(&input, KEY_END, false) {
+                    st.buffer.move_line_end(m.shift);
                     cursor_moved = true;
                 }
             }
@@ -519,16 +529,46 @@ impl Ui<'_> {
         placeholder: &str,
         results: &[&str],
     ) -> (Response, Option<usize>) {
+        #[derive(Clone, Copy, Default)]
+        struct SearchPopupState {
+            open: bool,
+            popup_rect: RectF,
+        }
+
         let resp = self.search_field(query, placeholder);
         let popup_id = resp.id.with_str("search_results");
+        let mut st = *self
+            .state_mut()
+            .get_or_insert_with(popup_id, SearchPopupState::default);
+
+        let can_show = !query.is_empty() && !results.is_empty() && self.is_enabled();
+        if !can_show
+            || self.popup_dismissed(popup_id)
+            || self.input().key_pressed(fe_abi::input::KEY_ESC)
+        {
+            st.open = false;
+        } else if resp.focused {
+            st.open = true;
+        } else if st.open
+            && self.input().pointer.primary_pressed()
+            && self
+                .input()
+                .pointer
+                .pos
+                .is_some_and(|p| !st.popup_rect.contains(p.x, p.y) && !resp.rect.contains(p.x, p.y))
+        {
+            st.open = false;
+        }
+
         let mut chosen = None;
-        if !query.is_empty() && !results.is_empty() && !self.popup_dismissed(popup_id) {
+        if st.open && can_show {
             let metrics = *self.metrics();
             let visible = results.len().min(6);
             let popup_h = visible as f32 * metrics.menu_row_height
                 + metrics.space_2 * 2.0
                 + (visible.saturating_sub(1) as f32) * metrics.space_1;
             let popup_w = resp.rect.w.max(180.0);
+            let mut captured = RectF::new(0.0, 0.0, 0.0, 0.0);
             self.popup(
                 PopupSpec {
                     id: popup_id,
@@ -537,14 +577,20 @@ impl Ui<'_> {
                     label: String::from("Search results"),
                 },
                 |ui| {
+                    captured = ui.clip_rect();
                     for (i, &item) in results.iter().take(visible).enumerate() {
                         if ui.list_item(item, Some("search"), false).clicked {
                             chosen = Some(i);
                             *query = item.to_string();
+                            st.open = false;
                         }
                     }
                 },
             );
+            st.popup_rect = captured;
+        }
+        if let Some(slot) = self.state_mut().get_mut::<SearchPopupState>(popup_id) {
+            *slot = st;
         }
         (resp, chosen)
     }
@@ -654,8 +700,10 @@ impl Ui<'_> {
         // Keyboard editing when focused.
         if resp.focused && enabled {
             let input = self.input().clone();
-            let shift = input.modifiers.shift;
-            let ctrl = input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.meta;
+            let frame_has_cmd_key = input.keys.iter().any(|k| {
+                k.is_pressed_or_repeat()
+                    && (k.modifiers.ctrl || k.modifiers.alt || k.modifiers.meta)
+            });
 
             if ctrl_shortcut_key(&input, KEY_A, 'a', false) {
                 buffer.select_all();
@@ -697,7 +745,7 @@ impl Ui<'_> {
                         st.preferred_x = None;
                     }
                 }
-                if !input.text.is_empty() && !ctrl {
+                if !input.text.is_empty() && !frame_has_cmd_key {
                     let clean = normalize_multiline(&input.text);
                     if !clean.is_empty() {
                         changed |= buffer.insert(&clean);
@@ -714,7 +762,8 @@ impl Ui<'_> {
                     cursor_moved = true;
                     st.preferred_x = None;
                 }
-                if input.key_pressed_or_repeat(KEY_BACKSPACE) {
+                if let Some(m) = key_pressed_mods(&input, KEY_BACKSPACE, true) {
+                    let ctrl = m.ctrl && !m.alt && !m.meta;
                     if ctrl && buffer.selection().is_empty() {
                         buffer.move_word_left(true);
                     }
@@ -722,7 +771,8 @@ impl Ui<'_> {
                     cursor_moved = true;
                     st.preferred_x = None;
                 }
-                if input.key_pressed_or_repeat(KEY_DELETE) {
+                if let Some(m) = key_pressed_mods(&input, KEY_DELETE, true) {
+                    let ctrl = m.ctrl && !m.alt && !m.meta;
                     if ctrl && buffer.selection().is_empty() {
                         buffer.move_word_right(true);
                     }
@@ -730,67 +780,71 @@ impl Ui<'_> {
                     cursor_moved = true;
                     st.preferred_x = None;
                 }
-                if input.key_pressed_or_repeat(KEY_LEFT) {
+                if let Some(m) = key_pressed_mods(&input, KEY_LEFT, true) {
+                    let ctrl = m.ctrl && !m.alt && !m.meta;
                     if ctrl {
-                        buffer.move_word_left(shift);
+                        buffer.move_word_left(m.shift);
                     } else {
-                        buffer.move_left(shift);
+                        buffer.move_left(m.shift);
                     }
                     st.preferred_x = None;
                     cursor_moved = true;
                 }
-                if input.key_pressed_or_repeat(KEY_RIGHT) {
+                if let Some(m) = key_pressed_mods(&input, KEY_RIGHT, true) {
+                    let ctrl = m.ctrl && !m.alt && !m.meta;
                     if ctrl {
-                        buffer.move_word_right(shift);
+                        buffer.move_word_right(m.shift);
                     } else {
-                        buffer.move_right(shift);
+                        buffer.move_right(m.shift);
                     }
                     st.preferred_x = None;
                     cursor_moved = true;
                 }
-                if input.key_pressed(KEY_HOME) {
+                if let Some(m) = key_pressed_mods(&input, KEY_HOME, false) {
+                    let ctrl = m.ctrl && !m.alt && !m.meta;
                     if ctrl {
-                        buffer.set_cursor(0, shift);
+                        buffer.set_cursor(0, m.shift);
                     } else {
-                        buffer.move_line_start(shift);
+                        buffer.move_line_start(m.shift);
                     }
                     st.preferred_x = None;
                     cursor_moved = true;
                 }
-                if input.key_pressed(KEY_END) {
+                if let Some(m) = key_pressed_mods(&input, KEY_END, false) {
+                    let ctrl = m.ctrl && !m.alt && !m.meta;
                     if ctrl {
-                        buffer.set_cursor(buffer.len_bytes(), shift);
+                        buffer.set_cursor(buffer.len_bytes(), m.shift);
                     } else {
-                        buffer.move_line_end(shift);
+                        buffer.move_line_end(m.shift);
                     }
                     st.preferred_x = None;
                     cursor_moved = true;
                 }
-                if input.key_pressed_or_repeat(KEY_UP) {
+                if let Some(m) = key_pressed_mods(&input, KEY_UP, true) {
                     move_vertical_multiline(
                         self.font_set(),
                         buffer,
                         style,
                         &layout_opts,
                         -1,
-                        shift,
+                        m.shift,
                         &mut st.preferred_x,
                     );
                     cursor_moved = true;
                 }
-                if input.key_pressed_or_repeat(KEY_DOWN) {
+                if let Some(m) = key_pressed_mods(&input, KEY_DOWN, true) {
                     move_vertical_multiline(
                         self.font_set(),
                         buffer,
                         style,
                         &layout_opts,
                         1,
-                        shift,
+                        m.shift,
                         &mut st.preferred_x,
                     );
                     cursor_moved = true;
                 }
-                if input.key_pressed_or_repeat(KEY_PAGEUP) {
+                if let Some(m) = key_pressed_mods(&input, KEY_PAGEUP, true) {
                     let page_lines = ((inner_h / (style.size * 1.35)).max(1.0) as isize).max(1);
                     move_vertical_multiline(
                         self.font_set(),
@@ -798,12 +852,12 @@ impl Ui<'_> {
                         style,
                         &layout_opts,
                         -page_lines,
-                        shift,
+                        m.shift,
                         &mut st.preferred_x,
                     );
                     cursor_moved = true;
                 }
-                if input.key_pressed_or_repeat(KEY_PAGEDOWN) {
+                if let Some(m) = key_pressed_mods(&input, KEY_PAGEDOWN, true) {
                     let page_lines = ((inner_h / (style.size * 1.35)).max(1.0) as isize).max(1);
                     move_vertical_multiline(
                         self.font_set(),
@@ -811,7 +865,7 @@ impl Ui<'_> {
                         style,
                         &layout_opts,
                         page_lines,
-                        shift,
+                        m.shift,
                         &mut st.preferred_x,
                     );
                     cursor_moved = true;
@@ -945,6 +999,25 @@ impl Ui<'_> {
         }
         resp
     }
+}
+
+fn key_pressed_mods(
+    input: &InputState,
+    code: u16,
+    allow_repeat: bool,
+) -> Option<fe_display::Modifiers> {
+    input
+        .keys
+        .iter()
+        .find(|k| {
+            k.code == code
+                && if allow_repeat {
+                    k.is_pressed_or_repeat()
+                } else {
+                    k.is_pressed()
+                }
+        })
+        .map(|k| k.modifiers)
 }
 
 pub(crate) fn ctrl_shortcut_key(input: &InputState, code: u16, ch: char, shift: bool) -> bool {
@@ -1112,7 +1185,22 @@ fn map_display_to_real_offset(real: &str, display_byte: usize, masked: bool) -> 
 }
 
 fn sanitize_single_line(s: &str) -> String {
-    s.chars().filter(|&c| !c.is_control() || c == ' ').collect()
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' => out.push(' '),
+            ch if !ch.is_control() => out.push(ch),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn normalize_multiline(s: &str) -> String {

@@ -237,6 +237,9 @@ impl Ui<'_> {
                     }
                     row.checkbox("Hidden", &mut st.show_hidden);
                 });
+                if st.loaded_dir != st.current_dir || st.loaded_hidden != st.show_hidden {
+                    st.reload();
+                }
 
                 // Clickable breadcrumbs for the current directory.
                 let segments = path_segments(&st.current_dir);
