@@ -1605,3 +1605,132 @@ fn dd_regression_conv_notrunc_sparse_preserves_longer_file() {
     assert!(r2.status.success(), "dd extend failed: {}", stderr_str(&r2));
     assert_eq!(fs::metadata(&short).unwrap().len(), 64);
 }
+
+#[test]
+fn ls_and_tree_regression_width_zero_cycles_and_control_escaping() {
+    let tmp = TempDir::new("ls_tree_reg");
+    tmp.write("a.txt", b"a");
+    tmp.write("b.txt", b"b");
+    tmp.write("c.txt", b"c");
+
+    // 7. ls -C -w 0 must not overflow/panic
+    let w0 = run_cu("ls", &["-C", "-w", "0"], Some(tmp.path()), None);
+    assert!(
+        w0.status.success(),
+        "ls -C -w 0 failed: {}",
+        stderr_str(&w0)
+    );
+    let w0_out = stdout_str(&w0);
+    assert_eq!(w0_out.lines().count(), 1);
+    assert!(w0_out.contains("a.txt") && w0_out.contains("b.txt") && w0_out.contains("c.txt"));
+
+    // 13. ls -RL on symlink directory cycle must return exit code 2
+    let cyc = tmp.mkdir("cyc");
+    symlink(".", cyc.join("self_dir")).unwrap();
+    let r_cyc = run_cu("ls", &["-RL", "cyc"], Some(tmp.path()), None);
+    assert_eq!(
+        r_cyc.status.code(),
+        Some(2),
+        "ls -RL symlink cycle must exit with code 2, got {:?}, stderr: {}",
+        r_cyc.status.code(),
+        stderr_str(&r_cyc)
+    );
+
+    // 15. Control characters and embedded newlines in filenames must be escaped in ls and tree
+    tmp.mkdir("esc");
+    tmp.write("esc/line1\nline2.txt", b"nl");
+    tmp.write("esc/ansi\x1b[31mred.txt", b"ansi");
+
+    let ls1 = run_cu(
+        "ls",
+        &["-1", "--color=never", "esc"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(ls1.status.success());
+    let ls1_out = stdout_str(&ls1);
+    assert_eq!(
+        ls1_out.lines().count(),
+        2,
+        "ls -1 must escape embedded newline so 2 files stay on 2 lines: {ls1_out:?}"
+    );
+    assert!(
+        !ls1_out.contains('\x1b'),
+        "ls must escape raw ESC control character: {ls1_out:?}"
+    );
+
+    let tr = run_cu(
+        "tree",
+        &["-n", "--noreport", "--charset=ascii", "esc"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(tr.status.success());
+    let tr_out = stdout_str(&tr);
+    assert_eq!(
+        tr_out.lines().count(),
+        3,
+        "tree must keep root + 2 files on 3 lines without newline corruption: {tr_out:?}"
+    );
+    assert!(
+        !tr_out.contains('\x1b'),
+        "tree must escape raw ESC control character: {tr_out:?}"
+    );
+}
+
+#[test]
+fn layout_regression_non_utf8_cut_fold_paste_empty_and_fmt_balance() {
+    let tmp = TempDir::new("layout_reg");
+
+    // 11a. cut -f with single-byte delimiter must preserve non-UTF-8 bytes verbatim
+    let raw_csv = b"a\xff,b\x80,c\xfe\n";
+    let cut_out = run_cu("cut", &["-d,", "-f1,3"], Some(tmp.path()), Some(raw_csv));
+    assert!(cut_out.status.success());
+    assert_eq!(
+        cut_out.stdout, b"a\xff,c\xfe\n",
+        "cut -f corrupted non-UTF-8 bytes: {:?}",
+        cut_out.stdout
+    );
+
+    // 11b. fold -b must preserve non-UTF-8 bytes verbatim and wrap by byte count
+    let raw_bin = b"\xff\xfe\xfd\xfc\xfb\n";
+    let fold_out = run_cu("fold", &["-b", "-w", "2"], Some(tmp.path()), Some(raw_bin));
+    assert!(fold_out.status.success());
+    assert_eq!(
+        fold_out.stdout, b"\xff\xfe\n\xfd\xfc\n\xfb\n",
+        "fold -b corrupted non-UTF-8 bytes: {:?}",
+        fold_out.stdout
+    );
+
+    // 14. paste -s must emit line_delim once per empty file
+    tmp.write("empty1.txt", b"");
+    tmp.write("empty2.txt", b"");
+    let ps = run_cu(
+        "paste",
+        &["-s", "empty1.txt", "empty2.txt"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(ps.status.success());
+    assert_eq!(
+        ps.stdout, b"\n\n",
+        "paste -s must emit one delimiter per empty file"
+    );
+    let ps_z = run_cu("paste", &["-s", "-z", "empty1.txt"], Some(tmp.path()), None);
+    assert!(ps_z.status.success());
+    assert_eq!(ps_z.stdout, b"\0");
+
+    // 16. fmt -w balances lines via DP rather than greedy wrapping
+    let bal = run_cu(
+        "fmt",
+        &["-w", "12"],
+        Some(tmp.path()),
+        Some(b"aaa bbb ccc ddd\n"),
+    );
+    assert!(bal.status.success());
+    assert_eq!(
+        stdout_str(&bal),
+        "aaa bbb\nccc ddd\n",
+        "fmt -w 12 should balance lines instead of greedy 11/3 split"
+    );
+}

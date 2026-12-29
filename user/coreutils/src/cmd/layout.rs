@@ -258,31 +258,60 @@ pub fn cut(args: &[String]) -> i32 {
                             delim,
                             only_delimited,
                         } => {
-                            let text = String::from_utf8_lossy(&line);
-                            if !text.contains(delim) {
-                                if !only_delimited {
-                                    out.extend_from_slice(&line);
-                                    out.push(line_delim);
-                                    put(&out);
-                                }
-                                continue;
-                            }
-                            let mut sep_buf = [0u8; 4];
-                            let sep = out_delim
-                                .as_deref()
-                                .unwrap_or_else(|| delim.encode_utf8(&mut sep_buf));
-                            let mut first = true;
-                            for (i, field) in text.split(delim).enumerate() {
-                                if selected(i + 1, &ranges, complement) {
-                                    if !first {
-                                        out.extend_from_slice(sep.as_bytes());
+                            if delim.len_utf8() == 1 {
+                                let dbyte = delim as u8;
+                                if !line.contains(&dbyte) {
+                                    if !only_delimited {
+                                        out.extend_from_slice(&line);
+                                        out.push(line_delim);
+                                        put(&out);
                                     }
-                                    out.extend_from_slice(field.as_bytes());
-                                    first = false;
+                                    continue;
                                 }
+                                let default_sep = [dbyte];
+                                let sep: &[u8] = out_delim
+                                    .as_deref()
+                                    .map(str::as_bytes)
+                                    .unwrap_or(&default_sep);
+                                let mut first = true;
+                                for (i, field) in line.split(|&b| b == dbyte).enumerate() {
+                                    if selected(i + 1, &ranges, complement) {
+                                        if !first {
+                                            out.extend_from_slice(sep);
+                                        }
+                                        out.extend_from_slice(field);
+                                        first = false;
+                                    }
+                                }
+                                out.push(line_delim);
+                                put(&out);
+                            } else {
+                                let text = String::from_utf8_lossy(&line);
+                                if !text.contains(delim) {
+                                    if !only_delimited {
+                                        out.extend_from_slice(&line);
+                                        out.push(line_delim);
+                                        put(&out);
+                                    }
+                                    continue;
+                                }
+                                let mut sep_buf = [0u8; 4];
+                                let sep = out_delim
+                                    .as_deref()
+                                    .unwrap_or_else(|| delim.encode_utf8(&mut sep_buf));
+                                let mut first = true;
+                                for (i, field) in text.split(delim).enumerate() {
+                                    if selected(i + 1, &ranges, complement) {
+                                        if !first {
+                                            out.extend_from_slice(sep.as_bytes());
+                                        }
+                                        out.extend_from_slice(field.as_bytes());
+                                        first = false;
+                                    }
+                                }
+                                out.push(line_delim);
+                                put(&out);
                             }
-                            out.push(line_delim);
-                            put(&out);
                         }
                     }
                 }
@@ -369,6 +398,7 @@ pub fn paste(args: &[String]) -> i32 {
             };
             out.clear();
             let mut count = 0usize;
+            let mut file_err = false;
             loop {
                 match next_line(&mut reader, line_delim, &mut line) {
                     Ok(None) => break,
@@ -384,11 +414,12 @@ pub fn paste(args: &[String]) -> i32 {
                     Err(e) => {
                         warn!("paste", "{}: {e}", display_name(&name));
                         failed = true;
+                        file_err = true;
                         break;
                     }
                 }
             }
-            if count > 0 {
+            if count > 0 || !file_err {
                 out.push(line_delim);
                 put(&out);
             }
@@ -548,6 +579,41 @@ fn fold_line(
     }
 }
 
+fn fold_line_bytes(line: &[u8], width: usize, spaces: bool, ended: bool, out: &mut Vec<u8>) {
+    if line.is_empty() {
+        if ended {
+            out.push(b'\n');
+        }
+        return;
+    }
+    let mut cur: Vec<u8> = Vec::with_capacity(width);
+    for &b in line {
+        if cur.len() + 1 > width && !cur.is_empty() {
+            if spaces && let Some(pos) = cur.iter().rposition(|&x| x == b' ' || x == b'\t') {
+                let split_at = pos + 1;
+                out.extend_from_slice(&cur[..split_at]);
+                out.push(b'\n');
+                let rem = cur[split_at..].to_vec();
+                cur = rem;
+                if cur.len() + 1 > width && !cur.is_empty() {
+                    out.extend_from_slice(&cur);
+                    out.push(b'\n');
+                    cur.clear();
+                }
+            } else {
+                out.extend_from_slice(&cur);
+                out.push(b'\n');
+                cur.clear();
+            }
+        }
+        cur.push(b);
+    }
+    out.extend_from_slice(&cur);
+    if ended {
+        out.push(b'\n');
+    }
+}
+
 /// The `fold` command.
 pub fn fold(args: &[String]) -> i32 {
     let command = Command::new("fold")
@@ -591,8 +657,12 @@ pub fn fold(args: &[String]) -> i32 {
                 Ok(None) => break,
                 Ok(Some(ended)) => {
                     out.clear();
-                    let text = String::from_utf8_lossy(&line);
-                    fold_line(&text, width, bytes_mode, spaces, ended, &mut out);
+                    if bytes_mode {
+                        fold_line_bytes(&line, width, spaces, ended, &mut out);
+                    } else {
+                        let text = String::from_utf8_lossy(&line);
+                        fold_line(&text, width, false, spaces, ended, &mut out);
+                    }
                     put(&out);
                 }
                 Err(e) => {
@@ -616,54 +686,91 @@ fn ends_sentence(word: &str) -> bool {
     trimmed.ends_with(['.', '!', '?'])
 }
 
+struct FmtStyle<'a> {
+    prefix: &'a str,
+    width: usize,
+    goal: usize,
+    uniform: bool,
+}
+
 fn emit_paragraph(
     words: &[(String, bool)],
     first_indent: &str,
     body_indent: &str,
-    prefix: &str,
-    width: usize,
-    uniform: bool,
+    style: &FmtStyle<'_>,
     out: &mut Vec<u8>,
 ) {
-    if words.is_empty() {
+    let n = words.len();
+    if n == 0 {
         return;
     }
-    let mut cur = String::new();
-    cur.push_str(prefix);
-    cur.push_str(first_indent);
-    let mut cur_w = str_width(&cur);
-    let mut on_line = 0usize;
-    let mut prev_sentence = false;
+    let first_prefix = format!("{}{}", style.prefix, first_indent);
+    let body_prefix = format!("{}{}", style.prefix, body_indent);
+    let first_w = str_width(&first_prefix);
+    let body_w = str_width(&body_prefix);
+    let word_w: Vec<usize> = words.iter().map(|(w, _)| str_width(w)).collect();
 
-    for (word, was_sentence) in words {
-        let word_w = str_width(word);
-        let sep = if on_line == 0 {
-            ""
-        } else if uniform && prev_sentence {
-            "  "
-        } else {
-            " "
-        };
-        if on_line > 0 && cur_w + sep.len() + word_w > width {
-            out.extend_from_slice(cur.as_bytes());
-            out.push(b'\n');
-            cur.clear();
-            cur.push_str(prefix);
-            cur.push_str(body_indent);
-            cur_w = str_width(&cur);
-            on_line = 0;
+    // Knuth-Plass / GNU fmt style dynamic programming minimizing squared deviation
+    // from goal width plus consecutive-line raggedness.
+    let mut best_cost = vec![u128::MAX; n + 1];
+    let mut best_next = vec![n; n + 1];
+    let mut best_len = vec![0usize; n + 1];
+    best_cost[n] = 0;
+
+    for i in (0..n).rev() {
+        let indent_w = if i == 0 { first_w } else { body_w };
+        let mut line_w = indent_w;
+        for j in (i + 1)..=n {
+            if j == i + 1 {
+                line_w = line_w.saturating_add(word_w[j - 1]);
+            } else {
+                let sep_w = if style.uniform && words[j - 2].1 {
+                    2
+                } else {
+                    1
+                };
+                line_w = line_w.saturating_add(sep_w).saturating_add(word_w[j - 1]);
+            }
+            if j > i + 1 && line_w > style.width {
+                break;
+            }
+            let cost = if j == n {
+                0u128
+            } else {
+                let diff = (style.goal as i128 - line_w as i128).saturating_mul(10);
+                let short_cost = diff.unsigned_abs().saturating_mul(diff.unsigned_abs());
+                let rdiff = (line_w as i128 - best_len[j] as i128).saturating_mul(10);
+                let rag_cost = rdiff.unsigned_abs().saturating_mul(rdiff.unsigned_abs()) / 2;
+                short_cost
+                    .saturating_add(rag_cost)
+                    .saturating_add(best_cost[j])
+            };
+            if cost < best_cost[i] {
+                best_cost[i] = cost;
+                best_next[i] = j;
+                best_len[i] = line_w;
+            }
         }
-        if on_line > 0 {
-            cur.push_str(sep);
-            cur_w += sep.len();
-        }
-        cur.push_str(word);
-        cur_w += word_w;
-        on_line += 1;
-        prev_sentence = *was_sentence;
     }
-    out.extend_from_slice(cur.as_bytes());
-    out.push(b'\n');
+
+    let mut i = 0usize;
+    while i < n {
+        let j = best_next[i];
+        let line_prefix = if i == 0 { &first_prefix } else { &body_prefix };
+        out.extend_from_slice(line_prefix.as_bytes());
+        for k in i..j {
+            if k > i {
+                if style.uniform && words[k - 1].1 {
+                    out.extend_from_slice(b"  ");
+                } else {
+                    out.push(b' ');
+                }
+            }
+            out.extend_from_slice(words[k].0.as_bytes());
+        }
+        out.push(b'\n');
+        i = j;
+    }
 }
 
 /// The `fmt` command.
@@ -701,22 +808,30 @@ pub fn fmt(args: &[String]) -> i32 {
         Err(code) => return code,
     };
 
-    let width = match matches.parsed::<usize>("width") {
+    let opt_w = match matches.parsed::<usize>("width") {
         Ok(Some(0)) => return usage("fmt", "invalid width '0'"),
-        Ok(Some(w)) => w,
-        Ok(None) => match matches.parsed::<usize>("goal") {
-            Ok(Some(0)) => return usage("fmt", "invalid goal width '0'"),
-            Ok(Some(g)) => g,
-            Ok(None) => 75,
-            Err(e) => {
-                eprintln!("{e}");
-                return e.exit_code();
-            }
-        },
+        Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
             return e.exit_code();
         }
+    };
+    let opt_g = match matches.parsed::<usize>("goal") {
+        Ok(Some(0)) => return usage("fmt", "invalid goal width '0'"),
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            return e.exit_code();
+        }
+    };
+    let (width, goal) = match (opt_w, opt_g) {
+        (Some(w), Some(g)) if g > w => {
+            return usage("fmt", "goal width cannot exceed maximum width");
+        }
+        (Some(w), Some(g)) => (w, g),
+        (Some(w), None) => (w, (w.saturating_mul(187) / 200).max(1)),
+        (None, Some(g)) => (g, g),
+        (None, None) => (75, 75 * 187 / 200),
     };
 
     let prefix_filter = matches.value("prefix").unwrap_or("");
@@ -724,6 +839,12 @@ pub fn fmt(args: &[String]) -> i32 {
     let uniform = matches.flag("uniform-spacing");
     let crown = matches.flag("crown-margin");
     let tagged = matches.flag("tagged-paragraph");
+    let style = FmtStyle {
+        prefix: prefix_filter,
+        width,
+        goal,
+        uniform,
+    };
 
     let mut failed = false;
     let mut raw_line = Vec::new();
@@ -751,15 +872,7 @@ pub fn fmt(args: &[String]) -> i32 {
                           out: &mut Vec<u8>| {
             if !words.is_empty() {
                 let effective_body = if *pl <= 1 { fi.as_str() } else { bi.as_str() };
-                emit_paragraph(
-                    words,
-                    fi,
-                    effective_body,
-                    prefix_filter,
-                    width,
-                    uniform,
-                    out,
-                );
+                emit_paragraph(words, fi, effective_body, &style, out);
                 put(out);
                 out.clear();
                 words.clear();
@@ -826,7 +939,7 @@ pub fn fmt(args: &[String]) -> i32 {
                             .split_whitespace()
                             .map(|w| (String::from(w), ends_sentence(w)))
                             .collect();
-                        emit_paragraph(&words, ind, ind, prefix_filter, width, uniform, &mut out);
+                        emit_paragraph(&words, ind, ind, &style, &mut out);
                         put(&out);
                         out.clear();
                         continue;
@@ -1130,5 +1243,26 @@ mod tests {
             split_table_fields("a::b:", Some(":"), true),
             vec!["a", "", "b", ""]
         );
+    }
+
+    #[test]
+    fn fold_bytes_preserves_non_utf8_and_fmt_balances_lines() {
+        let mut folded = Vec::new();
+        fold_line_bytes(b"\xff\xfe \xfd\xfc\xfb", 4, true, true, &mut folded);
+        assert_eq!(folded, b"\xff\xfe \n\xfd\xfc\xfb\n");
+
+        let words: Vec<(String, bool)> = ["aaa", "bbb", "ccc", "ddd"]
+            .into_iter()
+            .map(|w| (String::from(w), false))
+            .collect();
+        let style = FmtStyle {
+            prefix: "",
+            width: 12,
+            goal: 11,
+            uniform: false,
+        };
+        let mut out = Vec::new();
+        emit_paragraph(&words, "", "", &style, &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "aaa bbb\nccc ddd\n");
     }
 }

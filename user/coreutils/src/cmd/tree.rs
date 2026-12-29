@@ -88,6 +88,30 @@ fn classify_suffix(meta: Option<Metadata>) -> &'static str {
     }
 }
 
+fn escape_control_chars(s: &str) -> String {
+    if !s.chars().any(char::is_control) {
+        return String::from(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else {
+                    out.push_str(&format!("\\u{{{code:04x}}}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn format_entry_text(label: &str, path: &str, meta: Option<Metadata>, opts: &TreeOpts) -> String {
     let mut out = String::new();
     let mut bracket_parts = Vec::new();
@@ -112,15 +136,16 @@ fn format_entry_text(label: &str, path: &str, meta: Option<Metadata>, opts: &Tre
         out.push_str("]  ");
     }
 
+    let escaped_label = escape_control_chars(label);
     let broken = meta.is_some_and(|m| m.is_symlink()) && fs::metadata(path).is_err();
     if opts.color
         && let Some(code) = color_for(meta, broken)
     {
         out.push_str(code);
-        out.push_str(label);
+        out.push_str(&escaped_label);
         out.push_str("\x1b[0m");
     } else {
-        out.push_str(label);
+        out.push_str(&escaped_label);
     }
 
     if opts.classify && !meta.is_some_and(|m| m.is_symlink()) {
@@ -131,7 +156,7 @@ fn format_entry_text(label: &str, path: &str, meta: Option<Metadata>, opts: &Tre
         && let Ok(target) = fs::read_link(path)
     {
         out.push_str(" -> ");
-        out.push_str(&target);
+        out.push_str(&escape_control_chars(&target));
     }
     out
 }
@@ -415,7 +440,7 @@ pub fn tree(args: &[String]) -> i32 {
                 }
             }
             Err(_) => {
-                let line = format!("{root}  [error opening dir]\n");
+                let line = format!("{}  [error opening dir]\n", escape_control_chars(root));
                 put(line.as_bytes());
                 failed = true;
             }

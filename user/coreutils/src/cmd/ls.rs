@@ -157,17 +157,42 @@ fn display_prefix(entry: &Entry, opts: &LsOpts, ino_w: usize, blk_w: usize) -> S
     out
 }
 
+fn escape_control_chars(s: &str) -> String {
+    if !s.chars().any(char::is_control) {
+        return String::from(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else {
+                    out.push_str(&format!("\\u{{{code:04x}}}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn format_name(entry: &Entry, opts: &LsOpts, long_mode: bool) -> (String, usize) {
-    let mut plain_w = str_width(&entry.name);
+    let escaped = escape_control_chars(&entry.name);
+    let mut plain_w = str_width(&escaped);
     let mut out = String::new();
     if opts.color
         && let Some(code) = color_code(entry)
     {
         out.push_str(code);
-        out.push_str(&entry.name);
+        out.push_str(&escaped);
         out.push_str("\x1b[0m");
     } else {
-        out.push_str(&entry.name);
+        out.push_str(&escaped);
     }
     if let Some(ch) = indicator_char(entry, opts.indicator, long_mode) {
         out.push(ch);
@@ -345,7 +370,7 @@ fn print_long(entries: &[Entry], opts: &LsOpts, names: &Names, zone: &TimeZone, 
         let (mut shown_name, _) = format_name(e, opts, true);
         if let Some(ref target) = e.link_target {
             shown_name.push_str(" -> ");
-            shown_name.push_str(target);
+            shown_name.push_str(&escape_control_chars(target));
         }
         rows.push(Row {
             ino,
@@ -389,7 +414,7 @@ fn compute_column_widths(widths: &[usize], max_width: usize, across: bool) -> (u
         return (1, Vec::new());
     }
     let gap = 2usize;
-    let max_cols = n.min((max_width + gap) / 3).max(1);
+    let max_cols = n.min(max_width.saturating_add(gap) / 3).max(1);
     for ncols in (2..=max_cols).rev() {
         let nrows = n.div_ceil(ncols);
         let mut col_w = vec![0usize; ncols];
@@ -403,7 +428,11 @@ fn compute_column_widths(widths: &[usize], max_width: usize, across: bool) -> (u
         while col_w.len() > 1 && col_w.last() == Some(&0) {
             col_w.pop();
         }
-        let total: usize = col_w.iter().sum::<usize>() + gap * col_w.len().saturating_sub(1);
+        let total: usize = col_w
+            .iter()
+            .copied()
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(gap.saturating_mul(col_w.len().saturating_sub(1)));
         if total <= max_width {
             return (col_w.len(), col_w);
         }
@@ -543,7 +572,7 @@ fn list_directory(
         put(b"\n");
     }
     if show_header {
-        let hdr = format!("{dir_path}:\n");
+        let hdr = format!("{}:\n", escape_control_chars(dir_path));
         put(hdr.as_bytes());
     }
     *printed_any = true;
@@ -610,6 +639,7 @@ fn list_directory(
                         "{}: not listing already-listed directory",
                         quote(&e.path)
                     );
+                    *exit_code = (*exit_code).max(2);
                 }
             }
         }
@@ -853,6 +883,14 @@ mod tests {
         assert_eq!(col_w, vec![5, 5, 5]);
         let (ncols_narrow, _) = compute_column_widths(&widths, 10, false);
         assert_eq!(ncols_narrow, 1);
+    }
+
+    #[test]
+    fn column_layout_handles_unlimited_width_without_overflow() {
+        let widths = [3, 4, 5, 6];
+        let (ncols, col_w) = compute_column_widths(&widths, usize::MAX, false);
+        assert_eq!(ncols, 4);
+        assert_eq!(col_w, vec![3, 4, 5, 6]);
     }
 
     #[test]
