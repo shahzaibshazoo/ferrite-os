@@ -958,6 +958,8 @@ dependencies = [
 name = "paint"
 version = "0.1.0"
 dependencies = [
+ "fe-abi",
+ "fe-display",
  "fe-font",
  "fe-gfx",
  "fe-image",
@@ -1413,6 +1415,8 @@ dependencies = [
 name = "viewer"
 version = "0.1.0"
 dependencies = [
+ "fe-abi",
+ "fe-display",
  "fe-font",
  "fe-gfx",
  "fe-image",
