@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds everything and runs all tests of the kernel in the emulator. The group "kernel" runs alone, because
 # it measures time and fails on a busy computer. The others run together, one for every two cores, at most four.
-# usage: test.sh [group ...]     groups: kernel library basic memory terminal net disk-fat disk-ext2 speed
+# usage: test.sh [group ...]     groups: kernel library basic memory terminal net disk-fat disk-ext2 usb speed
 # A new check of user/ktest runs only when its name is in one of the groups below.
 # Most of them use 384 MiB, so that the computer that runs this has some memory left.
 # Logs are in $CARGO_TARGET_DIR/logs. The exit code is 1 when something failed.
@@ -35,12 +35,30 @@ group() {
       "$here/disk.sh" check "$disk" > "$logs/$1-check.txt"
       if grep -qE "WARNING|errors|Fix|differ|orphan" "$logs/$1-check.txt"; then echo "FAILED  fsck after $1, see $logs/$1-check.txt"; return 1; fi
       echo "passed  fsck.vfat and e2fsck after $1" ;;
+    usb) local disk="$CARGO_TARGET_DIR/usb.img" qmp="$CARGO_TARGET_DIR/usb.qmp"
+      "$here/disk.sh" "$disk" > /dev/null 2>&1
+      rm -f "$qmp" "$logs/usb.txt"
+      python3 "$here/usb_qmp.py" "$qmp" "$logs/usb.txt" &
+      local qmp_pid=$!
+      local rc=0
+      ktest usb 120 "usb-enum usb-hid usb-storage usb-hotplug" \
+        -qmp "unix:$qmp,server,nowait" \
+        -device qemu-xhci,msi=off,msix=off,id=xhci,bus=pcie.1 \
+        -device usb-kbd,bus=xhci.0 \
+        -device usb-tablet,bus=xhci.0 \
+        -drive "if=none,id=stick,format=raw,file=$disk" \
+        -device usb-storage,id=usbstick,drive=stick,bus=xhci.0 || rc=1
+      kill "$qmp_pid" 2>/dev/null; wait "$qmp_pid" 2>/dev/null; rm -f "$qmp"
+      [ $rc = 0 ] || return 1
+      "$here/disk.sh" check "$disk" > "$logs/usb-check.txt"
+      if grep -qE "WARNING|errors|Fix|differ|orphan" "$logs/usb-check.txt"; then echo "FAILED  fsck after usb, see $logs/usb-check.txt"; return 1; fi
+      echo "passed  fsck.vfat and e2fsck after usb" ;;
     speed) ktest speed 60 "speed" ;;
     *) echo "unknown group $1"; return 1 ;;
   esac
 }
 export -f one ktest group; export here logs img PROFILE
-groups=("$@"); [ $# = 0 ] && groups=(kernel disk-fat disk-ext2 memory basic net library terminal)
+groups=("$@"); [ $# = 0 ] && groups=(kernel disk-fat disk-ext2 usb memory basic net library terminal)
 failed=0; together=()
 for g in "${groups[@]}"; do if [ "$g" = kernel ]; then group kernel || failed=1; else together+=("$g"); fi; done
 at_once=$(($(nproc) / 2)); [ $at_once -gt 4 ] && at_once=4; [ $at_once -lt 1 ] && at_once=1

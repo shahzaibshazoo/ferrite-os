@@ -38,7 +38,7 @@ Pitfalls:
 * No spread spectrum clocking (device tree has brcm,enable-ssc, the task marked it optional)
 * No MSI, I/O space, prefetchable window, expansion ROMs, AER, hot plug, suspend or shutdown
 * One outbound window. At most 64 functions, buses up to 31, 8 bridges in a row
-* No test in QEMU: the integrator should boot with -device qemu-xhci,bus=pcie.1 and check for 01:00.0 with BAR at 0x600000000 and interrupt 175, and ideally also with -device pcie-pci-bridge
+* Tested in the kernel in QEMU (`raspi4b`) with `-device qemu-xhci,msi=off,msix=off,id=xhci,bus=pcie.1` (`kernel/src/dev/usb/pcie.rs`, `kernel/tools/test.sh usb`: root port `00:00.0`, xHCI at `01:00.0`, BAR0 in `0x6_0000_0000`, GIC IRQ 175). Bridging with `-device pcie-pci-bridge` and real Raspberry Pi 4 hardware remain untested
 * The README kernel example is not compiled. SpinIrq, KERNEL_BASE, env and mailbox are placeholders
 
 ## Not checked on hardware

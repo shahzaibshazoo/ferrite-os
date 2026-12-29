@@ -46,10 +46,10 @@ Try it with `kernel/tools/run.sh "selftest=lock panic=0 mem=384" 60`. `selftest=
 
 ## 3. Still to write
 
-1. **USB.** The crates `fe-pcie`, `fe-xhci` and `fe-usb` are finished, the kernel does not call them yet. `crates/fe-xhci/README.md` has the set-up in the right order.
-   Events of keyboard and mouse go to `dev::input::report`, disks to `dev::block::add_disk("usb", ..)`. That returns the name, such as `usb0`, which `dev::block::remove_disk` needs when the disk is pulled out. A disk may need 15 s to appear. After a reset of PCIe the
-   firmware has to load the USB controller again: `mailbox.notify_xhci_reset`. Only 32 bit accesses, and never touch a BAR before `link_up()` is true. Options of the emulator:
-   `-device qemu-xhci,msi=off,msix=off,id=xhci,bus=pcie.1 -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 -drive if=none,id=stick,format=raw,file=disk.img -device usb-storage,drive=stick,bus=xhci.0`. Not tried yet.
+1. **USB.** Wired in `kernel/src/dev/usb/` (`pcie.rs`, `sink.rs`, `mod.rs`) using `fe-pcie`, `fe-xhci` and `fe-usb`.
+   PCIe bring-up calls `mailbox.notify_xhci_reset` for the VL805, restricts BAR MMIO to 32-bit accesses guarded by `pcie.link_up()`, keeps the DMA pool below 960 MiB (`0x3C00_0000`), stops xHCI on shutdown, and exposes `/proc/pci`, `/proc/usb`, and `/proc/bus/usb/devices`.
+   HID keyboard and pointer events feed `dev::input::report` (`/dev/input`) and mass storage mounts via `dev::block::add_disk("usb", ..)` / `remove_disk` (`/dev/usb0`, `/dev/usb0p1`, `/dev/usb0p2`).
+   Tested in QEMU (`raspi4b` with `qemu-xhci`, `usb-kbd`, `usb-tablet`, `usb-storage`) by `kernel/tools/test.sh usb` (`usb-enum`, `usb-hid`, `usb-storage`, `usb-hotplug`, plus `fsck.vfat` and `e2fsck`). Still untested on a real Raspberry Pi 4 (VL805 firmware load, CLKREQ# mode, internal USB 2 hub, Cortex-A72 DMA coherency).
 2. **`/dev/fb0`.** The system calls for the screen exist, the device node does not.
 3. **Pins, buses and AI**, see [pins-and-ai.md](pins-and-ai.md).
 4. The number "new page" of the test group `speed` means nothing at the moment.

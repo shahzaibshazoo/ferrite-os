@@ -43,16 +43,15 @@ fn run() {
 
     let sink = Arc::new(UsbSink::new());
     let mut stack = UsbStack::<RawSpin>::new(&ENV, xhci, sink);
-    if let Some(mut disks) = stack.storage_worker() {
-        if sched::spawn("[usb-disk]", sched::Class::Fair, move || {
+    if let Some(mut disks) = stack.storage_worker()
+        && sched::spawn("[usb-disk]", sched::Class::Fair, move || {
             loop {
                 disks.run_once(100_000);
             }
         })
         .is_err()
-        {
-            error!("usb: no memory for the storage thread");
-        }
+    {
+        error!("usb: no memory for the storage thread");
     }
     loop {
         stack.run_once(100_000);
