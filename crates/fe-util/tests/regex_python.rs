@@ -33,12 +33,7 @@ def every(p, t):
 def spans(m, groups):
     return ",".join("%d:%d" % m.span(i) for i in range(groups + 1))
 
-for line in sys.stdin.read().split("\n"):
-    if not line:
-        continue
-    flags, pattern, text = line.split("\t")
-    f = (re.I if "i" in flags else 0) | (re.M if "m" in flags else 0) | (re.S if "s" in flags else 0)
-    text = text.replace("\\n", "\n")
+def evaluate(pattern, f, text):
     p = re.compile(pattern, f)
     m = p.search(text)
     first = spans(m, p.groups) if m else "-"
@@ -51,7 +46,52 @@ for line in sys.stdin.read().split("\n"):
         at = x.end()
     pieces.append(text[at:])
     full = "1" if p.fullmatch(text) else "0"
-    print("\t".join([first, all, "".join(pieces).replace("\n", "\\n"), full]))
+    return "\t".join([first, all, "".join(pieces).replace("\n", "\\n"), full])
+
+def disable_not_word_boundary(pat):
+    out, i, n, in_class = [], 0, len(pat), False
+    while i < n:
+        ch = pat[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = pat[i + 1]
+            if not in_class and nxt == "B":
+                out.append("(?!)")
+            else:
+                out.append(ch + nxt)
+            i += 2
+            continue
+        if ch == "[" and not in_class:
+            in_class = True
+            out.append(ch)
+            i += 1
+            if i < n and pat[i] == "^":
+                out.append(pat[i])
+                i += 1
+            if i < n and pat[i] == "]":
+                out.append(pat[i])
+                i += 1
+            continue
+        if ch == "]" and in_class:
+            in_class = False
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+PY314_EMPTY_NOT_WORD_BOUNDARY = re.search(r"\B", "") is not None
+
+for line in sys.stdin.read().split("\n"):
+    if not line:
+        continue
+    flags, pattern, text = line.split("\t")
+    f = (re.I if "i" in flags else 0) | (re.M if "m" in flags else 0) | (re.S if "s" in flags else 0)
+    text = text.replace("\\n", "\n")
+    native = evaluate(pattern, f, text)
+    if text == "" and PY314_EMPTY_NOT_WORD_BOUNDARY and r"\B" in pattern:
+        compat = evaluate(disable_not_word_boundary(pattern), f, text)
+        if compat != native:
+            print(native + "\x1f" + compat)
+            continue
+    print(native)
 "#;
 
 struct Random(u64);
@@ -193,7 +233,7 @@ fn compare(cases: &[(String, String, String)]) {
     let mut wrong = Vec::new();
     for ((flags, pattern, text), want) in cases.iter().zip(expected) {
         let got = ours(flags, pattern, text);
-        if got != want {
+        if !want.split('\x1f').any(|candidate| got == candidate) {
             wrong.push(format!(
                 "flags {flags:?} pattern {pattern:?} text {text:?}\n  ours   {got:?}\n  python {want:?}"
             ));

@@ -81,6 +81,7 @@ enum MasterAction {
     Send(Vec<u8>),
     SleepMs(u64),
     Resize(u16, u16),
+    WaitFor(Vec<u8>),
     SendSignal(i32),
 }
 
@@ -111,33 +112,48 @@ fn run_pty_session_unlocked(
     let master = pty.master;
     let slave = pty.slave;
     let slave_fd = slave.as_raw_fd();
+    let editor_done = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let editor_done_driver = alloc::sync::Arc::clone(&editor_done);
 
     let driver = thread::spawn(move || {
         let mut captured = Vec::new();
-        let drain = |m: &fs::File, out: &mut Vec<u8>, wait_ms: u64| {
-            let deadline = time::Instant::now() + Duration::from_millis(wait_ms);
-            loop {
-                let rem = deadline.saturating_duration_since(time::Instant::now());
-                match poll::wait_readable(&m, Some(rem.min(Duration::from_millis(10)))) {
-                    Ok(true) => {
-                        let mut buf = [0u8; 512];
-                        match (&*m).read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => out.extend_from_slice(&buf[..n]),
-                            Err(_) => break,
-                        }
+        let drain_until =
+            |m: &fs::File, out: &mut Vec<u8>, max_wait: Duration, stop: &dyn Fn(&[u8]) -> bool| {
+                let deadline = time::Instant::now() + max_wait;
+                loop {
+                    if stop(out) {
+                        break;
                     }
-                    _ => {
-                        if time::Instant::now() >= deadline {
-                            break;
+                    let rem = deadline.saturating_duration_since(time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match poll::wait_readable(&m, Some(rem.min(Duration::from_millis(10)))) {
+                        Ok(true) => {
+                            let mut buf = [0u8; 512];
+                            match (&*m).read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => out.extend_from_slice(&buf[..n]),
+                                Err(_) => break,
+                            }
+                        }
+                        _ => {
+                            if time::Instant::now() >= deadline {
+                                break;
+                            }
                         }
                     }
                 }
-            }
+            };
+        let drain = |m: &fs::File, out: &mut Vec<u8>, wait_ms: u64| {
+            drain_until(m, out, Duration::from_millis(wait_ms), &|_| false);
         };
 
-        // Wait for initial prompt and raw mode activation.
-        drain(&master, &mut captured, 40);
+        // Wait for initial prompt and raw mode activation instead of relying on a fixed sleep.
+        drain_until(&master, &mut captured, Duration::from_secs(5), &|buf| {
+            !buf.is_empty()
+        });
+        drain(&master, &mut captured, 20);
 
         for action in actions {
             match action {
@@ -160,10 +176,19 @@ fn run_pty_session_unlocked(
                     );
                     drain(&master, &mut captured, 90);
                 }
+                MasterAction::WaitFor(needle) => {
+                    let want = String::from_utf8_lossy(&needle).into_owned();
+                    drain_until(&master, &mut captured, Duration::from_secs(5), &|buf| {
+                        strip_ansi(&String::from_utf8_lossy(buf)).contains(&want)
+                    });
+                }
                 MasterAction::SendSignal(sig) => {
                     let me = process::id() as i32;
                     let _ = process::kill(me, sig);
-                    drain(&master, &mut captured, 90);
+                    // Wait until the editor handles the signal and returns before closing the PTY.
+                    drain_until(&master, &mut captured, Duration::from_secs(10), &|_| {
+                        editor_done_driver.load(core::sync::atomic::Ordering::Acquire)
+                    });
                 }
             }
         }
@@ -176,6 +201,7 @@ fn run_pty_session_unlocked(
 
     let mut ed = LineEditor::new(slave_fd, slave_fd);
     let outcome = ed.read_command(shell);
+    editor_done.store(true, core::sync::atomic::Ordering::Release);
 
     // Terminal raw mode must always be restored before returning.
     let cooked_after = term::attributes(&slave).unwrap();
@@ -905,6 +931,7 @@ fn pty_signal_propagation_preserves_usr1_and_sigint() {
         (24, 80),
         vec![
             MasterAction::Send(b"echo waiting".to_vec()),
+            MasterAction::WaitFor(b"echo waiting".to_vec()),
             MasterAction::SendSignal(signal::SIGUSR1),
         ],
     );
@@ -917,6 +944,7 @@ fn pty_signal_propagation_preserves_usr1_and_sigint() {
         (24, 80),
         vec![
             MasterAction::Send(b"echo idle".to_vec()),
+            MasterAction::WaitFor(b"echo idle".to_vec()),
             MasterAction::SendSignal(signal::SIGINT),
         ],
     );

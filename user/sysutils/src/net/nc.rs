@@ -847,6 +847,8 @@ mod tests {
     }
     #[test]
     fn udp_large_70k_stream_and_crlf_do_not_fail_with_emsgsize() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use fe_ulib::alloc::sync::Arc;
         use fe_ulib::poll::AsFd;
         use fe_ulib::{env, fs, path};
 
@@ -868,19 +870,37 @@ mod tests {
 
             let srv = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
             let target = srv.local_addr().unwrap();
-            srv.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            srv.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+
+            let ready = Arc::new(AtomicBool::new(false));
+            let received_bytes = Arc::new(AtomicUsize::new(0));
+            let ready_rx = Arc::clone(&ready);
+            let received_rx = Arc::clone(&received_bytes);
 
             let recv_handle = thread::spawn(move || {
                 let mut total = 0usize;
                 let mut rbuf = vec![0u8; UDP_BUF];
-                while total < expected_len {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                ready_rx.store(true, Ordering::Release);
+                while total < expected_len && Instant::now() < deadline {
                     match srv.recv_from(&mut rbuf) {
-                        Ok((n, _)) => total += n,
+                        Ok((n, _)) => {
+                            total += n;
+                            received_rx.store(total, Ordering::Release);
+                        }
+                        Err(Errno::EINTR | Errno::EAGAIN | Errno::ETIMEDOUT) => continue,
                         Err(_) => break,
                     }
                 }
                 total
             });
+
+            // Wait until the receiver thread is scheduled before blasting datagrams.
+            let ready_deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.load(Ordering::Acquire) && Instant::now() < ready_deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
 
             let cli = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
             let opts = Options {
@@ -892,17 +912,31 @@ mod tests {
                 crlf,
                 source_addr: None,
                 local_port: None,
-                timeout: Some(Duration::from_secs(2)),
+                timeout: Some(Duration::from_secs(15)),
                 quit_after: Some(Duration::ZERO),
                 host: None,
                 port: None,
             };
             let mut out = Vec::new();
+            let mut sent_wire = 0usize;
+            let expansion = if crlf { 2usize } else { 1usize };
             let res = relay_udp_fds(
                 &cli,
                 Some(target),
                 in_fd,
-                &mut |b| input.read(b),
+                &mut |b| {
+                    // Keep at most 32 KiB in flight so loaded hosts do not drop loopback UDP.
+                    let wait_deadline = Instant::now() + Duration::from_secs(15);
+                    while sent_wire.saturating_sub(received_bytes.load(Ordering::Acquire))
+                        >= 32 * 1024
+                        && Instant::now() < wait_deadline
+                    {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    let n = input.read(b)?;
+                    sent_wire += n * expansion;
+                    Ok(n)
+                },
                 &mut |chunk| {
                     out.extend_from_slice(chunk);
                     Ok(())

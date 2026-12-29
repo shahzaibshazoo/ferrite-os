@@ -1222,15 +1222,20 @@ fn find_newline_filename_newer_comma_and_quit() {
     assert!(nw_set.contains("./newer.txt"));
     assert!(!nw_set.contains("./older.txt"));
 
-    // -quit stops after first match
+    // -quit stops after first match (use -print0 because a filename contains a newline)
     let q = run_cu(
         "find",
-        &[".", "-type", "f", "-print", "-quit"],
+        &[".", "-type", "f", "-print0", "-quit"],
         Some(tmp.path()),
         None,
     );
     assert!(q.status.success());
-    assert_eq!(stdout_str(&q).lines().count(), 1);
+    let q_entries: Vec<&[u8]> = q
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(q_entries.len(), 1);
 }
 
 #[test]
