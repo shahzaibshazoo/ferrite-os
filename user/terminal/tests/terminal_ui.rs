@@ -159,7 +159,7 @@ fn config_roundtrip_and_atomic_save() {
 
     // Out-of-range values clamp safely.
     let clamped = TerminalConfig::parse(
-        "font_size = 999\nscrollback_lines = 9999999\nwindow_width = 50\nscheme = bogus\n",
+        "font_size = 999\nscrollback_lines = 9999999\nwindow_width = 50\ncolor_scheme = bogus\n",
     );
     assert!(clamped.font_size <= 32.0);
     assert!(clamped.scrollback_lines <= 100_000);
@@ -1034,4 +1034,472 @@ fn scripted_input_sequence_end_to_end() {
     assert_eq!(ta.app().tab_count(), 2);
     assert!(ta.app().config().font_size > 13.0);
     ta.assert_damage_matches_full().expect("scripted damage");
+}
+
+#[test]
+fn utf8_links_box_drawing_cjk_and_osc8_validation() {
+    // MUST 1: multibyte UTF-8 rows and non-ASCII OSC 8 URIs must never panic on char boundaries.
+    let (app, opener) = mock_app(TerminalConfig::default());
+    let mut ta = TestApp::new(app, TestConfig::new(1024.0, 600.0)).expect("utf8 links");
+    ta.step();
+
+    let line0 = "┌──┤ https://ferrite.example/a ├──┐\r\n";
+    let line1 = "日本語テスト https://ferrite.example/b café\r\n";
+    let line2 = "\x1b]8;;日本語テスト\x1b\\badlink\x1b]8;;\x1b\\\r\n";
+    feed_active(ta.app_mut(), line0.as_bytes());
+    feed_active(ta.app_mut(), line1.as_bytes());
+    feed_active(ta.app_mut(), line2.as_bytes());
+    ta.step();
+
+    let (link0, link1, link2) = ta.app_mut().tabs_mut()[0].session.with_shared(|sh| {
+        let l0 = detect_row_urls(sh.term.view_row(0).cells(), 0);
+        let l1 = detect_row_urls(sh.term.view_row(1).cells(), 1);
+        let l2 = terminal::links::link_at(&sh.term, 2, 1);
+        (l0, l1, l2)
+    });
+    assert_eq!(link0.len(), 1);
+    assert_eq!(link0[0].uri, "https://ferrite.example/a");
+    assert_eq!(link1.len(), 1);
+    assert_eq!(link1[0].uri, "https://ferrite.example/b");
+    assert_eq!(link2.as_ref().map(|l| l.uri.as_str()), Some("日本語テスト"));
+
+    // validate_uri on multibyte non-ASCII URI and Unicode C1 control chars must return Err cleanly.
+    assert!(validate_uri("日本語テスト").is_err());
+    assert!(validate_uri("https://ferrite.example/\u{0085}ctrl").is_err());
+
+    let ctrl = Modifiers {
+        ctrl: true,
+        ..Modifiers::default()
+    };
+    let url_pt = cell_center(ta.app(), 0, link0[0].start_col + 2);
+    press_key_down(&mut ta, KEY_LEFTCTRL, ctrl);
+    ta.move_to(url_pt.x, url_pt.y);
+    assert_eq!(ta.pointer_shape(), PointerShape::Hand);
+    ta.right_click_at(url_pt.x, url_pt.y);
+    ta.dismiss_popup();
+
+    // Ctrl-click on the multibyte non-ASCII OSC 8 link must be rejected cleanly with an error.
+    let bad_pt = cell_center(ta.app(), 2, 2);
+    ta.move_to(bad_pt.x, bad_pt.y);
+    ta.send_event(UiEvent::PointerButton {
+        pos: bad_pt,
+        button: PointerButton::Primary,
+        pressed: true,
+        clicks: 1,
+        modifiers: ctrl,
+    });
+    ta.send_event(UiEvent::PointerButton {
+        pos: bad_pt,
+        button: PointerButton::Primary,
+        pressed: false,
+        clicks: 1,
+        modifiers: ctrl,
+    });
+    assert!(opener.take().is_empty());
+    assert!(ta.app().last_error().is_some());
+}
+
+#[test]
+fn multi_key_same_frame_tab_close_and_open_no_panic() {
+    // MUST 2: Deliver two key events in a SINGLE frame to exercise the key loop in handle_terminal_keyboard.
+    use fe_ui::{App, InputState, PaintList, Size, StateStore, ThemeContext, Ui};
+
+    let ctrl_shift = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+    let fonts = fe_ui::load_system_fonts();
+    let theme_ctx = ThemeContext::new(Theme::new(ThemeId::CoreDark, Accent::Cobalt, 14), 1.0);
+    let win_size = Size::new(800.0, 500.0);
+
+    let run_frame = |app: &mut TerminalApp, state: &mut StateStore, input: &InputState| {
+        let mut paint = PaintList::new();
+        let mut widgets = Vec::new();
+        let mut ui = Ui::new(
+            win_size,
+            &theme_ctx,
+            input,
+            state,
+            &mut paint,
+            &fonts,
+            &mut widgets,
+        );
+        app.update(&mut ui);
+        let _ = ui.finish_frame();
+    };
+
+    // Case A: 1 tab open -> [Ctrl+Shift+W, 'a'] in one frame closes cleanly without OOB.
+    let (mut app1, _) = mock_app(TerminalConfig::default());
+    let mut state1 = StateStore::new();
+    let mut input1 = InputState::default();
+    run_frame(&mut app1, &mut state1, &input1);
+    input1.begin_frame();
+    input1.apply_event(UiEvent::Key(KeyEvent {
+        code: KEY_W,
+        symbol: Some('W'),
+        action: KeyAction::Pressed,
+        modifiers: ctrl_shift,
+        text: String::new(),
+    }));
+    input1.apply_event(UiEvent::Key(KeyEvent {
+        code: KEY_A,
+        symbol: Some('a'),
+        action: KeyAction::Pressed,
+        modifiers: Modifiers::default(),
+        text: String::from("a"),
+    }));
+    run_frame(&mut app1, &mut state1, &input1);
+    assert_eq!(app1.tab_count(), 0);
+
+    // Case B: 2 tabs open, active = 1 -> [Ctrl+Shift+W, 'a'] in one frame routes 'a' to remaining tab 0.
+    let (mut app2, _) = mock_app(TerminalConfig::default());
+    let mut state2 = StateStore::new();
+    let mut input2 = InputState::default();
+    run_frame(&mut app2, &mut state2, &input2);
+    input2.begin_frame();
+    input2.apply_event(UiEvent::Key(KeyEvent {
+        code: KEY_T,
+        symbol: Some('T'),
+        action: KeyAction::Pressed,
+        modifiers: ctrl_shift,
+        text: String::new(),
+    }));
+    run_frame(&mut app2, &mut state2, &input2);
+    assert_eq!(app2.tab_count(), 2);
+    assert_eq!(app2.active_tab_index(), 1);
+    input2.begin_frame();
+    input2.apply_event(UiEvent::Key(KeyEvent {
+        code: KEY_W,
+        symbol: Some('W'),
+        action: KeyAction::Pressed,
+        modifiers: ctrl_shift,
+        text: String::new(),
+    }));
+    input2.apply_event(UiEvent::Key(KeyEvent {
+        code: KEY_A,
+        symbol: Some('a'),
+        action: KeyAction::Pressed,
+        modifiers: Modifiers::default(),
+        text: String::from("a"),
+    }));
+    run_frame(&mut app2, &mut state2, &input2);
+    assert_eq!(app2.tab_count(), 1);
+    assert_eq!(app2.active_tab_index(), 0);
+    assert_eq!(app2.tabs()[0].session.as_mock().unwrap().written, b"a");
+
+    // Case C: 1 tab open -> [Ctrl+Shift+T, 'a'] in one frame routes 'a' to newly opened tab 1.
+    let (mut app3, _) = mock_app(TerminalConfig::default());
+    let mut state3 = StateStore::new();
+    let mut input3 = InputState::default();
+    run_frame(&mut app3, &mut state3, &input3);
+    input3.begin_frame();
+    input3.apply_event(UiEvent::Key(KeyEvent {
+        code: KEY_T,
+        symbol: Some('T'),
+        action: KeyAction::Pressed,
+        modifiers: ctrl_shift,
+        text: String::new(),
+    }));
+    input3.apply_event(UiEvent::Key(KeyEvent {
+        code: KEY_A,
+        symbol: Some('a'),
+        action: KeyAction::Pressed,
+        modifiers: Modifiers::default(),
+        text: String::from("a"),
+    }));
+    run_frame(&mut app3, &mut state3, &input3);
+    assert_eq!(app3.tab_count(), 2);
+    assert_eq!(app3.active_tab_index(), 1);
+    assert!(app3.tabs()[0].session.as_mock().unwrap().written.is_empty());
+    assert_eq!(app3.tabs()[1].session.as_mock().unwrap().written, b"a");
+}
+
+#[test]
+fn closing_earlier_inactive_tab_keeps_active_tab_selected() {
+    // MUST 3: 3 tabs open, active = 2, close tab 0 -> original tab 2 stays active at index 1.
+    let ctrl_shift = Modifiers {
+        ctrl: true,
+        shift: true,
+        ..Modifiers::default()
+    };
+    let (app, _) = mock_app(TerminalConfig::default());
+    let mut ta = TestApp::new(app, TestConfig::new(1024.0, 600.0)).expect("3-tab app");
+    ta.step();
+    feed_active(ta.app_mut(), b"\x1b]2;TabZero\x07zero\r\n");
+    ta.press_key(KEY_T, ctrl_shift);
+    feed_active(ta.app_mut(), b"\x1b]2;TabOne\x07one\r\n");
+    ta.press_key(KEY_T, ctrl_shift);
+    feed_active(ta.app_mut(), b"\x1b]2;TabTwo\x07two\r\n");
+    ta.step();
+
+    assert_eq!(ta.app().tab_count(), 3);
+    assert_eq!(ta.app().active_tab_index(), 2);
+    let kept_id = ta.app().tabs()[2].id;
+    assert_eq!(ta.app().tabs()[2].display_title(), "TabTwo");
+
+    // Click the close button of tab 0 ("Close TabZero").
+    let close0 = ta
+        .find_by_label("Close TabZero")
+        .expect("Close TabZero button")
+        .center();
+    ta.click_at(close0.x, close0.y);
+
+    assert_eq!(ta.app().tab_count(), 2);
+    assert_eq!(ta.app().active_tab_index(), 1);
+    assert_eq!(ta.app().tabs()[1].id, kept_id);
+    assert_eq!(ta.app().tabs()[1].display_title(), "TabTwo");
+}
+
+#[test]
+fn pty_drop_reaps_child_without_zombie_and_large_paste_is_nonblocking() {
+    // MUST 4a: Dropping a PtySession whose child delays briefly on SIGHUP reaps it without zombies.
+    let cfg = SessionConfig {
+        rows: 24,
+        cols: 80,
+        cell_pixels: (8, 16),
+        scrollback_lines: 500,
+        allow_clipboard_write: false,
+        cursor_shape: CursorShape::Block,
+        cursor_blink: true,
+        command: Some(vec![
+            String::from("/bin/sh"),
+            String::from("-c"),
+            String::from("trap 'sleep 0.03; exit 0' HUP; sleep 10"),
+        ]),
+        working_directory: None,
+    };
+    let session = PtySession::spawn(&cfg, None).expect("spawn trapping child");
+    let pid = session.child_pid();
+    fe_ulib::thread::sleep(Duration::from_millis(50));
+    let t0 = Instant::now();
+    drop(session);
+    let drop_elapsed = t0.elapsed();
+    assert!(
+        drop_elapsed < Duration::from_secs(2),
+        "PtySession::drop took too long: {drop_elapsed:?}"
+    );
+    let proc_stat = format!("/proc/{pid}/stat");
+    if let Ok(stat_txt) = std::fs::read_to_string(&proc_stat) {
+        assert!(
+            !stat_txt.contains(") Z "),
+            "child {pid} leaked as zombie: {stat_txt}"
+        );
+    }
+
+    // MUST 4b: Pasting 32 KiB into a non-reading sleep child must never block the UI thread.
+    let cfg_sleep = SessionConfig {
+        command: Some(vec![
+            String::from("/bin/sh"),
+            String::from("-c"),
+            String::from("sleep 5"),
+        ]),
+        ..cfg
+    };
+    let mut sess_sleep = PtySession::spawn(&cfg_sleep, None).expect("spawn sleep child");
+    let big_paste = vec![b'x'; 32 * 1024];
+    let t_write = Instant::now();
+    sess_sleep.write_input(&big_paste);
+    let write_elapsed = t_write.elapsed();
+    assert!(
+        write_elapsed < Duration::from_millis(200),
+        "write_input blocked UI thread for {write_elapsed:?}"
+    );
+    drop(sess_sleep);
+}
+
+#[test]
+fn preferences_live_toggle_cursor_blink_and_osc52_on_open_tab() {
+    // MUST 5: Start with cursor_blink=false and allow_clipboard_write=false, toggle both ON in Preferences.
+    let cfg = TerminalConfig {
+        cursor_blink: false,
+        allow_clipboard_write: false,
+        ..TerminalConfig::default()
+    };
+    let (app, _) = mock_app(cfg);
+    let mut ta = TestApp::new(app, TestConfig::new(1024.0, 600.0)).expect("prefs app");
+    ta.step();
+
+    // Initially OSC 52 is blocked and cursor does not blink.
+    feed_active(ta.app_mut(), b"\x1b]52;c;YmxvY2tlZA==\x07");
+    ta.advance_time(Duration::from_millis(700));
+    assert!(
+        ta.app().cursor_blink_visible(),
+        "cursor must stay steady when disabled"
+    );
+    assert_eq!(ta.app().last_clipboard_text(), "");
+
+    // Open Preferences via Ctrl+, and toggle both ON.
+    ta.press_key(
+        fe_abi::input::KEY_COMMA,
+        Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    );
+    assert!(ta.app().is_settings_open());
+
+    click_any_label(&mut ta, "Blinking cursor").expect("toggle blinking cursor");
+    click_any_label(&mut ta, "Allow programs to write clipboard (OSC 52)").expect("toggle OSC 52");
+    click_any_label(&mut ta, "Close").expect("close preferences");
+    assert!(!ta.app().is_settings_open());
+    assert!(ta.app().config().cursor_blink);
+    assert!(ta.app().config().allow_clipboard_write);
+
+    // Cursor blink must engage on the already-open tab after >530ms.
+    ta.advance_time(Duration::from_millis(600));
+    assert!(
+        !ta.app().cursor_blink_visible(),
+        "cursor blink must engage after enabling in Preferences"
+    );
+
+    // OSC 52 on the already-open tab must now update clipboard ("hello" = aGVsbG8=).
+    feed_active(ta.app_mut(), b"\x1b]52;c;aGVsbG8=\x07");
+    ta.step();
+    assert_eq!(ta.app().last_clipboard_text(), "hello");
+}
+
+#[test]
+fn search_updates_on_clear_and_resize_and_preserves_manual_scroll_on_output() {
+    // MUST 6: Search invalidates on clear & resize, and never yanks scrollback on new output.
+    let (app, _) = mock_app(TerminalConfig::default());
+    let mut ta = TestApp::new(app, TestConfig::new(1024.0, 600.0)).expect("search app");
+    ta.step();
+
+    for i in 0..80 {
+        let line = format!("row-{i:03} NEEDLE_TOKEN padding text here\r\n");
+        feed_active(ta.app_mut(), line.as_bytes());
+    }
+    ta.step();
+
+    ta.press_key(
+        KEY_F,
+        Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.type_text("NEEDLE_TOKEN");
+    ta.step();
+    assert_eq!(ta.app().search_match_count(), 80);
+
+    // Manually scroll up into history away from active_match.
+    ta.app_mut().tabs_mut()[0]
+        .session
+        .with_shared(|sh| sh.term.scroll_view(25));
+    let scrolled_offset = ta.app_mut().tabs_mut()[0]
+        .session
+        .with_shared(|sh| sh.term.view_offset());
+    assert!(scrolled_offset >= 20);
+
+    // Live output arrives: match count increases, but manual scroll offset is NOT snapped back!
+    feed_active(ta.app_mut(), b"extra live NEEDLE_TOKEN line\r\n");
+    ta.step();
+    assert_eq!(ta.app().search_match_count(), 81);
+    let offset_after_output = ta.app_mut().tabs_mut()[0]
+        .session
+        .with_shared(|sh| sh.term.view_offset());
+    assert!(
+        offset_after_output >= scrolled_offset,
+        "manual scrollback offset ({scrolled_offset}) was yanked to {offset_after_output} on live output"
+    );
+
+    // Resize reflow updates match coordinates cleanly without panics.
+    ta.resize(640.0, 400.0).expect("resize");
+    ta.step();
+    assert_eq!(ta.app().search_match_count(), 81);
+
+    // Focus terminal viewport while search stays open, then Ctrl+Shift+K clears matches immediately.
+    let vp = ta.app().last_viewport_rect();
+    ta.click_at(vp.x + 20.0, vp.y + 20.0);
+    ta.press_key(
+        fe_abi::input::KEY_K,
+        Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        },
+    );
+    ta.step();
+    assert_eq!(ta.app().search_match_count(), 0);
+}
+
+#[test]
+fn block_selection_and_scrollbar_thumb_drag_and_horizontal_wheel() {
+    // SHOULD 3 & SHOULD 5: Alt+drag block selection, scrollbar thumb drag, and horizontal wheel ignored.
+    let (app, _) = mock_app(TerminalConfig::default());
+    let mut ta = TestApp::new(app, TestConfig::new(1024.0, 600.0)).expect("block+scroll app");
+    ta.step();
+
+    for i in 0..80 {
+        let line = format!("COL1_{i:02} COL2_{i:02} COL3_{i:02}\r\n");
+        feed_active(ta.app_mut(), line.as_bytes());
+    }
+    ta.step();
+
+    // Pure horizontal wheel scroll must NOT change vertical scrollback offset.
+    let vp = ta.app().last_viewport_rect();
+    ta.move_to(vp.x + 40.0, vp.y + 40.0);
+    ta.scroll(24.0, 0.0);
+    let offset_after_horiz = ta.app_mut().tabs_mut()[0]
+        .session
+        .with_shared(|sh| sh.term.view_offset());
+    assert_eq!(
+        offset_after_horiz, 0,
+        "horizontal scroll must not move vertical scrollback"
+    );
+
+    // Drag the scrollbar thumb upward to scroll into history.
+    let sb = ta.find_by_label("Scrollback").expect("scrollbar widget");
+    let sb_x = sb.center().x;
+    let sb_bottom = sb.rect.bottom() - 10.0;
+    let sb_top = sb.rect.y + 10.0;
+    ta.drag(Point::new(sb_x, sb_bottom), Point::new(sb_x, sb_top));
+    let offset_after_drag = ta.app_mut().tabs_mut()[0]
+        .session
+        .with_shared(|sh| sh.term.view_offset());
+    assert!(
+        offset_after_drag > 0,
+        "dragging scrollbar thumb upward must scroll into history"
+    );
+
+    // Alt+drag rectangular block selection selects only columns 0..=3 across 3 rows.
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::default()
+    };
+    let start_pt = cell_center(ta.app(), 0, 0);
+    let end_pt = cell_center(ta.app(), 2, 3);
+    ta.send_event(UiEvent::PointerButton {
+        pos: start_pt,
+        button: PointerButton::Primary,
+        pressed: true,
+        clicks: 1,
+        modifiers: alt,
+    });
+    ta.send_event(UiEvent::PointerMove { pos: end_pt });
+    ta.send_event(UiEvent::PointerButton {
+        pos: end_pt,
+        button: PointerButton::Primary,
+        pressed: false,
+        clicks: 1,
+        modifiers: alt,
+    });
+    let block_txt = ta.app_mut().tabs_mut()[0]
+        .session
+        .with_shared(|sh| sh.term.selection_text())
+        .unwrap_or_default();
+    let lines: Vec<&str> = block_txt.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "block selection should span 3 rows: {block_txt:?}"
+    );
+    for l in &lines {
+        assert_eq!(
+            *l, "COL1",
+            "each block-selected row should only include columns 0..=3: {lines:?}"
+        );
+    }
 }

@@ -78,7 +78,7 @@ impl Default for TerminalAppOptions {
             config_path: TerminalConfig::default_path(),
             launch: LaunchArgs::default(),
             proxy: None,
-            link_opener: Box::new(SystemLinkOpener),
+            link_opener: Box::new(SystemLinkOpener::default()),
             use_mock_sessions: false,
         }
     }
@@ -126,11 +126,18 @@ pub struct Tab {
     /// Cached geometry for this tab.
     pub last_geom: Option<CellGeometry>,
     /// Cached palette theme signature so theme changes trigger `term.set_palette`.
-    applied_scheme_key: Option<(ColorScheme, bool, u32)>,
+    applied_scheme_key: Option<(ColorScheme, bool, u32, u32, u32)>,
     /// Search match cache.
     search_matches: Vec<Match>,
     active_match: Option<usize>,
-    search_query_key: (String, bool, u64),
+    /// `(query, case_sensitive, bytes_read, rows, cols, content_epoch)`.
+    search_query_key: (String, bool, u64, usize, usize, u64),
+    /// Monotonic counter bumped on screen clear or resize to invalidate search highlights.
+    content_epoch: u64,
+    /// Optional cursor shape preference applied until the program changes cursor shape via DECSCUSR.
+    cursor_shape_override: Option<CursorShape>,
+    /// Last cursor shape observed from `fe-term` to detect program DECSCUSR changes.
+    last_term_cursor_shape: CursorShape,
     /// Bell flash expiry timestamp (relative to `InputState::elapsed`).
     bell_until: Option<Duration>,
     /// Timestamp when synchronized update mode 2026 started.
@@ -289,6 +296,16 @@ impl TerminalApp {
             link_opener,
             use_mock_sessions: true,
         })
+    }
+
+    /// Current cursor blink visibility phase (for tests).
+    pub fn cursor_blink_visible(&self) -> bool {
+        self.cursor_blink_on
+    }
+
+    /// Last clipboard text written by the terminal (including OSC 52, for tests).
+    pub fn last_clipboard_text(&self) -> &str {
+        &self.last_clipboard
     }
 
     /// Active terminal configuration.
@@ -473,7 +490,10 @@ impl TerminalApp {
             applied_scheme_key: None,
             search_matches: Vec::new(),
             active_match: None,
-            search_query_key: (String::new(), false, u64::MAX),
+            search_query_key: (String::new(), false, u64::MAX, 0, 0, 0),
+            content_epoch: 0,
+            cursor_shape_override: None,
+            last_term_cursor_shape: self.config.cursor_shape,
             bell_until: None,
             sync_started: None,
             notice: None,
@@ -496,6 +516,8 @@ impl TerminalApp {
     fn apply_config_to_tabs(&mut self) {
         self.config.sanitize();
         let sb_lines = self.config.scrollback_lines;
+        self.cursor_blink_on = true;
+        self.last_blink_toggle = self.last_elapsed;
         for tab in &mut self.tabs {
             tab.applied_scheme_key = None;
             tab.renderer.invalidate_all();
@@ -554,7 +576,9 @@ impl TerminalApp {
             ui.close_window();
             return;
         }
-        if self.active_tab >= self.tabs.len() {
+        if idx < self.active_tab {
+            self.active_tab -= 1;
+        } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
     }
@@ -612,8 +636,10 @@ impl TerminalApp {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.session.with_shared(|sh| {
                 sh.term.clear_selection();
-                sh.term.feed(b"\x1b[3J\x1b[2J\x1b[H");
+                sh.term.clear_history();
+                sh.term.feed(b"\x1b[2J\x1b[H");
             });
+            tab.content_epoch = tab.content_epoch.wrapping_add(1);
             tab.renderer.invalidate_all();
         }
     }
@@ -631,7 +657,13 @@ impl TerminalApp {
     fn sync_tab_events_and_theme(&mut self, ui: &mut Ui<'_>, elapsed: Duration) {
         let theme = *ui.theme();
         let scheme = self.config.scheme;
-        let scheme_key = (scheme, theme.is_dark(), theme.colors.accent.premultiplied());
+        let scheme_key = (
+            scheme,
+            theme.is_dark(),
+            theme.colors.accent.premultiplied(),
+            theme.colors.surface.premultiplied(),
+            theme.colors.text.premultiplied(),
+        );
         let allow_osc52 = self.config.allow_clipboard_write;
 
         let mut set_clip: Option<String> = None;
@@ -731,15 +763,27 @@ impl TerminalApp {
             if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                 tab.search_matches.clear();
                 tab.active_match = None;
-                tab.search_query_key = (String::new(), self.search_case_sensitive, 0);
+                tab.search_query_key = (String::new(), self.search_case_sensitive, 0, 0, 0, 0);
             }
             return;
         }
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
-        let bytes = tab.session.with_shared(|sh| sh.bytes_read);
-        let key = (self.search_query.clone(), self.search_case_sensitive, bytes);
+        let (bytes, rows, cols) = tab
+            .session
+            .with_shared(|sh| (sh.bytes_read, sh.term.rows(), sh.term.cols()));
+        let epoch = tab.content_epoch;
+        let query_changed = tab.search_query_key.0 != self.search_query
+            || tab.search_query_key.1 != self.search_case_sensitive;
+        let key = (
+            self.search_query.clone(),
+            self.search_case_sensitive,
+            bytes,
+            rows,
+            cols,
+            epoch,
+        );
         if tab.search_query_key == key {
             return;
         }
@@ -755,14 +799,19 @@ impl TerminalApp {
         if tab.search_matches.is_empty() {
             tab.active_match = None;
         } else {
-            let idx = tab
-                .active_match
-                .map(|i| i.min(tab.search_matches.len() - 1))
-                .unwrap_or(tab.search_matches.len() - 1);
+            let idx = if query_changed {
+                tab.search_matches.len() - 1
+            } else {
+                tab.active_match
+                    .map(|i| i.min(tab.search_matches.len() - 1))
+                    .unwrap_or(tab.search_matches.len() - 1)
+            };
             tab.active_match = Some(idx);
-            let target_line = tab.search_matches[idx].start.line;
-            tab.session
-                .with_shared(|sh| sh.term.scroll_to_line(target_line));
+            if query_changed {
+                let target_line = tab.search_matches[idx].start.line;
+                tab.session
+                    .with_shared(|sh| sh.term.scroll_to_line(target_line));
+            }
         }
     }
 
@@ -844,16 +893,22 @@ impl TerminalApp {
             let close_id = ui.make_id(("tab_close", self.tabs[idx].id));
             let tab_id = ui.make_id(("tab_pill", self.tabs[idx].id));
 
+            let tab_hit_rect = RectF::new(
+                tab_rect.x,
+                tab_rect.y,
+                (close_rect.x - tab_rect.x - 2.0).max(16.0),
+                tab_rect.h,
+            );
             let close_resp = ui.interact(close_id, close_rect, true);
             ui.record_widget(close_id, "button", format!("Close {title}"), close_rect);
-            let tab_resp = ui.interact(tab_id, tab_rect, true);
-            ui.record_widget(tab_id, "tab", title.clone(), tab_rect);
+            let tab_resp = ui.interact(tab_id, tab_hit_rect, true);
+            ui.record_widget(tab_id, "tab", title.clone(), tab_hit_rect);
 
             if close_resp.clicked {
                 close_idx = Some(idx);
             } else if tab_resp.clicked {
                 switch_to = Some(idx);
-            } else if tab_resp.hovered
+            } else if (tab_resp.hovered || close_resp.hovered)
                 && ui.input().pointer.just_pressed == Some(PointerButton::Middle)
             {
                 close_idx = Some(idx);
@@ -1159,6 +1214,7 @@ impl TerminalApp {
             self.tabs[tab_idx]
                 .session
                 .resize_pty(geom.rows, geom.cols, cw, ch);
+            self.tabs[tab_idx].content_epoch = self.tabs[tab_idx].content_epoch.wrapping_add(1);
             self.tabs[tab_idx].renderer.invalidate_all();
         }
 
@@ -1192,11 +1248,8 @@ impl TerminalApp {
         // Handle pointer & keyboard interactions when no modal blocks input.
         if let Some(ref resp) = vp_resp {
             self.handle_viewport_pointer(ui, tab_idx, term_outer, geom, resp);
-            if !self.context_menu_open && ui.is_focused(vp_id) {
-                let current_idx = self.active_tab.min(self.tabs.len().saturating_sub(1));
-                if current_idx < self.tabs.len() {
-                    self.handle_terminal_keyboard(ui, current_idx);
-                }
+            if !self.context_menu_open && ui.is_focused(vp_id) && !self.tabs.is_empty() {
+                self.handle_terminal_keyboard(ui);
             }
         }
 
@@ -1226,6 +1279,7 @@ impl TerminalApp {
             self.tabs[tab_idx]
                 .session
                 .resize_pty(geom.rows, geom.cols, cw, ch);
+            self.tabs[tab_idx].content_epoch = self.tabs[tab_idx].content_epoch.wrapping_add(1);
             self.tabs[tab_idx].renderer.invalidate_all();
         }
 
@@ -1276,16 +1330,20 @@ impl TerminalApp {
         let hovered_link = self.hovered_link.clone();
         let blink_on = self.cursor_blink_on;
 
-        // We borrow FontSet from ui cleanly before mutating painter.
-        let fonts_ref = ui.font_set() as *const fe_font::FontSet;
-        let _ = fonts_ref; // Never use raw pointers (forbid unsafe).
-        // Instead, paint rows into a local command list or access via FontSet snapshot?
-        // Wait: `ui.painter()` borrows `ui` mutably, whereas `ui.font_set()` borrows `ui` immutably.
-        // We can collect PaintCmds into a temporary PaintList first, then push them onto `ui.painter()`!
         let mut row_cmds = fe_ui::PaintList::new();
         {
             let mut row_painter = fe_ui::Painter::new(&mut row_cmds, term_outer);
             let tab = &mut self.tabs[tab_idx];
+            let term_cur_shape = tab
+                .session
+                .with_shared(|sh| sh.term.cursor().map(|c| c.shape));
+            if let Some(cur_shape) = term_cur_shape
+                && cur_shape != tab.last_term_cursor_shape
+            {
+                tab.last_term_cursor_shape = cur_shape;
+                tab.cursor_shape_override = None;
+            }
+            let cursor_shape_override = tab.cursor_shape_override;
             let matches = &tab.search_matches;
             let active_match = tab.active_match;
             let overlays = OverlayInputs {
@@ -1298,6 +1356,7 @@ impl TerminalApp {
                 selection_color,
                 search_colors,
                 link_color,
+                cursor_shape_override,
             };
             let renderer = &mut tab.renderer;
             let fonts = ui.font_set();
@@ -1533,9 +1592,8 @@ impl TerminalApp {
             self.hovered_link = None;
         }
 
-        // Scroll wheel handling.
-        if (ptr.scroll_delta.y.abs() > 0.01 || ptr.scroll_delta.x.abs() > 0.01)
-            && ptr.pos.is_some_and(|p| term_outer.contains(p.x, p.y))
+        // Vertical scroll wheel handling (ignore pure horizontal gestures).
+        if ptr.scroll_delta.y.abs() > 0.01 && ptr.pos.is_some_and(|p| term_outer.contains(p.x, p.y))
         {
             if input.modifiers.ctrl {
                 if ptr.scroll_delta.y > 0.0 {
@@ -1765,7 +1823,7 @@ impl TerminalApp {
         }
     }
 
-    fn handle_terminal_keyboard(&mut self, ui: &mut Ui<'_>, tab_idx: usize) {
+    fn handle_terminal_keyboard(&mut self, ui: &mut Ui<'_>) {
         let keys = ui.input().keys.clone();
         let loose_text = ui.input().text.clone();
         let elapsed = ui.input().elapsed;
@@ -1777,42 +1835,48 @@ impl TerminalApp {
             if !ev.is_pressed_or_repeat() {
                 continue;
             }
+            if self.tabs.is_empty() {
+                break;
+            }
             // App-level shortcuts handled first (must not forward to child).
-            if self.try_handle_shortcut(ui, tab_idx, ev) {
+            if self.try_handle_shortcut(ui, ev) {
                 consumed_text_from_keys = true;
+                if self.tabs.is_empty() {
+                    break;
+                }
                 continue;
             }
 
             if !ev.text.is_empty() {
                 consumed_text_from_keys = true;
             }
+            let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+                break;
+            };
             if let Some(term_key) = translate_key(ev) {
                 let mods = to_term_mods(ev.modifiers);
-                let encoded = self.tabs[tab_idx]
+                let encoded = tab
                     .session
                     .with_shared(|sh| sh.term.encode_key(term_key, mods, &ev.text));
                 if !encoded.is_empty() {
                     if self.config.scroll_on_key {
-                        self.tabs[tab_idx]
-                            .session
-                            .with_shared(|sh| sh.term.scroll_to_bottom());
+                        tab.session.with_shared(|sh| sh.term.scroll_to_bottom());
                     }
-                    self.tabs[tab_idx].session.write_input(&encoded);
+                    tab.session.write_input(&encoded);
                     sent_any = true;
                 }
             }
         }
 
         // Direct text injection events (e.g. `TestApp::type_text` or IME text without KeyEvent).
-        if !consumed_text_from_keys && !loose_text.is_empty() {
+        if !consumed_text_from_keys
+            && !loose_text.is_empty()
+            && let Some(tab) = self.tabs.get_mut(self.active_tab)
+        {
             if self.config.scroll_on_key {
-                self.tabs[tab_idx]
-                    .session
-                    .with_shared(|sh| sh.term.scroll_to_bottom());
+                tab.session.with_shared(|sh| sh.term.scroll_to_bottom());
             }
-            self.tabs[tab_idx]
-                .session
-                .write_input(loose_text.as_bytes());
+            tab.session.write_input(loose_text.as_bytes());
             sent_any = true;
         }
 
@@ -1822,7 +1886,7 @@ impl TerminalApp {
         }
     }
 
-    fn try_handle_shortcut(&mut self, ui: &mut Ui<'_>, tab_idx: usize, ev: &KeyEvent) -> bool {
+    fn try_handle_shortcut(&mut self, ui: &mut Ui<'_>, ev: &KeyEvent) -> bool {
         let m = ev.modifiers;
 
         // Ctrl+Shift shortcuts.
@@ -1853,7 +1917,7 @@ impl TerminalApp {
                     return true;
                 }
                 KEY_W => {
-                    self.request_close_tab(tab_idx, ui);
+                    self.request_close_tab(self.active_tab, ui);
                     return true;
                 }
                 KEY_K => {
@@ -1924,37 +1988,38 @@ impl TerminalApp {
         }
 
         // Shift scrollback navigation when not on alternate screen.
-        if m.shift && !m.ctrl && !m.alt && !m.meta {
-            let on_alt = self.tabs[tab_idx]
-                .session
-                .with_shared(|sh| sh.term.alternate_screen());
+        if m.shift
+            && !m.ctrl
+            && !m.alt
+            && !m.meta
+            && let Some(tab) = self.tabs.get_mut(self.active_tab)
+        {
+            let on_alt = tab.session.with_shared(|sh| sh.term.alternate_screen());
             if !on_alt {
                 match ev.code {
                     KEY_PAGEUP => {
-                        self.tabs[tab_idx].session.with_shared(|sh| {
+                        tab.session.with_shared(|sh| {
                             let step = sh.term.rows().saturating_sub(1).max(1) as isize;
                             sh.term.scroll_view(step);
                         });
                         return true;
                     }
                     KEY_PAGEDOWN => {
-                        self.tabs[tab_idx].session.with_shared(|sh| {
+                        tab.session.with_shared(|sh| {
                             let step = sh.term.rows().saturating_sub(1).max(1) as isize;
                             sh.term.scroll_view(-step);
                         });
                         return true;
                     }
                     KEY_HOME => {
-                        self.tabs[tab_idx].session.with_shared(|sh| {
+                        tab.session.with_shared(|sh| {
                             let max = sh.term.history_len() as isize;
                             sh.term.scroll_view(max);
                         });
                         return true;
                     }
                     KEY_END => {
-                        self.tabs[tab_idx]
-                            .session
-                            .with_shared(|sh| sh.term.scroll_to_bottom());
+                        tab.session.with_shared(|sh| sh.term.scroll_to_bottom());
                         return true;
                     }
                     _ => {}
@@ -2129,16 +2194,8 @@ impl TerminalApp {
                     _ => CursorShape::Block,
                 };
                 // Apply immediately via DECSCUSR to active tabs.
-                let code = match (self.config.cursor_shape, self.config.cursor_blink) {
-                    (CursorShape::Block, true) => b"\x1b[1 q".as_slice(),
-                    (CursorShape::Block, false) => b"\x1b[2 q".as_slice(),
-                    (CursorShape::Underline, true) => b"\x1b[3 q".as_slice(),
-                    (CursorShape::Underline, false) => b"\x1b[4 q".as_slice(),
-                    (CursorShape::Bar, true) => b"\x1b[5 q".as_slice(),
-                    (CursorShape::Bar, false) => b"\x1b[6 q".as_slice(),
-                };
                 for tab in &mut self.tabs {
-                    tab.session.with_shared(|sh| sh.term.feed(code));
+                    tab.cursor_shape_override = Some(self.config.cursor_shape);
                 }
                 changed = true;
             }

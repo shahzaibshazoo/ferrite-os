@@ -1,5 +1,6 @@
 //! Terminal backend sessions: real `fe-ulib` PTY with 60 Hz wake throttling, plus mock backend for tests.
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -11,7 +12,7 @@ use fe_term::{Config as TermConfig, Event as TermEvent, Terminal};
 use fe_ui::Proxy;
 use fe_ulib::fs::File;
 use fe_ulib::io::{Read, Write};
-use fe_ulib::poll::{AsFd, POLLIN, poll, pollfd};
+use fe_ulib::poll::{AsFd, POLLIN, POLLOUT, poll, pollfd, set_nonblocking};
 use fe_ulib::process::{Child, Command, ExitStatus, Stdio};
 use fe_ulib::sync::Mutex;
 use fe_ulib::term::{Pty, WinSize, foreground, set_size};
@@ -23,6 +24,10 @@ pub const MAX_WAKE_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// Read chunk size used by the PTY reader thread.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+/// Maximum queued outgoing bytes buffered for non-blocking PTY master writes (1 MiB).
+const MAX_WRITE_QUEUE_BYTES: usize = 1024 * 1024;
+/// Maximum queued terminal events buffered between UI frames.
+const MAX_PENDING_EVENTS: usize = 64;
 
 /// Configuration for spawning a new PTY session.
 #[derive(Clone, Debug)]
@@ -61,8 +66,6 @@ pub struct TermShared {
     pub bytes_read: u64,
     /// Total `Proxy::wake()` notifications issued by the reader thread.
     pub wake_count: u64,
-    /// True when new bytes arrived after the last throttled wake and the UI still needs a flush.
-    pub dirty_since_wake: bool,
 }
 
 impl TermShared {
@@ -74,18 +77,79 @@ impl TermShared {
             read_error: None,
             bytes_read: 0,
             wake_count: 0,
-            dirty_since_wake: false,
+        }
+    }
+
+    /// Appends terminal events while coalescing repeated state events and capping queue length.
+    pub fn push_events(&mut self, events: Vec<TermEvent>) {
+        for ev in events {
+            match &ev {
+                TermEvent::Bell => {
+                    if self
+                        .pending_events
+                        .iter()
+                        .any(|e| matches!(e, TermEvent::Bell))
+                    {
+                        continue;
+                    }
+                }
+                TermEvent::ColorsChanged => {
+                    if self
+                        .pending_events
+                        .iter()
+                        .any(|e| matches!(e, TermEvent::ColorsChanged))
+                    {
+                        continue;
+                    }
+                }
+                TermEvent::Title(_) => {
+                    if let Some(slot) = self
+                        .pending_events
+                        .iter_mut()
+                        .rev()
+                        .find(|e| matches!(e, TermEvent::Title(_)))
+                    {
+                        *slot = ev;
+                        continue;
+                    }
+                }
+                TermEvent::WorkingDirectory(_) => {
+                    if let Some(slot) = self
+                        .pending_events
+                        .iter_mut()
+                        .rev()
+                        .find(|e| matches!(e, TermEvent::WorkingDirectory(_)))
+                    {
+                        *slot = ev;
+                        continue;
+                    }
+                }
+                TermEvent::ClipboardWrite { primary, .. } => {
+                    let is_primary = *primary;
+                    if let Some(slot) = self.pending_events.iter_mut().rev().find(|e| {
+                        matches!(e, TermEvent::ClipboardWrite { primary: p, .. } if *p == is_primary)
+                    }) {
+                        *slot = ev;
+                        continue;
+                    }
+                }
+            }
+            if self.pending_events.len() >= MAX_PENDING_EVENTS {
+                self.pending_events.remove(0);
+            }
+            self.pending_events.push(ev);
         }
     }
 }
 
-/// Live PTY-backed shell or command session with an asynchronous reader thread.
+/// Live PTY-backed shell or command session with an asynchronous reader/writer thread.
 pub struct PtySession {
     shared: Arc<Mutex<TermShared>>,
+    write_queue: Arc<Mutex<VecDeque<u8>>>,
     want_ui: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    stop_tx: Option<fe_ulib::io::PipeWriter>,
-    master_write: File,
+    ctrl_tx: Option<fe_ulib::io::PipeWriter>,
+    master_write: Option<File>,
     child: Option<Child>,
     child_pid: i32,
     is_custom_command: bool,
@@ -152,32 +216,42 @@ impl PtySession {
         let master_write = master_read
             .try_clone()
             .map_err(|e| format!("Could not clone terminal master descriptor ({e:?})."))?;
-        let reply_write = master_read
+        let bg_write = master_read
             .try_clone()
             .map_err(|e| format!("Could not clone terminal reply descriptor ({e:?})."))?;
 
-        let (stop_rx, stop_tx) =
-            fe_ulib::io::pipe().map_err(|e| format!("Could not create wakeup pipe ({e:?})."))?;
+        // Non-blocking master writes prevent UI freezes on large pastes and avoid deadlocks on drop.
+        let _ = set_nonblocking(&master_write, true);
+        let _ = set_nonblocking(&bg_write, true);
 
+        let (ctrl_rx, ctrl_tx) =
+            fe_ulib::io::pipe().map_err(|e| format!("Could not create wakeup pipe ({e:?})."))?;
+        let _ = set_nonblocking(&ctrl_rx, true);
+        let _ = set_nonblocking(&ctrl_tx, true);
+
+        // Keep OSC 52 emission and default cursor blink enabled inside `fe-term` so
+        // `TerminalApp` can toggle both preferences live across all open tabs.
         let mut term = Terminal::with_config(TermConfig {
             rows: cfg.rows,
             cols: cfg.cols,
             scrollback_lines: cfg.scrollback_lines,
             scrollback_bytes: 32 * 1024 * 1024,
-            allow_clipboard_write: cfg.allow_clipboard_write,
+            allow_clipboard_write: true,
             alternate_scroll: true,
             cursor_shape: cfg.cursor_shape,
-            cursor_blink: cfg.cursor_blink,
+            cursor_blink: true,
             ..TermConfig::default()
         });
         term.set_cell_pixels(cfg.cell_pixels.0, cfg.cell_pixels.1);
 
         let shared = Arc::new(Mutex::new(TermShared::new(term)));
+        let write_queue = Arc::new(Mutex::new(VecDeque::new()));
         let want_ui = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let total_wakes_atomic = Arc::new(AtomicU64::new(0));
 
         let shared_bg = Arc::clone(&shared);
+        let write_queue_bg = Arc::clone(&write_queue);
         let want_ui_bg = Arc::clone(&want_ui);
         let stop_bg = Arc::clone(&stop_flag);
         let wakes_bg = Arc::clone(&total_wakes_atomic);
@@ -187,9 +261,10 @@ impl PtySession {
             .spawn(move || {
                 pty_reader_loop(
                     master_read,
-                    reply_write,
-                    stop_rx,
+                    bg_write,
+                    ctrl_rx,
                     shared_bg,
+                    write_queue_bg,
                     want_ui_bg,
                     stop_bg,
                     proxy,
@@ -200,10 +275,11 @@ impl PtySession {
 
         Ok(PtySession {
             shared,
+            write_queue,
             want_ui,
             stop_flag,
-            stop_tx: Some(stop_tx),
-            master_write,
+            ctrl_tx: Some(ctrl_tx),
+            master_write: Some(master_write),
             child: Some(child),
             child_pid,
             is_custom_command: is_custom,
@@ -214,24 +290,45 @@ impl PtySession {
         })
     }
 
-    /// Writes bytes directly to the PTY master without locking the terminal model.
+    /// Writes bytes to the PTY master without ever blocking the UI thread.
+    ///
+    /// Small interactive keystrokes are written immediately via non-blocking I/O
+    /// when no prior output is queued; any bytes that would block (`EAGAIN`) are
+    /// buffered in a bounded queue and drained by the background thread on `POLLOUT`.
     pub fn write_input(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        let mut written = 0;
-        while written < data.len() {
-            match self.master_write.write(&data[written..]) {
-                Ok(0) => break,
-                Ok(n) => written += n,
-                Err(fe_ulib::Errno::EINTR) => continue,
-                Err(_) => break,
+        let mut queue = self.write_queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut offset = 0;
+        if queue.is_empty()
+            && let Some(ref mut writer) = self.master_write
+        {
+            while offset < data.len() {
+                match writer.write(&data[offset..]) {
+                    Ok(0) => break,
+                    Ok(n) => offset += n,
+                    Err(fe_ulib::Errno::EINTR) => continue,
+                    Err(fe_ulib::Errno::EAGAIN) => break,
+                    Err(_) => {
+                        offset = data.len();
+                        break;
+                    }
+                }
             }
+        }
+        if offset < data.len() {
+            enqueue_bounded(&mut queue, &data[offset..]);
+            drop(queue);
+            self.wake_io_thread();
         }
     }
 
     /// Updates PTY window dimensions (sending `SIGWINCH` to the foreground process group).
     pub fn resize_pty(&self, rows: usize, cols: usize, cell_w: u16, cell_h: u16) {
+        let Some(ref writer) = self.master_write else {
+            return;
+        };
         let win = WinSize {
             rows: rows.clamp(1, u16::MAX as usize) as u16,
             cols: cols.clamp(1, u16::MAX as usize) as u16,
@@ -242,7 +339,7 @@ impl PtySession {
                 .saturating_mul(usize::from(cell_h))
                 .min(u16::MAX as usize) as u16,
         };
-        let _ = set_size(&self.master_write, win);
+        let _ = set_size(writer, win);
     }
 
     /// Non-blocking check for whether the child process has exited.
@@ -270,7 +367,10 @@ impl PtySession {
         if self.is_custom_command {
             return true;
         }
-        matches!(foreground(&self.master_write), Ok(pgid) if pgid > 0 && pgid != self.child_pid)
+        let Some(ref writer) = self.master_write else {
+            return false;
+        };
+        matches!(foreground(writer), Ok(pgid) if pgid > 0 && pgid != self.child_pid)
     }
 
     /// Runs `f` with exclusive access to [`TermShared`], signaling the reader thread to yield promptly.
@@ -288,29 +388,123 @@ impl PtySession {
         &self.command_label
     }
 
+    /// Child process ID (for diagnostics and cleanup verification).
+    pub fn child_pid(&self) -> i32 {
+        self.child_pid
+    }
+
     /// Total wake calls emitted by the background reader thread.
     pub fn wake_count(&self) -> u64 {
         self.total_wakes_atomic.load(Ordering::Relaxed)
+    }
+
+    fn wake_io_thread(&mut self) {
+        if let Some(ref mut tx) = self.ctrl_tx {
+            let _ = tx.write(&[1u8]);
+        }
     }
 }
 
 impl Drop for PtySession {
     fn drop(&mut self) {
+        // Capture foreground process group before closing the master fd.
+        let fg_pgid = self
+            .master_write
+            .as_ref()
+            .and_then(|f| foreground(f).ok())
+            .filter(|&pgid| pgid > 0 && pgid != self.child_pid);
+
         self.stop_flag.store(true, Ordering::Release);
-        if let Some(mut tx) = self.stop_tx.take() {
+        if let Some(mut tx) = self.ctrl_tx.take() {
             let _ = tx.write(&[1u8]);
         }
-        // Best-effort SIGHUP to the child process group on close.
-        if self.exit_status.is_none() && self.child_pid > 0 {
-            let _ = fe_ulib::process::kill(-self.child_pid, fe_abi::process::SIGHUP);
-        }
+
+        // Join reader thread first so its master fds are closed too.
         if let Some(handle) = self.reader_handle.take() {
             let _ = handle.join();
         }
+        // Close our master fd so the slave immediately receives hangup/EOF.
+        self.master_write = None;
+
+        // Send SIGHUP to both the active foreground process group and the session leader group.
+        if self.exit_status.is_none() {
+            if let Some(pgid) = fg_pgid {
+                let _ = fe_ulib::process::kill(-pgid, fe_abi::process::SIGHUP);
+            }
+            if self.child_pid > 0 {
+                let _ = fe_ulib::process::kill(-self.child_pid, fe_abi::process::SIGHUP);
+            }
+        }
+
+        // Reap the child cleanly without leaking zombies, escalating to SIGKILL if it ignores SIGHUP.
         if let Some(mut child) = self.child.take()
             && self.exit_status.is_none()
         {
-            let _ = child.try_wait();
+            let mut reaped = false;
+            for _ in 0..30 {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        self.exit_status = Some(st);
+                        reaped = true;
+                        break;
+                    }
+                    Err(_) => {
+                        reaped = true;
+                        break;
+                    }
+                    Ok(None) => fe_ulib::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            if !reaped {
+                if let Some(pgid) = fg_pgid {
+                    let _ = fe_ulib::process::kill(-pgid, fe_abi::process::SIGKILL);
+                }
+                if self.child_pid > 0 {
+                    let _ = fe_ulib::process::kill(-self.child_pid, fe_abi::process::SIGKILL);
+                }
+                for _ in 0..20 {
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            self.exit_status = Some(st);
+                            break;
+                        }
+                        Err(_) => break,
+                        Ok(None) => fe_ulib::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn enqueue_bounded(queue: &mut VecDeque<u8>, bytes: &[u8]) {
+    let available = MAX_WRITE_QUEUE_BYTES.saturating_sub(queue.len());
+    if available == 0 {
+        return;
+    }
+    let take = bytes.len().min(available);
+    queue.extend(&bytes[..take]);
+}
+
+fn flush_write_queue(writer: &mut File, queue_lock: &Mutex<VecDeque<u8>>) {
+    let mut queue = queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !queue.is_empty() {
+        let (front, _) = queue.as_slices();
+        if front.is_empty() {
+            queue.make_contiguous();
+            continue;
+        }
+        match writer.write(front) {
+            Ok(0) => break,
+            Ok(n) => {
+                queue.drain(..n);
+            }
+            Err(fe_ulib::Errno::EINTR) => continue,
+            Err(fe_ulib::Errno::EAGAIN) => break,
+            Err(_) => {
+                queue.clear();
+                break;
+            }
         }
     }
 }
@@ -318,33 +512,42 @@ impl Drop for PtySession {
 #[allow(clippy::too_many_arguments)]
 fn pty_reader_loop(
     mut master_read: File,
-    mut reply_write: File,
-    stop_rx: fe_ulib::io::PipeReader,
+    mut bg_write: File,
+    mut ctrl_rx: fe_ulib::io::PipeReader,
     shared: Arc<Mutex<TermShared>>,
+    write_queue: Arc<Mutex<VecDeque<u8>>>,
     want_ui: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     proxy: Option<Proxy>,
     wakes_atomic: Arc<AtomicU64>,
 ) {
     let mut buf = alloc::vec![0u8; READ_CHUNK_BYTES];
+    let mut ctrl_buf = [0u8; 64];
     let mut last_wake: Option<Instant> = None;
+    let mut dirty_since_wake = false;
 
     while !stop_flag.load(Ordering::Acquire) {
-        let mut fds = [pollfd(&master_read, POLLIN), pollfd(&stop_rx, POLLIN)];
-        // When we deferred a wake due to the 60 Hz cap, wake once the interval elapses even if output stops.
-        let timeout = if last_wake.is_some() {
-            let needs_flush = shared.lock().map(|g| g.dirty_since_wake).unwrap_or(false);
-            if needs_flush {
-                let elapsed = last_wake.map(|t| t.elapsed()).unwrap_or(MAX_WAKE_INTERVAL);
-                Some(MAX_WAKE_INTERVAL.saturating_sub(elapsed))
-            } else {
-                None
-            }
+        let has_pending_writes = write_queue.lock().map(|q| !q.is_empty()).unwrap_or(false);
+
+        let timeout = if dirty_since_wake {
+            let elapsed = last_wake.map(|t| t.elapsed()).unwrap_or(MAX_WAKE_INTERVAL);
+            Some(MAX_WAKE_INTERVAL.saturating_sub(elapsed))
         } else {
             None
         };
 
-        let ready = match poll(&mut fds, timeout) {
+        let mut fds = [
+            pollfd(&master_read, POLLIN),
+            pollfd(&ctrl_rx, POLLIN),
+            pollfd(&bg_write, if has_pending_writes { POLLOUT } else { 0 }),
+        ];
+        let poll_slice = if has_pending_writes {
+            &mut fds[..3]
+        } else {
+            &mut fds[..2]
+        };
+
+        let ready = match poll(poll_slice, timeout) {
             Ok(n) => n,
             Err(fe_ulib::Errno::EINTR) => continue,
             Err(e) => {
@@ -359,18 +562,31 @@ fn pty_reader_loop(
             }
         };
 
-        if stop_flag.load(Ordering::Acquire) || (fds[1].revents & POLLIN != 0) {
+        if stop_flag.load(Ordering::Acquire) {
             break;
         }
 
+        if fds[1].revents & POLLIN != 0 {
+            while let Ok(n) = ctrl_rx.read(&mut ctrl_buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+        }
+
+        if has_pending_writes && (fds[2].revents & POLLOUT != 0) {
+            flush_write_queue(&mut bg_write, &write_queue);
+        }
+
         if ready == 0 {
-            // Throttle window expired with un-flushed output; issue one coalesced wake.
-            if let Ok(mut g) = shared.lock()
-                && g.dirty_since_wake
-            {
-                g.dirty_since_wake = false;
-                g.wake_count += 1;
-                drop(g);
+            if dirty_since_wake {
+                dirty_since_wake = false;
+                if let Ok(mut g) = shared.lock() {
+                    g.wake_count += 1;
+                }
                 last_wake = Some(Instant::now());
                 wakes_atomic.fetch_add(1, Ordering::Relaxed);
                 if let Some(p) = &proxy {
@@ -385,7 +601,6 @@ fn pty_reader_loop(
                 Ok(0) => {
                     if let Ok(mut g) = shared.lock() {
                         g.eof = true;
-                        g.dirty_since_wake = false;
                         g.wake_count += 1;
                     }
                     wakes_atomic.fetch_add(1, Ordering::Relaxed);
@@ -399,34 +614,39 @@ fn pty_reader_loop(
                     if want_ui.load(Ordering::Acquire) {
                         fe_ulib::thread::yield_now();
                     }
+                    let should_wake = match last_wake {
+                        None => true,
+                        Some(t) => t.elapsed() >= MAX_WAKE_INTERVAL,
+                    };
                     let replies = {
                         let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
                         g.term.feed(&buf[..n]);
                         g.bytes_read = g.bytes_read.saturating_add(n as u64);
                         let evs = g.term.take_events();
                         if !evs.is_empty() {
-                            g.pending_events.extend(evs);
+                            g.push_events(evs);
                         }
-                        g.dirty_since_wake = true;
+                        if should_wake {
+                            g.wake_count += 1;
+                        }
                         g.term.take_replies()
                     };
                     if !replies.is_empty() {
-                        let _ = reply_write.write_all(&replies);
-                    }
-                    let should_wake = match last_wake {
-                        None => true,
-                        Some(t) => t.elapsed() >= MAX_WAKE_INTERVAL,
-                    };
-                    if should_wake {
-                        if let Ok(mut g) = shared.lock() {
-                            g.dirty_since_wake = false;
-                            g.wake_count += 1;
+                        {
+                            let mut q = write_queue.lock().unwrap_or_else(|e| e.into_inner());
+                            enqueue_bounded(&mut q, &replies);
                         }
+                        flush_write_queue(&mut bg_write, &write_queue);
+                    }
+                    if should_wake {
+                        dirty_since_wake = false;
                         last_wake = Some(Instant::now());
                         wakes_atomic.fetch_add(1, Ordering::Relaxed);
                         if let Some(p) = &proxy {
                             p.wake();
                         }
+                    } else {
+                        dirty_since_wake = true;
                     }
                 }
                 Err(fe_ulib::Errno::EINTR) => continue,
@@ -434,7 +654,6 @@ fn pty_reader_loop(
                     // Linux and Ferrite PTYs return EIO when the slave closes.
                     if let Ok(mut g) = shared.lock() {
                         g.eof = true;
-                        g.dirty_since_wake = false;
                         g.wake_count += 1;
                     }
                     wakes_atomic.fetch_add(1, Ordering::Relaxed);
@@ -447,7 +666,6 @@ fn pty_reader_loop(
                     if let Ok(mut g) = shared.lock() {
                         g.eof = true;
                         g.read_error = Some(format!("Terminal connection closed ({e:?})."));
-                        g.dirty_since_wake = false;
                         g.wake_count += 1;
                     }
                     wakes_atomic.fetch_add(1, Ordering::Relaxed);
@@ -511,10 +729,10 @@ impl MockSession {
             cols: cfg.cols,
             scrollback_lines: cfg.scrollback_lines,
             scrollback_bytes: 32 * 1024 * 1024,
-            allow_clipboard_write: cfg.allow_clipboard_write,
+            allow_clipboard_write: true,
             alternate_scroll: true,
             cursor_shape: cfg.cursor_shape,
-            cursor_blink: cfg.cursor_blink,
+            cursor_blink: true,
             ..TermConfig::default()
         });
         term.set_cell_pixels(cfg.cell_pixels.0, cfg.cell_pixels.1);
@@ -534,7 +752,7 @@ impl MockSession {
         self.shared.bytes_read = self.shared.bytes_read.saturating_add(bytes.len() as u64);
         let evs = self.shared.term.take_events();
         if !evs.is_empty() {
-            self.shared.pending_events.extend(evs);
+            self.shared.push_events(evs);
         }
         let replies = self.shared.term.take_replies();
         if !replies.is_empty() {
@@ -568,10 +786,10 @@ impl TabSession {
             cols: cfg.cols,
             scrollback_lines: cfg.scrollback_lines,
             scrollback_bytes: 32 * 1024 * 1024,
-            allow_clipboard_write: cfg.allow_clipboard_write,
+            allow_clipboard_write: true,
             alternate_scroll: true,
             cursor_shape: cfg.cursor_shape,
-            cursor_blink: cfg.cursor_blink,
+            cursor_blink: true,
             ..TermConfig::default()
         });
         term.set_cell_pixels(cfg.cell_pixels.0, cfg.cell_pixels.1);

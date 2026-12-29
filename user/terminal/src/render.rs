@@ -130,6 +130,8 @@ pub struct OverlayInputs<'a> {
     pub search_colors: (Color, Color),
     /// Link hover underline color.
     pub link_color: Color,
+    /// Optional user preference cursor shape override (applied without injecting PTY bytes).
+    pub cursor_shape_override: Option<CursorShape>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -378,7 +380,7 @@ fn build_row_overlay_sig(
         };
         CursorSig {
             col: c.col,
-            shape: c.shape,
+            shape: overlays.cursor_shape_override.unwrap_or(c.shape),
             wide: c.wide,
             focused: overlays.window_focused,
             visible,
@@ -671,6 +673,17 @@ fn rasterize_row(
                                     &mut canvas,
                                 );
                             }
+                            for mark in view_row.marks(cur.col) {
+                                glyph_cache.draw_cell(
+                                    fonts,
+                                    mark,
+                                    cstyle,
+                                    &geom.metrics,
+                                    cx,
+                                    0,
+                                    &mut canvas,
+                                );
+                            }
                         }
                     }
                     CursorShape::Underline => {
@@ -818,6 +831,9 @@ fn fill_solid_rect(
     let x1 = (x + w).clamp(0, buf_w) as usize;
     let y0 = y.clamp(0, buf_h) as usize;
     let y1 = (y + h).clamp(0, buf_h) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
     let stride = buf_w as usize;
     for row in y0..y1 {
         let start = row * stride + x0;
@@ -850,6 +866,9 @@ fn blend_rect(
     let x1 = (x + w).clamp(0, buf_w) as usize;
     let y0 = y.clamp(0, buf_h) as usize;
     let y1 = (y + h).clamp(0, buf_h) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
     let stride = buf_w as usize;
     for row in y0..y1 {
         let slice = &mut pixels[row * stride + x0..row * stride + x1];

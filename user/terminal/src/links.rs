@@ -5,6 +5,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use fe_term::Terminal;
+use fe_ulib::process::Child;
+
+/// Maximum number of background `open` helper handles kept before force-reaping finished ones.
+const MAX_TRACKED_CHILDREN: usize = 32;
 
 /// A clickable link span on a single terminal view row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,21 +31,44 @@ pub trait LinkOpener {
     fn open(&mut self, uri: &str) -> core::result::Result<(), String>;
 }
 
-/// Default link opener that spawns `open <uri>` without blocking the UI thread.
+/// Default link opener that spawns `open <uri>` without blocking the UI thread
+/// and reaps finished child processes so zombies never accumulate.
 #[derive(Default)]
-pub struct SystemLinkOpener;
+pub struct SystemLinkOpener {
+    children: Vec<Child>,
+}
+
+impl SystemLinkOpener {
+    /// Reaps any already-exited `open` helper processes without blocking.
+    pub fn reap_finished(&mut self) {
+        self.children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+}
+
+impl Drop for SystemLinkOpener {
+    fn drop(&mut self) {
+        self.reap_finished();
+    }
+}
 
 impl LinkOpener for SystemLinkOpener {
     fn open(&mut self, uri: &str) -> core::result::Result<(), String> {
         validate_uri(uri)?;
+        self.reap_finished();
         let mut cmd = fe_ulib::process::Command::new("open");
         cmd.arg("--").arg(uri);
         cmd.stdin(fe_ulib::process::Stdio::null());
         cmd.stdout(fe_ulib::process::Stdio::null());
         cmd.stderr(fe_ulib::process::Stdio::null());
-        cmd.spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Could not open link '{uri}' ({e:?})."))
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Could not open link '{uri}' ({e:?})."))?;
+        if self.children.len() >= MAX_TRACKED_CHILDREN {
+            self.reap_finished();
+        }
+        self.children.push(child);
+        Ok(())
     }
 }
 
@@ -50,14 +77,17 @@ pub fn validate_uri(uri: &str) -> core::result::Result<(), String> {
     if uri.is_empty() || uri.len() > 2048 {
         return Err("Link address is empty or too long.".into());
     }
-    if uri.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if uri.chars().any(char::is_control) {
         return Err("Link address contains invalid control characters.".into());
     }
-    let allowed = ["http://", "https://", "file://", "ftp://", "mailto:"];
-    if !allowed
-        .iter()
-        .any(|scheme| uri.len() > scheme.len() && uri[..scheme.len()].eq_ignore_ascii_case(scheme))
-    {
+    let allowed: [&[u8]; 5] = [b"http://", b"https://", b"file://", b"ftp://", b"mailto:"];
+    let bytes = uri.as_bytes();
+    if !allowed.iter().any(|scheme| {
+        bytes.len() > scheme.len()
+            && bytes
+                .get(..scheme.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    }) {
         return Err("Only http, https, file, ftp, and mailto links can be opened.".into());
     }
     Ok(())
@@ -108,7 +138,7 @@ pub fn link_at(term: &Terminal, row: usize, col: usize) -> Option<DetectedLink> 
 
 /// Scans `cells` on `row` for plain-text URLs (`http://`, `https://`, `file://`, `ftp://`, `mailto:`).
 pub fn detect_row_urls(cells: &[fe_term::Cell], row: usize) -> Vec<DetectedLink> {
-    // Map character index in flattened string back to cell column.
+    // Map byte offset in flattened string back to cell column.
     let mut text = String::with_capacity(cells.len());
     let mut byte_to_col: Vec<(usize, usize)> = Vec::with_capacity(cells.len());
     for (col, cell) in cells.iter().enumerate() {
@@ -120,25 +150,35 @@ pub fn detect_row_urls(cells: &[fe_term::Cell], row: usize) -> Vec<DetectedLink>
         byte_to_col.push((byte_start, col));
     }
 
-    let prefixes = ["https://", "http://", "file://", "ftp://", "mailto:"];
+    let prefixes: [&[u8]; 5] = [b"https://", b"http://", b"file://", b"ftp://", b"mailto:"];
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let matched = prefixes
-            .iter()
-            .find(|p| i + p.len() < bytes.len() && text[i..i + p.len()].eq_ignore_ascii_case(p));
+        let matched = prefixes.iter().find(|p| {
+            i + p.len() < bytes.len()
+                && bytes
+                    .get(i..i + p.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(p))
+        });
         let Some(prefix) = matched else {
-            i += 1;
+            // Advance by one full UTF-8 character so `i` always remains on a char boundary.
+            let step = text[i..].chars().next().map_or(1, char::len_utf8);
+            i += step;
             continue;
         };
+        // Scan forward by characters until whitespace, box-drawing/delimiters, or control chars.
         let mut end = i + prefix.len();
-        while end < bytes.len() {
-            let b = bytes[end];
-            if b <= b' ' || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'`' | b'|') {
+        for (rel_off, ch) in text[i + prefix.len()..].char_indices() {
+            let stop = ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '|')
+                || ('\u{2500}'..='\u{259F}').contains(&ch);
+            if stop {
+                end = i + prefix.len() + rel_off;
                 break;
             }
-            end += 1;
+            end = i + prefix.len() + rel_off + ch.len_utf8();
         }
         // Trim trailing sentence punctuation while keeping balanced parentheses.
         let trimmed_end = trim_url_end(&text[i..end]) + i;
@@ -159,7 +199,7 @@ pub fn detect_row_urls(cells: &[fe_term::Cell], row: usize) -> Vec<DetectedLink>
             i = trimmed_end;
             continue;
         }
-        i = end;
+        i = end.max(i + 1);
     }
     out
 }
@@ -174,10 +214,12 @@ fn byte_offset_to_col(map: &[(usize, usize)], byte_idx: usize) -> usize {
 fn trim_url_end(s: &str) -> usize {
     let mut end = s.len();
     while end > 0 {
-        let last = s.as_bytes()[end - 1];
-        match last {
-            b'.' | b',' | b';' | b':' | b'!' | b'?' => end -= 1,
-            b')' => {
+        let Some(ch) = s[..end].chars().next_back() else {
+            break;
+        };
+        match ch {
+            '.' | ',' | ';' | ':' | '!' | '?' => end -= ch.len_utf8(),
+            ')' => {
                 let slice = &s[..end];
                 let opens = slice.bytes().filter(|&b| b == b'(').count();
                 let closes = slice.bytes().filter(|&b| b == b')').count();
@@ -187,7 +229,7 @@ fn trim_url_end(s: &str) -> usize {
                     break;
                 }
             }
-            b']' => {
+            ']' => {
                 let slice = &s[..end];
                 let opens = slice.bytes().filter(|&b| b == b'[').count();
                 let closes = slice.bytes().filter(|&b| b == b']').count();

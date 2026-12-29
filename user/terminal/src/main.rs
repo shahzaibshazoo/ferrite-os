@@ -55,7 +55,10 @@ fn main() -> i32 {
         title,
         icon: String::from("terminal"),
         size: Size::new(config.window_width, config.window_height),
-        min_size: Size::new(420.0, 280.0),
+        min_size: Size::new(
+            terminal::config::MIN_WINDOW_WIDTH,
+            terminal::config::MIN_WINDOW_HEIGHT,
+        ),
         max_size: Size::new(0.0, 0.0),
         kind: WindowKind::Normal,
         theme: None,
@@ -68,7 +71,7 @@ fn main() -> i32 {
             config_path,
             launch,
             proxy: Some(proxy),
-            link_opener: Box::new(SystemLinkOpener),
+            link_opener: Box::new(SystemLinkOpener::default()),
             use_mock_sessions: false,
         })
     });
