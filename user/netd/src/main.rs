@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 
 mod config;
+mod iface;
 mod sys_if;
 
 fe_ulib::entry!(main);
