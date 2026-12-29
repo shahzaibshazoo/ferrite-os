@@ -283,11 +283,8 @@ fn is_table_separator(trimmed: &str) -> bool {
 }
 
 fn split_table_row(trimmed: &str) -> Vec<String> {
-    let inner = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or(trimmed);
+    let without_prefix = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = without_prefix.strip_suffix('|').unwrap_or(without_prefix);
     inner
         .split('|')
         .map(|cell| cell.trim().to_string())
@@ -332,21 +329,23 @@ pub fn parse_inlines(text: &str) -> Vec<Inline> {
             continue;
         }
 
-        // Link: [label](target)
+        // Link: [label](target) — reject nested/unclosed brackets inside label
         if bytes[i] == b'['
             && let Some(close_br) = text[i + 1..].find("](")
         {
-            let target_start = i + 1 + close_br + 2;
-            if let Some(close_pa) = text[target_start..].find(')') {
-                flush(&mut buf, &mut out);
-                let label = &text[i + 1..i + 1 + close_br];
-                let target = &text[target_start..target_start + close_pa];
-                out.push(Inline::Link {
-                    label: label.to_string(),
-                    target: target.to_string(),
-                });
-                i = target_start + close_pa + 1;
-                continue;
+            let label = &text[i + 1..i + 1 + close_br];
+            if !label.contains('[') && !label.contains(']') {
+                let target_start = i + 1 + close_br + 2;
+                if let Some(close_pa) = text[target_start..].find(')') {
+                    flush(&mut buf, &mut out);
+                    let target = &text[target_start..target_start + close_pa];
+                    out.push(Inline::Link {
+                        label: label.to_string(),
+                        target: target.to_string(),
+                    });
+                    i = target_start + close_pa + 1;
+                    continue;
+                }
             }
         }
 

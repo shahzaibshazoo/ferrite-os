@@ -291,12 +291,17 @@ pub fn draw_tour_illustration(ui: &mut Ui<'_>, page_index: usize, area: RectF) {
 /// Page 1: Miniature desktop with centered Launcher search overlay.
 fn draw_page1_launcher(ui: &mut Ui<'_>, area: RectF) {
     let colors = *ui.colors();
-    let frame = RectF::new(area.x, area.y, area.w, (area.h - 32.0).max(160.0));
+    let frame = RectF::new(
+        area.x,
+        area.y,
+        area.w,
+        (area.h - 28.0).clamp(90.0, (area.h - 28.0).max(90.0)),
+    );
     let work = draw_mini_desktop_frame(ui, frame, "12:40");
 
     // Subtle dimmed backdrop behind launcher
     let lw = (work.w * 0.56).clamp(190.0, 310.0);
-    let lh = (work.h * 0.80).clamp(130.0, 200.0);
+    let lh = (work.h * 0.84).clamp(72.0, work.h.max(72.0));
     let lx = work.x + (work.w - lw) * 0.5;
     let ly = work.y + (work.h - lh) * 0.45;
     let lrect = RectF::new(lx, ly, lw, lh);
@@ -407,7 +412,12 @@ fn draw_page1_launcher(ui: &mut Ui<'_>, area: RectF) {
 /// Page 2: Miniature desktop with two snapped windows side-by-side.
 fn draw_page2_snapping(ui: &mut Ui<'_>, area: RectF) {
     let colors = *ui.colors();
-    let frame = RectF::new(area.x, area.y, area.w, (area.h - 32.0).max(160.0));
+    let frame = RectF::new(
+        area.x,
+        area.y,
+        area.w,
+        (area.h - 28.0).clamp(90.0, (area.h - 28.0).max(90.0)),
+    );
     let work = draw_mini_desktop_frame(ui, frame, "12:42");
 
     let gap = 8.0_f32;
@@ -496,14 +506,19 @@ fn draw_page2_snapping(ui: &mut Ui<'_>, area: RectF) {
 /// Page 3: Miniature desktop showing Files window and Save dialog.
 fn draw_page3_files(ui: &mut Ui<'_>, area: RectF) {
     let colors = *ui.colors();
-    let frame = RectF::new(area.x, area.y, area.w, (area.h - 32.0).max(160.0));
+    let frame = RectF::new(
+        area.x,
+        area.y,
+        area.w,
+        (area.h - 28.0).clamp(90.0, (area.h - 28.0).max(90.0)),
+    );
     let work = draw_mini_desktop_frame(ui, frame, "12:45");
 
     let files_rect = RectF::new(
         work.x + 4.0,
         work.y + 2.0,
         (work.w * 0.80).max(160.0),
-        (work.h * 0.84).max(110.0),
+        (work.h * 0.86).clamp(64.0, work.h.max(64.0)),
     );
     let body = draw_mini_window(ui, files_rect, "Files - /home/alex/Documents", false, false);
 
@@ -648,7 +663,12 @@ fn draw_page3_files(ui: &mut Ui<'_>, area: RectF) {
 /// Page 4: Miniature SSH & SFTP connection diagram from laptop to Raspberry Pi 4.
 fn draw_page4_ssh(ui: &mut Ui<'_>, area: RectF) {
     let colors = *ui.colors();
-    let frame = RectF::new(area.x, area.y, area.w, (area.h - 32.0).max(160.0));
+    let frame = RectF::new(
+        area.x,
+        area.y,
+        area.w,
+        (area.h - 28.0).clamp(90.0, (area.h - 28.0).max(90.0)),
+    );
     {
         let mut p = ui.painter();
         p.fill_round_rect(frame, 10.0, colors.desktop);
@@ -659,7 +679,7 @@ fn draw_page4_ssh(ui: &mut Ui<'_>, area: RectF) {
         frame.x + pad,
         frame.y + pad,
         (frame.w - pad * 2.0).max(120.0),
-        (frame.h - pad * 2.0).max(100.0),
+        (frame.h - pad * 2.0).max(40.0),
     );
 
     let bridge_w = (inner.w * 0.24).clamp(84.0, 130.0);
@@ -865,7 +885,12 @@ fn draw_page4_ssh(ui: &mut Ui<'_>, area: RectF) {
 /// Page 5: Miniature Remote Desktop (VNC over SSH) + 6 built-in Themes & Accents showcase.
 fn draw_page5_remote_and_themes(ui: &mut Ui<'_>, area: RectF) {
     let colors = *ui.colors();
-    let frame = RectF::new(area.x, area.y, area.w, (area.h - 32.0).max(160.0));
+    let frame = RectF::new(
+        area.x,
+        area.y,
+        area.w,
+        (area.h - 28.0).clamp(90.0, (area.h - 28.0).max(90.0)),
+    );
     {
         let mut p = ui.painter();
         p.fill_round_rect(frame, 10.0, colors.desktop);
@@ -876,7 +901,7 @@ fn draw_page5_remote_and_themes(ui: &mut Ui<'_>, area: RectF) {
         frame.x + pad,
         frame.y + pad,
         (frame.w - pad * 2.0).max(120.0),
-        (frame.h - pad * 2.0).max(100.0),
+        (frame.h - pad * 2.0).max(40.0),
     );
     let gap = 12.0_f32;
     let left_w = ((inner.w - gap) * 0.48).max(120.0);

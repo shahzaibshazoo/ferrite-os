@@ -8,13 +8,15 @@ use core::time::Duration;
 use fe_abi::input::{
     KEY_ENTER, KEY_ESC, KEY_F, KEY_F1, KEY_KPENTER, KEY_LEFT, KEY_RIGHT, KEY_SLASH,
 };
-use fe_font::{Align, Ellipsis, Family, LayoutOptions, TextStyle, Weight, Wrap, layout_text};
+use fe_font::{
+    Align, Ellipsis, Family, LayoutOptions, TextStyle, Weight, Wrap, layout_text, measure,
+};
 use fe_gfx::{Color, Point, RectF};
 use fe_ui::{App, Length, Size, StackLayout, TextFieldOptions, ToastKind, Ui};
 
 use crate::config::{HelpConfig, HelpMode};
 use crate::corpus::{HelpCategory, HelpCorpus, SearchHit};
-use crate::markdown::{Block, extract_links, inlines_to_plain};
+use crate::markdown::{Block, Inline, extract_links, inlines_to_plain, parse_inlines};
 use crate::tour::{TOUR_PAGE_COUNT, TOUR_PAGES, draw_tour_illustration};
 use crate::worker::{HelpWorker, WorkerEvent};
 
@@ -71,6 +73,9 @@ pub struct HelpApp {
     focus_search_next: bool,
 
     worker: Option<HelpWorker>,
+    disk_load_pending: bool,
+    search_pending: bool,
+    pending_initial_topic: Option<String>,
     error_banner: Option<String>,
     toast_msg: Option<(String, ToastKind, f32)>,
 }
@@ -86,10 +91,23 @@ impl HelpApp {
         use_worker: bool,
     ) -> HelpApp {
         config.clamp_in_place();
-        let corpus = HelpCorpus::builtin();
+        let mut corpus = HelpCorpus::builtin();
+        let mut error_banner = None;
 
-        let resolved_slug = initial_topic
-            .and_then(|t| corpus.resolve_topic(t))
+        // If running synchronously (tests) and a disk dir was specified, load it before resolving topic.
+        if !use_worker
+            && let Some((dir, warn_missing)) = docs_dir
+            && let Err(msg) = corpus.merge_from_dir(dir)
+            && warn_missing
+        {
+            error_banner = Some(msg);
+        }
+
+        let clean_topic = initial_topic.map(str::trim).filter(|t| !t.is_empty());
+        let initial_match = clean_topic.and_then(|t| corpus.resolve_topic(t));
+
+        let resolved_slug = initial_match
+            .clone()
             .or_else(|| {
                 if corpus.by_slug(&config.last_page).is_some() {
                     Some(config.last_page.clone())
@@ -99,10 +117,17 @@ impl HelpApp {
             })
             .unwrap_or_else(|| String::from("getting-started"));
 
-        let mut error_banner = None;
-        if let Some(topic) = initial_topic
-            && !topic.trim().is_empty()
-            && corpus.resolve_topic(topic).is_none()
+        let disk_load_pending = use_worker && docs_dir.is_some();
+        let pending_initial_topic = if disk_load_pending && initial_match.is_none() {
+            clean_topic.map(String::from)
+        } else {
+            None
+        };
+
+        if let Some(topic) = clean_topic
+            && initial_match.is_none()
+            && pending_initial_topic.is_none()
+            && error_banner.is_none()
         {
             error_banner = Some(format!(
                 "No help page matched '{topic}'. Showing Getting Started instead."
@@ -119,7 +144,7 @@ impl HelpApp {
             None
         };
 
-        let mut app = HelpApp {
+        HelpApp {
             last_window_size: (config.window_width, config.window_height),
             config,
             persist_config,
@@ -136,20 +161,12 @@ impl HelpApp {
             search_hits: Vec::new(),
             focus_search_next: false,
             worker,
+            disk_load_pending,
+            search_pending: false,
+            pending_initial_topic,
             error_banner,
             toast_msg: None,
-        };
-
-        // If running synchronously (tests) and a disk dir was specified, load it directly.
-        if !use_worker
-            && let Some((dir, warn_missing)) = docs_dir
-            && let Err(msg) = app.corpus.merge_from_dir(dir)
-            && warn_missing
-        {
-            app.error_banner = Some(msg);
         }
-
-        app
     }
 
     pub fn mode(&self) -> HelpMode {
@@ -195,7 +212,8 @@ impl HelpApp {
 
     /// Opens a help page by slug, pushing onto Back/Forward history.
     pub fn open_page(&mut self, slug: &str) {
-        let norm = slug.trim().trim_end_matches(".md");
+        let trimmed = slug.trim();
+        let norm = trimmed.strip_suffix(".md").unwrap_or(trimmed);
         if self.corpus.by_slug(norm).is_none() {
             self.error_banner = Some(format!(
                 "Help page '{norm}' was not found. Choose a topic from the sidebar."
@@ -257,10 +275,10 @@ impl HelpApp {
     }
 
     fn poll_worker(&mut self, ui: &mut Ui<'_>) {
-        let Some(ref worker) = self.worker else {
-            return;
+        let events = match self.worker {
+            Some(ref worker) => worker.poll_events(),
+            None => return,
         };
-        let events = worker.poll_events();
         for ev in events {
             match ev {
                 WorkerEvent::DiskLoaded {
@@ -268,13 +286,24 @@ impl HelpApp {
                     loaded_count,
                     warning,
                 } => {
+                    self.disk_load_pending = false;
                     self.corpus = corpus;
                     if let Some(msg) = warning {
                         self.error_banner = Some(msg);
-                    } else if loaded_count > 0 {
-                        // Re-run active search against refreshed disk corpus
-                        if !self.search_query.trim().is_empty() {
-                            self.search_seq = self.search_seq.saturating_add(1);
+                    }
+                    if let Some(topic) = self.pending_initial_topic.take() {
+                        if let Some(slug) = self.corpus.resolve_topic(&topic) {
+                            self.open_page(&slug);
+                        } else if self.error_banner.is_none() {
+                            self.error_banner = Some(format!(
+                                "No help page matched '{topic}'. Showing Getting Started instead."
+                            ));
+                        }
+                    }
+                    if loaded_count > 0 && !self.search_query.trim().is_empty() {
+                        self.search_seq = self.search_seq.saturating_add(1);
+                        self.search_pending = true;
+                        if let Some(ref worker) = self.worker {
                             worker.request_search(self.search_seq, self.search_query.clone());
                         }
                     }
@@ -282,6 +311,7 @@ impl HelpApp {
                 }
                 WorkerEvent::SearchReady { seq, query, hits } => {
                     if seq == self.search_seq && query.trim() == self.search_query.trim() {
+                        self.search_pending = false;
                         self.search_hits = hits;
                         ui.request_repaint();
                     }
@@ -297,13 +327,16 @@ impl HelpApp {
         }
         self.last_searched_query = trimmed.clone();
         if trimmed.is_empty() {
+            self.search_pending = false;
             self.search_hits.clear();
             return;
         }
         if let Some(ref worker) = self.worker {
             self.search_seq = self.search_seq.saturating_add(1);
+            self.search_pending = true;
             worker.request_search(self.search_seq, trimmed);
         } else {
+            self.search_pending = false;
             self.search_hits = self.corpus.search(&trimmed);
         }
     }
@@ -313,6 +346,142 @@ impl HelpApp {
             self.config.save_default();
             self.config_dirty = false;
         }
+    }
+
+    fn inline_style_for(
+        ui: &Ui<'_>,
+        inline: &Inline,
+        base_color: Color,
+    ) -> (TextStyle, bool, bool) {
+        let colors = *ui.colors();
+        match inline {
+            Inline::Text(_) => (
+                ui.fonts().body.color(base_color.premultiplied()),
+                false,
+                false,
+            ),
+            Inline::Bold(_) => (
+                ui.fonts().strong.color(base_color.premultiplied()),
+                false,
+                false,
+            ),
+            Inline::Italic(_) => (
+                ui.fonts().emphasis.color(base_color.premultiplied()),
+                false,
+                false,
+            ),
+            Inline::Code(_) => (
+                TextStyle {
+                    family: Family::Mono,
+                    size: (ui.fonts().body.size - 0.5).max(11.0),
+                    color: colors.accent_text.premultiplied(),
+                    ..ui.fonts().mono
+                },
+                true,
+                false,
+            ),
+            Inline::Link { .. } => (
+                ui.fonts().strong.color(colors.accent_text.premultiplied()),
+                false,
+                true,
+            ),
+        }
+    }
+
+    fn layout_styled_inlines(
+        ui: &mut Ui<'_>,
+        origin: Point,
+        max_w: f32,
+        inlines: &[Inline],
+        base_color: Color,
+        paint: bool,
+    ) -> f32 {
+        let colors = *ui.colors();
+        let line_h = (ui.fonts().body.size * 1.48).max(19.0);
+        let mut cx = 0.0_f32;
+        let mut cy = 0.0_f32;
+        let mut any_drawn = false;
+
+        for span in inlines {
+            let (style, is_code, is_link) = Self::inline_style_for(ui, span, base_color);
+            let raw = match span {
+                Inline::Text(t) | Inline::Bold(t) | Inline::Italic(t) | Inline::Code(t) => {
+                    t.as_str()
+                }
+                Inline::Link { label, .. } => label.as_str(),
+            };
+            if is_code {
+                let tw = measure(ui.font_set(), raw, style);
+                let pill_w = tw + 10.0;
+                if cx > 0.0 && cx + pill_w > max_w {
+                    cx = 0.0;
+                    cy += line_h;
+                }
+                if paint {
+                    let pill = RectF::new(
+                        origin.x + cx,
+                        origin.y + cy + 1.0,
+                        pill_w.min(max_w),
+                        line_h - 3.0,
+                    );
+                    let mut p = ui.painter();
+                    p.fill_round_rect(pill, 4.0, colors.surface2);
+                    p.stroke_round_rect(pill, 4.0, 1.0, colors.line);
+                    p.text(
+                        Point::new(origin.x + cx + 5.0, origin.y + cy + 1.0),
+                        raw,
+                        style,
+                    );
+                }
+                cx += pill_w + 2.0;
+                any_drawn = true;
+                continue;
+            }
+
+            // Compute explicit space width because measure() strips trailing whitespace
+            let space_w = (measure(ui.font_set(), "M M", style)
+                - measure(ui.font_set(), "MM", style))
+            .max(style.size * 0.28);
+
+            // Split into word/whitespace tokens preserving single-space separation
+            let mut pos = 0usize;
+            let bytes = raw.as_bytes();
+            while pos < bytes.len() {
+                let is_ws = bytes[pos].is_ascii_whitespace();
+                let start = pos;
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() == is_ws {
+                    pos += 1;
+                }
+                let tok = &raw[start..pos];
+                if is_ws {
+                    if cx > 0.0 {
+                        cx += space_w;
+                    }
+                    continue;
+                }
+                let tw = measure(ui.font_set(), tok, style);
+                if cx > 0.0 && cx + tw > max_w {
+                    cx = 0.0;
+                    cy += line_h;
+                }
+                if paint {
+                    let mut p = ui.painter();
+                    p.text(Point::new(origin.x + cx, origin.y + cy), tok, style);
+                    if is_link {
+                        p.line(
+                            Point::new(origin.x + cx, origin.y + cy + line_h - 3.0),
+                            Point::new(origin.x + cx + tw, origin.y + cy + line_h - 3.0),
+                            1.0,
+                            colors.accent_text,
+                        );
+                    }
+                }
+                cx += tw;
+                any_drawn = true;
+            }
+        }
+
+        if any_drawn { cy + line_h } else { line_h }
     }
 
     fn draw_aligned_text(
@@ -566,11 +735,21 @@ impl HelpApp {
             p.stroke_round_rect(card, metrics.radius_window, 1.0, colors.line);
         }
 
-        let inner = inset_xy(card, 22.0, 16.0);
+        let compact = card.h < 500.0;
+        let inner = inset_xy(
+            card,
+            if compact { 18.0 } else { 22.0 },
+            if compact { 12.0 } else { 16.0 },
+        );
         let footer_h = 40.0_f32;
-        let bullets_h = 92.0_f32;
-        let header_h = 86.0_f32;
-        let illust_h = (inner.h - header_h - bullets_h - footer_h - 24.0).clamp(155.0, 310.0);
+        let bullet_step = if compact { 19.0_f32 } else { 21.0_f32 };
+        let bullets_h = bullet_step * 3.0 + 30.0;
+        let header_h = if compact { 78.0_f32 } else { 86.0_f32 };
+        let gap_top = if compact { 6.0_f32 } else { 10.0_f32 };
+        let gap_bot = if compact { 6.0_f32 } else { 8.0_f32 };
+        let max_illust =
+            (inner.h - header_h - bullets_h - footer_h - gap_top - gap_bot - 10.0).max(116.0);
+        let illust_h = max_illust.min(310.0);
 
         // 1. Header: badge + title + lead
         let badge_r = RectF::new(inner.x, inner.y, 210.0, 22.0);
@@ -589,7 +768,7 @@ impl HelpApp {
 
         Self::draw_aligned_text(
             ui,
-            RectF::new(inner.x, inner.y + 24.0, inner.w, 34.0),
+            RectF::new(inner.x, inner.y + 24.0, inner.w, 32.0),
             meta.title,
             ui.fonts().page_title,
             colors.text,
@@ -598,19 +777,19 @@ impl HelpApp {
 
         let lead_style = ui.fonts().body.color(colors.text2.premultiplied());
         ui.painter().text_layout(
-            Point::new(inner.x, inner.y + 62.0),
+            Point::new(inner.x, inner.y + 58.0),
             meta.lead,
             lead_style,
             &wrapped_opts(inner.w),
         );
 
         // 2. Miniature desktop illustration
-        let illust_y = inner.y + header_h + 10.0;
+        let illust_y = inner.y + header_h + gap_top;
         let illust_rect = RectF::new(inner.x, illust_y, inner.w, illust_h);
         draw_tour_illustration(ui, meta.index, illust_rect);
 
         // 3. Key takeaways + deep-link pill
-        let mut by = illust_rect.bottom() + 8.0;
+        let mut by = illust_rect.bottom() + gap_bot;
         for &b in meta.bullets {
             let dot_y = by + 8.0;
             ui.painter()
@@ -622,9 +801,9 @@ impl HelpApp {
                 bstyle,
                 &single_line_opts(inner.w - 20.0, Align::Left),
             );
-            by += 21.0;
+            by += bullet_step;
         }
-        let rel_r = RectF::new(inner.x, by + 4.0, 198.0, 24.0);
+        let rel_r = RectF::new(inner.x, by + 2.0, 198.0, 24.0);
         if Self::draw_pill_button(
             ui,
             ("tour_related", meta.index as u32),
@@ -930,11 +1109,6 @@ impl HelpApp {
             });
         }
 
-        if let Some(slug) = pending_nav.take() {
-            self.open_page(&slug);
-            ui.request_repaint();
-        }
-
         // Right reading pane
         let pane_rect = RectF::new(body.x + sb_w, body.y, (body.w - sb_w).max(200.0), body.h);
         {
@@ -1063,25 +1237,27 @@ impl HelpApp {
                                 }
                             }
                             Block::Paragraph(inlines) => {
-                                let plain = inlines_to_plain(inlines);
-                                let style = ui.fonts().body.color(colors.text.premultiplied());
-                                let lay = layout_text(
-                                    ui.font_set(),
-                                    &plain,
-                                    style,
-                                    &wrapped_opts(content_w),
+                                let text_h = Self::layout_styled_inlines(
+                                    ui,
+                                    Point::new(0.0, 0.0),
+                                    content_w,
+                                    inlines,
+                                    colors.text,
+                                    false,
                                 );
-                                let h = lay.height() as f32 + 4.0;
+                                let h = text_h + 4.0;
                                 let r = ui.allocate_sized(
                                     Length::Fixed(content_w),
                                     Length::Fixed(h),
                                     Size::new(content_w, h),
                                 );
-                                ui.painter().text_layout(
+                                Self::layout_styled_inlines(
+                                    ui,
                                     Point::new(r.x, r.y),
-                                    &plain,
-                                    style,
-                                    &wrapped_opts(content_w),
+                                    content_w,
+                                    inlines,
+                                    colors.text,
+                                    true,
                                 );
                                 let links = extract_links(inlines);
                                 if !links.is_empty() {
@@ -1114,16 +1290,16 @@ impl HelpApp {
                                 }
                             }
                             Block::Blockquote(inlines) => {
-                                let plain = inlines_to_plain(inlines);
-                                let style = ui.fonts().body.color(colors.text2.premultiplied());
                                 let inner_w = (content_w - 28.0).max(120.0);
-                                let lay = layout_text(
-                                    ui.font_set(),
-                                    &plain,
-                                    style,
-                                    &wrapped_opts(inner_w),
+                                let text_h = Self::layout_styled_inlines(
+                                    ui,
+                                    Point::new(0.0, 0.0),
+                                    inner_w,
+                                    inlines,
+                                    colors.text2,
+                                    false,
                                 );
-                                let h = lay.height() as f32 + 16.0;
+                                let h = text_h + 16.0;
                                 let r = ui.allocate_sized(
                                     Length::Fixed(content_w),
                                     Length::Fixed(h),
@@ -1138,25 +1314,27 @@ impl HelpApp {
                                         colors.accent,
                                     );
                                 }
-                                ui.painter().text_layout(
+                                Self::layout_styled_inlines(
+                                    ui,
                                     Point::new(r.x + 14.0, r.y + 8.0),
-                                    &plain,
-                                    style,
-                                    &wrapped_opts(inner_w),
+                                    inner_w,
+                                    inlines,
+                                    colors.text2,
+                                    true,
                                 );
                             }
                             Block::BulletList(items) => {
                                 for (ii, item) in items.iter().enumerate() {
-                                    let plain = inlines_to_plain(item);
-                                    let style = ui.fonts().body.color(colors.text.premultiplied());
                                     let text_w = (content_w - 22.0).max(120.0);
-                                    let lay = layout_text(
-                                        ui.font_set(),
-                                        &plain,
-                                        style,
-                                        &wrapped_opts(text_w),
+                                    let text_h = Self::layout_styled_inlines(
+                                        ui,
+                                        Point::new(0.0, 0.0),
+                                        text_w,
+                                        item,
+                                        colors.text,
+                                        false,
                                     );
-                                    let h = lay.height() as f32 + 3.0;
+                                    let h = text_h + 3.0;
                                     let r = ui.allocate_sized(
                                         Length::Fixed(content_w),
                                         Length::Fixed(h),
@@ -1167,11 +1345,13 @@ impl HelpApp {
                                         2.5,
                                         colors.accent,
                                     );
-                                    ui.painter().text_layout(
+                                    Self::layout_styled_inlines(
+                                        ui,
                                         Point::new(r.x + 20.0, r.y),
-                                        &plain,
-                                        style,
-                                        &wrapped_opts(text_w),
+                                        text_w,
+                                        item,
+                                        colors.text,
+                                        true,
                                     );
                                     let links = extract_links(item);
                                     if !links.is_empty() {
@@ -1206,16 +1386,16 @@ impl HelpApp {
                             }
                             Block::NumberedList(items) => {
                                 for (num, item) in items {
-                                    let plain = inlines_to_plain(item);
-                                    let style = ui.fonts().body.color(colors.text.premultiplied());
                                     let text_w = (content_w - 28.0).max(120.0);
-                                    let lay = layout_text(
-                                        ui.font_set(),
-                                        &plain,
-                                        style,
-                                        &wrapped_opts(text_w),
+                                    let text_h = Self::layout_styled_inlines(
+                                        ui,
+                                        Point::new(0.0, 0.0),
+                                        text_w,
+                                        item,
+                                        colors.text,
+                                        false,
                                     );
-                                    let h = lay.height() as f32 + 4.0;
+                                    let h = text_h + 4.0;
                                     let r = ui.allocate_sized(
                                         Length::Fixed(content_w),
                                         Length::Fixed(h),
@@ -1230,11 +1410,13 @@ impl HelpApp {
                                         num_style,
                                         &single_line_opts(22.0, Align::Left),
                                     );
-                                    ui.painter().text_layout(
+                                    Self::layout_styled_inlines(
+                                        ui,
                                         Point::new(r.x + 26.0, r.y),
-                                        &plain,
-                                        style,
-                                        &wrapped_opts(text_w),
+                                        text_w,
+                                        item,
+                                        colors.text,
+                                        true,
                                     );
                                 }
                             }
@@ -1335,7 +1517,7 @@ impl HelpApp {
                                         } else {
                                             ui.fonts().body
                                         };
-                                        let clean = cell.replace('`', "");
+                                        let clean = inlines_to_plain(&parse_inlines(cell));
                                         let lay = layout_text(
                                             ui.font_set(),
                                             &clean,
@@ -1364,7 +1546,7 @@ impl HelpApp {
                                     let mut cx = rr.x;
                                     for (ci, cell) in row.iter().enumerate() {
                                         let cw = (col_widths[ci] - 16.0).max(20.0);
-                                        let clean = cell.replace('`', "");
+                                        let clean = inlines_to_plain(&parse_inlines(cell));
                                         let st = if ci == 0 {
                                             TextStyle {
                                                 family: Family::Mono,
@@ -1579,6 +1761,10 @@ impl App for HelpApp {
 
         if self.mode == HelpMode::Browser && search_focused {
             if ui.key_pressed(KEY_ENTER) || ui.key_pressed(KEY_KPENTER) {
+                if self.search_pending {
+                    self.refresh_search_sync();
+                    self.search_pending = false;
+                }
                 if let Some(first) = self.search_hits.first().cloned() {
                     self.open_page(&first.slug);
                     ui.request_repaint();
@@ -1586,6 +1772,7 @@ impl App for HelpApp {
             } else if ui.key_pressed(KEY_ESC) {
                 self.search_query.clear();
                 self.last_searched_query.clear();
+                self.search_pending = false;
                 self.search_hits.clear();
                 ui.request_repaint();
             }
@@ -1633,8 +1820,8 @@ impl App for HelpApp {
                 ui.toast(msg, kind);
             });
             ui.request_repaint_after(Duration::from_millis(250));
-        } else if self.worker.is_some() {
-            ui.request_repaint_after(Duration::from_millis(500));
+        } else if self.disk_load_pending || self.search_pending {
+            ui.request_repaint_after(Duration::from_millis(30));
         }
 
         self.save_config_if_dirty();

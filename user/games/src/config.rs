@@ -1,7 +1,7 @@
 //! Persistent settings and high scores in ~/.config/games.conf.
 
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use fe_ulib::fs;
 
@@ -129,6 +129,8 @@ pub struct GamesConfig {
     pub snake_level: usize,
     pub snake_best_walls: u32,
     pub snake_best_wrap: u32,
+    pub snake_best_walls_by_level: [u32; 5],
+    pub snake_best_wrap_by_level: [u32; 5],
     pub blocks_ghost: bool,
     pub blocks_best_score: u64,
     pub blocks_best_lines: u32,
@@ -152,6 +154,8 @@ impl Default for GamesConfig {
             snake_level: 0,
             snake_best_walls: 0,
             snake_best_wrap: 0,
+            snake_best_walls_by_level: [0; 5],
+            snake_best_wrap_by_level: [0; 5],
             blocks_ghost: true,
             blocks_best_score: 0,
             blocks_best_lines: 0,
@@ -233,6 +237,20 @@ impl GamesConfig {
         lines.push(format!("snake_level={}", self.snake_level.min(4)));
         lines.push(format!("snake_best_walls={}", self.snake_best_walls));
         lines.push(format!("snake_best_wrap={}", self.snake_best_wrap));
+        for i in 0..5 {
+            if self.snake_best_walls_by_level[i] > 0 {
+                lines.push(format!(
+                    "snake_best_walls_l{i}={}",
+                    self.snake_best_walls_by_level[i]
+                ));
+            }
+            if self.snake_best_wrap_by_level[i] > 0 {
+                lines.push(format!(
+                    "snake_best_wrap_l{i}={}",
+                    self.snake_best_wrap_by_level[i]
+                ));
+            }
+        }
         lines.push(format!("blocks_ghost={}", self.blocks_ghost));
         lines.push(format!("blocks_best_score={}", self.blocks_best_score));
         lines.push(format!("blocks_best_lines={}", self.blocks_best_lines));
@@ -307,6 +325,22 @@ impl GamesConfig {
                         cfg.snake_best_wrap = n;
                     }
                 }
+                key if key.starts_with("snake_best_walls_l") => {
+                    if let Ok(idx) = key["snake_best_walls_l".len()..].parse::<usize>()
+                        && idx < 5
+                        && let Ok(n) = v.parse::<u32>()
+                    {
+                        cfg.snake_best_walls_by_level[idx] = n;
+                    }
+                }
+                key if key.starts_with("snake_best_wrap_l") => {
+                    if let Ok(idx) = key["snake_best_wrap_l".len()..].parse::<usize>()
+                        && idx < 5
+                        && let Ok(n) = v.parse::<u32>()
+                    {
+                        cfg.snake_best_wrap_by_level[idx] = n;
+                    }
+                }
                 "blocks_ghost" => cfg.blocks_ghost = parse_bool(v, cfg.blocks_ghost),
                 "blocks_best_score" => {
                     if let Ok(n) = v.parse::<u64>() {
@@ -353,25 +387,46 @@ impl GamesConfig {
     }
 
     pub fn snake_best(&self) -> u32 {
+        let lvl = self.snake_level.min(4);
         if self.snake_wrap {
-            self.snake_best_wrap
+            self.snake_best_wrap_by_level[lvl].max(self.snake_best_wrap)
         } else {
-            self.snake_best_walls
+            self.snake_best_walls_by_level[lvl].max(self.snake_best_walls)
+        }
+    }
+
+    pub fn snake_level_best(&self, level: usize, wrap: bool) -> u32 {
+        let lvl = level.min(4);
+        if wrap {
+            self.snake_best_wrap_by_level[lvl]
+        } else {
+            self.snake_best_walls_by_level[lvl]
         }
     }
 
     pub fn record_snake_score(&mut self, score: u32) -> bool {
-        let slot = if self.snake_wrap {
-            &mut self.snake_best_wrap
+        let lvl = self.snake_level.min(4);
+        let mut improved = false;
+        if self.snake_wrap {
+            if score > self.snake_best_wrap_by_level[lvl] {
+                self.snake_best_wrap_by_level[lvl] = score;
+                improved = true;
+            }
+            if score > self.snake_best_wrap {
+                self.snake_best_wrap = score;
+                improved = true;
+            }
         } else {
-            &mut self.snake_best_walls
-        };
-        if score > *slot {
-            *slot = score;
-            true
-        } else {
-            false
+            if score > self.snake_best_walls_by_level[lvl] {
+                self.snake_best_walls_by_level[lvl] = score;
+                improved = true;
+            }
+            if score > self.snake_best_walls {
+                self.snake_best_walls = score;
+                improved = true;
+            }
         }
+        improved
     }
 
     pub fn record_blocks_score(&mut self, score: u64, lines: u32) -> bool {
@@ -382,6 +437,7 @@ impl GamesConfig {
         }
         if lines > self.blocks_best_lines {
             self.blocks_best_lines = lines;
+            improved = true;
         }
         improved
     }
@@ -412,9 +468,4 @@ pub fn format_time_secs(ms: u64) -> String {
     let mins = total_sec / 60;
     let secs = total_sec % 60;
     format!("{mins:02}:{secs:02}")
-}
-
-#[allow(dead_code)]
-fn _keep_to_string_import() -> String {
-    "".to_string()
 }

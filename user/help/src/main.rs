@@ -87,7 +87,7 @@ fn run_main() -> i32 {
 
     let opts = WindowOptions::new("help", title)
         .size(config.window_width as f32, config.window_height as f32)
-        .min_size(760.0, 480.0)
+        .min_size(760.0, 560.0)
         .icon("help");
 
     let docs_ref = docs_dir.as_ref().map(|(p, warn)| (p.as_str(), *warn));

@@ -330,3 +330,52 @@ fn ui_dirty_cells_focus_pause_all_games_and_screenshots() {
             .unwrap();
     }
 }
+
+#[test]
+fn review_regressions_mines_clock_opaque_pause_and_min_size() {
+    // 1. Mines real-time clock must advance full 250 ms intervals (no 100 ms clamp)
+    let mut cfg = GamesConfig {
+        snake_level: 2,
+        ..GamesConfig::default()
+    };
+    assert!(cfg.record_snake_score(420));
+    assert_eq!(cfg.snake_level_best(2, false), 420);
+    assert!(cfg.record_blocks_score(0, 12));
+    assert_eq!(cfg.blocks_best_lines, 12);
+
+    let mut app = GamesApp::new_deterministic(cfg, GameKind::Mines, 42, false);
+    app.mines.reveal_or_chord(4, 4);
+    assert_eq!(app.mines.status, games::mines::MinesStatus::Playing);
+    app.advance_ms(250);
+    app.advance_ms(250);
+    assert_eq!(app.mines.elapsed_ms, 500);
+
+    // 2. Degenerate Mines helper inputs must not panic
+    assert!(games::mines::neighbors(0, 0, 0, 0).is_empty());
+    assert!(!games::mines::solve_without_guessing(0, 0, &[], 0, 0, 0).0);
+    assert!(!games::mines::solve_without_guessing(3, 3, &[false; 4], 1, 0, 0).0);
+
+    // 3. Blocks sidebar buttons stay strictly inside window bounds at min_size 760x520
+    let blocks_app =
+        GamesApp::new_deterministic(GamesConfig::default(), GameKind::Blocks, 99, false);
+    let mut ta = TestApp::new(
+        blocks_app,
+        TestConfig {
+            width: 760.0,
+            height: 520.0,
+            ..TestConfig::default()
+        },
+    )
+    .unwrap();
+    ta.step();
+    for label in ["Rotate", "Hold", "Drop"] {
+        let r = ta
+            .widget_rect(label)
+            .unwrap_or_else(|| panic!("missing Blocks sidebar button {label}"));
+        assert!(
+            r.bottom() <= 520.0 - 26.0,
+            "Blocks button {label} bottom {} overflows footer at 760x520",
+            r.bottom()
+        );
+    }
+}

@@ -740,6 +740,7 @@ dependencies = [
 name = "help"
 version = "0.1.0"
 dependencies = [
+ "fe-abi",
  "fe-font",
  "fe-gfx",
  "fe-theme",

@@ -201,7 +201,7 @@ fn config_roundtrip_and_clamping() {
 
     let tiny = HelpConfig::parse("window_width = 100\nwindow_height = 50\nlast_page = \n");
     assert_eq!(tiny.window_width, 760);
-    assert_eq!(tiny.window_height, 480);
+    assert_eq!(tiny.window_height, 560);
     assert_eq!(tiny.last_page, "getting-started");
 }
 
@@ -303,7 +303,8 @@ fn ui_welcome_tour_browser_search_errors_and_screenshots() {
         .run_script(
             &InputScript::new()
                 .set_theme(Theme::new(ThemeId::CoreLight, Accent::default(), 13))
-                .click_label("Keyboard Shortcuts"),
+                .click_label("Keyboard Shortcuts")
+                .step(),
         )
         .unwrap();
     assert_eq!(test_app.app().current_slug(), "keyboard-shortcuts");
@@ -377,4 +378,127 @@ fn ui_welcome_tour_browser_search_errors_and_screenshots() {
             .save_png(&format!("{dir}/browser_empty_error_light_1024.png"))
             .unwrap();
     }
+}
+
+#[test]
+fn review_regressions_parser_min_size_and_disk_topic() {
+    // 1. Table row without trailing pipe must not fabricate an empty first column
+    let doc = parse_markdown(
+        "| Key | Action
+| --- | ---
+| Super | Launcher",
+    );
+    match &doc.blocks[0] {
+        Block::Table { headers, rows } => {
+            assert_eq!(headers, &["Key", "Action"]);
+            assert_eq!(rows, &[vec!["Super".to_string(), "Launcher".to_string()]]);
+        }
+        other => panic!("expected table, got {other:?}"),
+    }
+
+    // 2. Non-link bracket before a real link must not be merged greedily
+    let inlines = help::markdown::parse_inlines("[note] see [Desktop](desktop.md)");
+    assert!(inlines.iter().any(|i| matches!(
+        i,
+        Inline::Link { label, target } if label == "Desktop" && target == "desktop.md"
+    )));
+    assert!(!inlines.iter().any(|i| matches!(
+        i,
+        Inline::Link { label, .. } if label.contains("[note]")
+    )));
+
+    // 3. Welcome Tour at min_size 760x560 keeps related button strictly above footer on all 5 pages
+    for page in 0..TOUR_PAGE_COUNT {
+        let mut app = HelpApp::new(
+            HelpConfig::default(),
+            HelpMode::Tour,
+            None,
+            None,
+            false,
+            false,
+        );
+        app.set_tour_page(page);
+        let mut ta = TestApp::new(
+            app,
+            TestConfig {
+                width: 760.0,
+                height: 560.0,
+                ..TestConfig::default()
+            },
+        )
+        .unwrap();
+        ta.step();
+        let next_r = ta
+            .widget_rect(if page + 1 == TOUR_PAGE_COUNT {
+                "Finish & Browse"
+            } else {
+                "Next"
+            })
+            .expect("footer next/finish button");
+        let back_r = ta.widget_rect("Back").expect("footer back button");
+        assert!(back_r.bottom() <= 560.0 - 26.0);
+        assert!(next_r.bottom() <= 560.0 - 26.0);
+        let rel_lbl = help::tour::TOUR_PAGES[page].related_label;
+        let rel_r = ta.widget_rect(rel_lbl).expect("related topic pill");
+        assert!(
+            rel_r.bottom() <= back_r.y - 4.0,
+            "tour page {page} related pill bottom {} collides with footer top {} at 760x560",
+            rel_r.bottom(),
+            back_r.y
+        );
+    }
+
+    // 4. Tour Page 3 (Files & Saving) screenshot
+    if let Ok(dir) = std::env::var("HELP_SHOTS_DIR") {
+        let mut app = HelpApp::new(
+            HelpConfig::default(),
+            HelpMode::Tour,
+            None,
+            None,
+            false,
+            false,
+        );
+        app.set_tour_page(2);
+        let mut ta = TestApp::new(
+            app,
+            TestConfig {
+                width: 1280.0,
+                height: 720.0,
+                ..TestConfig::default()
+            },
+        )
+        .unwrap();
+        ta.step();
+        ta.save_png(&format!("{dir}/tour3_files_light_1280.png"))
+            .unwrap();
+    }
+
+    // 5. CLI --docs-dir <dir> <disk-only-topic> resolves asynchronously once worker finishes DiskLoaded
+    let tmp = std::env::temp_dir().join("ferrite_help_async_topic_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(
+        tmp.join("custom-sensor.md"),
+        "# Custom Sensor Guide\n\nWired on bus 1.\n",
+    )
+    .unwrap();
+    let app = HelpApp::new(
+        HelpConfig::default(),
+        HelpMode::Browser,
+        Some("custom-sensor"),
+        Some((tmp.to_str().unwrap(), true)),
+        false,
+        true,
+    );
+    let mut ta = TestApp::new(app, TestConfig::default()).unwrap();
+    for _ in 0..40 {
+        ta.step();
+        if ta.app().current_slug() == "custom-sensor" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(ta.app().current_slug(), "custom-sensor");
+    assert!(ta.app().error_banner().is_none());
+    let _ = std::fs::remove_dir_all(&tmp);
 }

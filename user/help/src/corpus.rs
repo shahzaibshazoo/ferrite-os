@@ -246,7 +246,7 @@ impl HelpCorpus {
             let Ok(text) = fs::read_to_string(&full) else {
                 continue;
             };
-            let slug = fname.trim_end_matches(".md").to_string();
+            let slug = fname.strip_suffix(".md").unwrap_or(&fname).to_string();
             let note = format!("Loaded from {full}");
             if let Some(existing) = self.pages.iter_mut().find(|p| p.slug == slug) {
                 let cat = existing.category;
@@ -266,18 +266,25 @@ impl HelpCorpus {
     }
 
     pub fn by_slug(&self, slug: &str) -> Option<&HelpPage> {
-        let norm = slug.trim().trim_end_matches(".md");
+        let norm = {
+            let t = slug.trim();
+            t.strip_suffix(".md").unwrap_or(t)
+        };
         self.pages.iter().find(|p| p.slug == norm)
     }
 
     pub fn index_of(&self, slug: &str) -> Option<usize> {
-        let norm = slug.trim().trim_end_matches(".md");
+        let norm = {
+            let t = slug.trim();
+            t.strip_suffix(".md").unwrap_or(t)
+        };
         self.pages.iter().position(|p| p.slug == norm)
     }
 
     /// Resolves a CLI topic hint (slug, alias, or search keyword) to a page slug.
     pub fn resolve_topic(&self, hint: &str) -> Option<String> {
-        let low = hint.trim().trim_end_matches(".md").to_ascii_lowercase();
+        let t = hint.trim();
+        let low = t.strip_suffix(".md").unwrap_or(t).to_ascii_lowercase();
         if low.is_empty() {
             return None;
         }

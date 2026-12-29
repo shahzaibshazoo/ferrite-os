@@ -368,6 +368,9 @@ impl MinesGame {
 }
 
 pub fn neighbors(w: usize, h: usize, x: usize, y: usize) -> Vec<(usize, usize)> {
+    if w == 0 || h == 0 || x >= w || y >= h {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(8);
     let x0 = x.saturating_sub(1);
     let y0 = y.saturating_sub(1);
@@ -393,7 +396,12 @@ pub fn solve_without_guessing(
     start_x: usize,
     start_y: usize,
 ) -> (bool, usize) {
-    let total = w * h;
+    let Some(total) = w.checked_mul(h) else {
+        return (false, 0);
+    };
+    if total == 0 || mines.len() != total || mine_count > total || start_x >= w || start_y >= h {
+        return (false, 0);
+    }
     let total_safe = total - mine_count;
     let start_idx = start_y * w + start_x;
     if mines[start_idx] {

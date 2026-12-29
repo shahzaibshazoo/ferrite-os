@@ -9,7 +9,7 @@ use fe_util::config::Config;
 pub const DEFAULT_WINDOW_W: u32 = 1120;
 pub const DEFAULT_WINDOW_H: u32 = 720;
 pub const MIN_WINDOW_W: u32 = 760;
-pub const MIN_WINDOW_H: u32 = 480;
+pub const MIN_WINDOW_H: u32 = 560;
 
 /// Active view mode inside the Help application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

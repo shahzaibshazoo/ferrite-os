@@ -5,8 +5,8 @@ use alloc::format;
 use alloc::string::String;
 use core::time::Duration;
 use fe_abi::input::{
-    KEY_A, KEY_C, KEY_D, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F, KEY_KPENTER, KEY_LEFT, KEY_N, KEY_P,
-    KEY_R, KEY_RIGHT, KEY_S, KEY_SPACE, KEY_UP, KEY_W, KEY_X, KEY_Z,
+    KEY_A, KEY_C, KEY_D, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F, KEY_KPENTER, KEY_LEFT, KEY_P, KEY_R,
+    KEY_RIGHT, KEY_S, KEY_SPACE, KEY_UP, KEY_W, KEY_X, KEY_Z,
 };
 use fe_font::Weight;
 use fe_gfx::{Color, Point, RectF};
@@ -180,6 +180,19 @@ impl GamesApp {
         }
     }
 
+    fn is_current_game_finished(&self) -> bool {
+        match self.active_game {
+            GameKind::Mines => matches!(self.mines.status, MinesStatus::Won | MinesStatus::Lost),
+            GameKind::Snake => {
+                matches!(
+                    self.snake.status,
+                    SnakeStatus::GameOver | SnakeStatus::Victory
+                )
+            }
+            GameKind::Blocks => self.blocks.status == BlocksStatus::GameOver,
+        }
+    }
+
     pub fn toggle_pause(&mut self) {
         if self.paused.is_some() {
             self.paused = None;
@@ -241,13 +254,14 @@ impl GamesApp {
         if self.paused.is_some() || dt_ms == 0 {
             return;
         }
+        let phys_dt = dt_ms.min(100);
         match self.active_game {
             GameKind::Mines => {
-                self.mines.tick(dt_ms);
+                self.mines.tick(dt_ms.min(5_000));
             }
             GameKind::Snake => {
                 let prev = self.snake.status;
-                self.snake.tick(dt_ms as f32);
+                self.snake.tick(phys_dt as f32);
                 if prev == SnakeStatus::Playing
                     && matches!(
                         self.snake.status,
@@ -263,7 +277,7 @@ impl GamesApp {
             }
             GameKind::Blocks => {
                 let prev = self.blocks.status;
-                self.blocks.tick(dt_ms);
+                self.blocks.tick(phys_dt);
                 self.check_blocks_records(prev);
             }
         }
@@ -907,7 +921,11 @@ impl GamesApp {
                 });
             }
         }
-        {
+        if self.paused.is_some() {
+            let mut p = ui.painter();
+            p.fill_round_rect(board_rect, metrics.radius_window, colors.surface2);
+            p.stroke_round_rect(board_rect, metrics.radius_window, 1.0, colors.line);
+        } else {
             let mut p = ui.painter();
             self.mines_cache.emit(&mut p);
         }
@@ -1869,47 +1887,60 @@ impl GamesApp {
             p.fill_round_rect(rect, metrics.radius_window, colors.surface);
             p.stroke_round_rect(rect, metrics.radius_window, 1.0, colors.line);
         }
-        let inner = inset_xy(rect, 12.0, 12.0);
+        let compact = rect.h < 450.0;
+        let pad = if compact { 10.0 } else { 12.0 };
+        let inner = inset_xy(rect, pad, pad);
         let mut y = inner.y;
+        let hdr_step = if compact { 16.0 } else { 20.0 };
+        let hold_h = if compact { 42.0 } else { 54.0 };
+        let slot_h = if compact { 36.0 } else { 46.0 };
+        let metric_step = if compact { 19.0 } else { 22.0 };
+        let btn_h = if compact { 26.0 } else { 28.0 };
+        let sec_gap = if compact { 6.0 } else { 10.0 };
 
         // Hold card
         Self::draw_aligned_text(
             ui,
-            RectF::new(inner.x, y, inner.w, 16.0),
+            RectF::new(inner.x, y, inner.w, 15.0),
             "HOLD (C)",
             ui.fonts().caption,
             colors.text3,
             Align::Left,
         );
-        y += 20.0;
-        let hold_box = RectF::new(inner.x, y, inner.w, 54.0);
+        y += hdr_step;
+        let hold_box = RectF::new(inner.x, y, inner.w, hold_h);
         {
             let mut p = ui.painter();
             p.fill_round_rect(hold_box, metrics.radius_control, colors.surface2);
             p.stroke_round_rect(hold_box, metrics.radius_control, 1.0, colors.line);
         }
         Self::draw_mini_piece(ui, hold_box, self.blocks.hold, self.blocks.hold_used);
-        y += 64.0;
+        y += hold_h + sec_gap;
 
         // Next 3 pieces
         Self::draw_aligned_text(
             ui,
-            RectF::new(inner.x, y, inner.w, 16.0),
+            RectF::new(inner.x, y, inner.w, 15.0),
             "NEXT THREE",
             ui.fonts().caption,
             colors.text3,
             Align::Left,
         );
-        y += 20.0;
+        y += hdr_step;
         let next3 = self.blocks.next_three();
-        let next_box = RectF::new(inner.x, y, inner.w, 138.0);
+        let next_box = RectF::new(inner.x, y, inner.w, slot_h * 3.0);
         {
             let mut p = ui.painter();
             p.fill_round_rect(next_box, metrics.radius_control, colors.surface2);
             p.stroke_round_rect(next_box, metrics.radius_control, 1.0, colors.line);
         }
         for (i, &kind) in next3.iter().enumerate() {
-            let slot = RectF::new(next_box.x, next_box.y + i as f32 * 46.0, next_box.w, 46.0);
+            let slot = RectF::new(
+                next_box.x,
+                next_box.y + i as f32 * slot_h,
+                next_box.w,
+                slot_h,
+            );
             Self::draw_mini_piece(ui, slot, Some(kind), false);
             if i < 2 {
                 ui.painter().hline(
@@ -1920,7 +1951,7 @@ impl GamesApp {
                 );
             }
         }
-        y += 148.0;
+        y += slot_h * 3.0 + sec_gap;
 
         // Metrics
         for (lbl, val) in [
@@ -1931,7 +1962,7 @@ impl GamesApp {
         ] {
             Self::draw_aligned_text(
                 ui,
-                RectF::new(inner.x, y, inner.w * 0.52, 20.0),
+                RectF::new(inner.x, y, inner.w * 0.52, metric_step),
                 lbl,
                 ui.fonts().body,
                 colors.text2,
@@ -1939,21 +1970,21 @@ impl GamesApp {
             );
             Self::draw_aligned_text(
                 ui,
-                RectF::new(inner.x + inner.w * 0.52, y, inner.w * 0.48, 20.0),
+                RectF::new(inner.x + inner.w * 0.52, y, inner.w * 0.48, metric_step),
                 &val,
                 ui.fonts().mono,
                 colors.text,
                 Align::Right,
             );
-            y += 22.0;
+            y += metric_step;
         }
-        y += 6.0;
+        y += 4.0;
 
         // Ghost piece toggle + mouse action buttons (Rotate / Hold / Drop)
         if Self::draw_pill_button(
             ui,
             ("b_ghost", 0),
-            RectF::new(inner.x, y, inner.w, 28.0),
+            RectF::new(inner.x, y, inner.w, btn_h),
             if self.config.blocks_ghost {
                 "Ghost Piece: On"
             } else {
@@ -1967,14 +1998,14 @@ impl GamesApp {
             self.config_dirty = true;
             ui.request_repaint();
         }
-        y += 34.0;
+        y += btn_h + 6.0;
 
         let third_w = (inner.w - 8.0) / 3.0;
         let disabled = self.paused.is_some() || self.blocks.status != BlocksStatus::Playing;
         if Self::draw_pill_button(
             ui,
             ("b_rot", 1),
-            RectF::new(inner.x, y, third_w, 28.0),
+            RectF::new(inner.x, y, third_w, btn_h),
             "Rotate",
             false,
             false,
@@ -1986,19 +2017,21 @@ impl GamesApp {
         if Self::draw_pill_button(
             ui,
             ("b_hold", 2),
-            RectF::new(inner.x + third_w + 4.0, y, third_w, 28.0),
+            RectF::new(inner.x + third_w + 4.0, y, third_w, btn_h),
             "Hold",
             false,
             false,
             disabled || self.blocks.hold_used,
         ) {
+            let prev = self.blocks.status;
             self.blocks.hold_piece();
+            self.check_blocks_records(prev);
             ui.request_repaint();
         }
         if Self::draw_pill_button(
             ui,
             ("b_drop", 3),
-            RectF::new(inner.x + (third_w + 4.0) * 2.0, y, third_w, 28.0),
+            RectF::new(inner.x + (third_w + 4.0) * 2.0, y, third_w, btn_h),
             "Drop",
             false,
             true,
@@ -2009,7 +2042,7 @@ impl GamesApp {
             self.check_blocks_records(prev);
             ui.request_repaint();
         }
-        y += 36.0;
+        y += btn_h + 6.0;
 
         let ctrl_y = (inner.bottom() - 74.0).max(y + 4.0);
         if ctrl_y + 52.0 <= inner.bottom() + 4.0 {
@@ -2061,7 +2094,7 @@ impl App for GamesApp {
         if !self.manual_clock {
             let now = fe_ulib::time::Instant::now();
             if let Some(prev) = self.last_tick {
-                let dt = (now.saturating_duration_since(prev).as_millis() as u64).min(100);
+                let dt = now.saturating_duration_since(prev).as_millis() as u64;
                 self.advance_ms(dt);
             }
             self.last_tick = Some(now);
@@ -2077,7 +2110,9 @@ impl App for GamesApp {
         } else if ui.shortcut("Ctrl+3") {
             self.set_game(GameKind::Blocks);
             ui.request_repaint();
-        } else if ui.shortcut("Ctrl+N") || ui.key_pressed(KEY_R) || ui.key_pressed(KEY_N) {
+        } else if ui.shortcut("Ctrl+N")
+            || (ui.key_pressed(KEY_R) && self.is_current_game_finished())
+        {
             self.new_current_game();
             ui.request_repaint();
         } else if ui.key_pressed(KEY_P) || ui.key_pressed(KEY_ESC) {

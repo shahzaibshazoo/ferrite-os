@@ -3,6 +3,7 @@
 //!   games snake
 //!   games blocks
 #![cfg_attr(target_os = "none", no_std, no_main)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 
