@@ -671,8 +671,11 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 name = "files"
 version = "0.1.0"
 dependencies = [
+ "fe-abi",
+ "fe-display",
  "fe-font",
  "fe-gfx",
+ "fe-image",
  "fe-theme",
  "fe-ui",
  "fe-ulib",
