@@ -1443,3 +1443,165 @@ fn tar_regression_utf8_long_name_pax_overflow_gzip_crc_and_dir_collision() {
         "regular file permissions must not be mutated by failed directory entry"
     );
 }
+
+#[test]
+fn find_regression_delete_never_follows_symlinks() {
+    let tmp = TempDir::new("find_reg_del");
+    let ext = tmp.mkdir("external");
+    let keep = tmp.write("external/keep.txt", b"must survive");
+
+    // 3a. find -L ... -delete must be rejected without touching external files
+    let root_l = tmp.mkdir("root_l");
+    symlink(&ext, root_l.join("link_ext")).unwrap();
+    let r_l = run_cu("find", &["-L", "root_l", "-delete"], Some(tmp.path()), None);
+    assert!(!r_l.status.success(), "find -L -delete must fail");
+    assert_eq!(
+        fs::read(&keep).unwrap(),
+        b"must survive",
+        "find -L -delete must not delete external symlink target"
+    );
+
+    // 3b. find ... -follow -delete must be rejected without touching external files
+    let r_f = run_cu(
+        "find",
+        &["root_l", "-follow", "-delete"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!r_f.status.success(), "find -follow -delete must fail");
+    assert_eq!(
+        fs::read(&keep).unwrap(),
+        b"must survive",
+        "find -follow -delete must not delete external symlink target"
+    );
+
+    // 3c. find -H <symlink-to-dir> -delete must unlink the symlink, never descend into external
+    let sym_root = tmp.join("sym_to_ext");
+    symlink(&ext, &sym_root).unwrap();
+    let r_h = run_cu(
+        "find",
+        &["-H", "sym_to_ext", "-delete"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        r_h.status.success(),
+        "find -H sym -delete failed: {}",
+        stderr_str(&r_h)
+    );
+    assert!(
+        fs::symlink_metadata(&sym_root).is_err(),
+        "symlink itself should be removed"
+    );
+    assert_eq!(
+        fs::read(&keep).unwrap(),
+        b"must survive",
+        "find -H -delete must not descend into external directory"
+    );
+}
+
+#[test]
+fn gzip_regression_force_does_not_overwrite_through_symlink() {
+    let tmp = TempDir::new("gzip_reg_sym");
+
+    // 9a. gzip -f with destination .gz being a symlink to victim
+    let victim1 = tmp.write("victim1.txt", b"victim1 intact");
+    tmp.write("plain.txt", b"compress me please");
+    symlink(&victim1, tmp.join("plain.txt.gz")).unwrap();
+    let gz = run_cu("gzip", &["-f", "-k", "plain.txt"], Some(tmp.path()), None);
+    assert!(gz.status.success(), "gzip -f failed: {}", stderr_str(&gz));
+    assert_eq!(
+        fs::read(&victim1).unwrap(),
+        b"victim1 intact",
+        "gzip -f must not overwrite through destination symlink"
+    );
+    assert!(
+        !fs::symlink_metadata(tmp.join("plain.txt.gz"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // 9b. gunzip -f with destination being a symlink to victim2
+    let victim2 = tmp.write("victim2.txt", b"victim2 intact");
+    fs::remove_file(tmp.join("plain.txt")).unwrap();
+    symlink(&victim2, tmp.join("plain.txt")).unwrap();
+    let gunz = run_cu(
+        "gunzip",
+        &["-f", "-k", "plain.txt.gz"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        gunz.status.success(),
+        "gunzip -f failed: {}",
+        stderr_str(&gunz)
+    );
+    assert_eq!(
+        fs::read(&victim2).unwrap(),
+        b"victim2 intact",
+        "gunzip -f must not overwrite through destination symlink"
+    );
+    assert_eq!(
+        fs::read(tmp.join("plain.txt")).unwrap(),
+        b"compress me please"
+    );
+
+    // 9c. gzip -f refuses when destination is an existing directory
+    tmp.write("dirtest.txt", b"hello");
+    tmp.mkdir("dirtest.txt.gz");
+    let gz_dir = run_cu("gzip", &["-f", "dirtest.txt"], Some(tmp.path()), None);
+    assert!(!gz_dir.status.success(), "gzip -f into directory must fail");
+    assert!(tmp.join("dirtest.txt.gz").is_dir());
+}
+
+#[test]
+fn dd_regression_conv_notrunc_sparse_preserves_longer_file() {
+    let tmp = TempDir::new("dd_reg_sparse");
+    let zeros_16 = vec![0u8; 16];
+    tmp.write("zeros16.bin", &zeros_16);
+    let existing = vec![b'A'; 64];
+    let target = tmp.write("existing64.bin", &existing);
+
+    let r = run_cu(
+        "dd",
+        &[
+            "if=zeros16.bin",
+            "of=existing64.bin",
+            "bs=16",
+            "count=1",
+            "conv=notrunc,sparse",
+            "status=none",
+        ],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(r.status.success(), "dd failed: {}", stderr_str(&r));
+    let after = fs::read(&target).unwrap();
+    assert_eq!(
+        after.len(),
+        64,
+        "dd conv=notrunc,sparse must not truncate longer output file"
+    );
+    assert_eq!(&after[16..], &[b'A'; 48]);
+
+    // Extending a shorter file with conv=notrunc,sparse must still extend to pos
+    let zeros_64 = vec![0u8; 64];
+    tmp.write("zeros64.bin", &zeros_64);
+    let short = tmp.write("short16.bin", &[b'B'; 16]);
+    let r2 = run_cu(
+        "dd",
+        &[
+            "if=zeros64.bin",
+            "of=short16.bin",
+            "bs=64",
+            "count=1",
+            "conv=notrunc,sparse",
+            "status=none",
+        ],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(r2.status.success(), "dd extend failed: {}", stderr_str(&r2));
+    assert_eq!(fs::metadata(&short).unwrap().len(), 64);
+}

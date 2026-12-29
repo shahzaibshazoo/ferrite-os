@@ -215,6 +215,7 @@ struct Config {
     daystart: bool,
     ignore_readdir_race: bool,
     has_action: bool,
+    has_delete: bool,
     batch_specs: Vec<ExecSpec>,
 }
 
@@ -229,6 +230,7 @@ impl Default for Config {
             daystart: false,
             ignore_readdir_race: false,
             has_action: false,
+            has_delete: false,
             batch_specs: Vec::new(),
         }
     }
@@ -742,6 +744,7 @@ impl<'a> Parser<'a> {
             }
             "-delete" => {
                 self.cfg.has_action = true;
+                self.cfg.has_delete = true;
                 self.cfg.depth_first = true;
                 Ok(Expr::Delete)
             }
@@ -1063,10 +1066,10 @@ impl EvalState {
                     self.had_error = true;
                     return false;
                 }
-                let res = if ctx.meta.is_dir() {
-                    fs::remove_dir(ctx.path)
-                } else {
-                    fs::remove_file(ctx.path)
+                let res = match fs::symlink_metadata(ctx.path) {
+                    Ok(lmeta) if lmeta.is_dir() => fs::remove_dir(ctx.path),
+                    Ok(_) => fs::remove_file(ctx.path),
+                    Err(e) => Err(e),
                 };
                 match res {
                     Ok(()) => true,
@@ -1120,10 +1123,14 @@ impl EvalState {
     }
 
     fn stat_entry(&self, path: &str, depth: usize) -> Result<(Metadata, bool), fe_ulib::Errno> {
-        let want_follow = match self.cfg.symlink_mode {
-            SymlinkMode::Always => true,
-            SymlinkMode::CommandLine => depth == 0,
-            SymlinkMode::Never => false,
+        let want_follow = if self.cfg.has_delete {
+            false
+        } else {
+            match self.cfg.symlink_mode {
+                SymlinkMode::Always => true,
+                SymlinkMode::CommandLine => depth == 0,
+                SymlinkMode::Never => false,
+            }
         };
         if want_follow {
             match fs::metadata(path) {
@@ -1175,6 +1182,7 @@ impl EvalState {
         }
 
         let can_descend = is_dir
+            && !(self.cfg.has_delete && (followed || meta.is_symlink()))
             && !prune_children
             && self.cfg.maxdepth.is_none_or(|max| depth < max)
             && (!self.cfg.xdev || meta.dev() == effective_root_dev);
@@ -1289,6 +1297,16 @@ pub fn find(args: &[String]) -> i32 {
         Ok(e) => e,
         Err(msg) => return usage("find", msg),
     };
+
+    if parser.cfg.has_delete {
+        if parser.cfg.symlink_mode == SymlinkMode::Always {
+            return usage(
+                "find",
+                "the -delete action cannot be combined with -L or -follow",
+            );
+        }
+        parser.cfg.symlink_mode = SymlinkMode::Never;
+    }
 
     let zone = time_zone();
     let now_ns = now_nanos();

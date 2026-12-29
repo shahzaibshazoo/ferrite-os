@@ -583,6 +583,54 @@ fn collect_targets(
     out
 }
 
+fn open_output_file(dst: &str, opts: &GzOpts, mode: Option<u32>) -> Option<File> {
+    if opts.force {
+        match fs::symlink_metadata(dst) {
+            Ok(meta) if meta.is_dir() => {
+                if !opts.quiet {
+                    warn!(opts.cmd_name, "{}: is a directory", quote(dst));
+                }
+                return None;
+            }
+            Ok(_) => {
+                if let Err(e) = fs::remove_file(dst) {
+                    if !opts.quiet {
+                        warn!(opts.cmd_name, "{}: {e}", quote(dst));
+                    }
+                    return None;
+                }
+            }
+            Err(Errno::ENOENT) => {}
+            Err(e) => {
+                if !opts.quiet {
+                    warn!(opts.cmd_name, "{}: {e}", quote(dst));
+                }
+                return None;
+            }
+        }
+    }
+    let mut oo = OpenOptions::new();
+    oo.write(true).create_new(true);
+    if let Some(m) = mode {
+        oo.mode(m);
+    }
+    match oo.open(dst) {
+        Ok(f) => Some(f),
+        Err(Errno::EEXIST) => {
+            if !opts.quiet {
+                warn!(opts.cmd_name, "{} already exists", quote(dst));
+            }
+            None
+        }
+        Err(e) => {
+            if !opts.quiet {
+                warn!(opts.cmd_name, "{}: {e}", quote(dst));
+            }
+            None
+        }
+    }
+}
+
 fn compress_one(src: &str, opts: &GzOpts) -> bool {
     let from_stdin = src == "-";
     if !from_stdin {
@@ -658,30 +706,9 @@ fn compress_one(src: &str, opts: &GzOpts) -> bool {
     };
 
     let out = if let Some(ref dst) = dst_path {
-        let mut oo = OpenOptions::new();
-        oo.write(true);
-        if opts.force {
-            oo.create(true).truncate(true);
-        } else {
-            oo.create_new(true);
-        }
-        if let Some(m) = src_meta {
-            oo.mode(m.mode());
-        }
-        match oo.open(dst) {
-            Ok(f) => GzOut::File(f),
-            Err(Errno::EEXIST) => {
-                if !opts.quiet {
-                    warn!(opts.cmd_name, "{} already exists", quote(dst));
-                }
-                return false;
-            }
-            Err(e) => {
-                if !opts.quiet {
-                    warn!(opts.cmd_name, "{}: {e}", quote(dst));
-                }
-                return false;
-            }
+        match open_output_file(dst, opts, src_meta.map(|m| m.mode())) {
+            Some(f) => GzOut::File(f),
+            None => return false,
         }
     } else {
         GzOut::Stdout
@@ -881,30 +908,9 @@ fn decompress_one(src: &str, opts: &GzOpts, printed_list_header: &mut bool) -> b
     let mut out = if opts.test || opts.list {
         GzOut::Discard
     } else if let Some(ref dst) = dst_path {
-        let mut oo = OpenOptions::new();
-        oo.write(true);
-        if opts.force {
-            oo.create(true).truncate(true);
-        } else {
-            oo.create_new(true);
-        }
-        if let Some(m) = src_meta {
-            oo.mode(m.mode());
-        }
-        match oo.open(dst) {
-            Ok(f) => GzOut::File(f),
-            Err(Errno::EEXIST) => {
-                if !opts.quiet {
-                    warn!(opts.cmd_name, "{} already exists", quote(dst));
-                }
-                return false;
-            }
-            Err(e) => {
-                if !opts.quiet {
-                    warn!(opts.cmd_name, "{}: {e}", quote(dst));
-                }
-                return false;
-            }
+        match open_output_file(dst, opts, src_meta.map(|m| m.mode())) {
+            Some(f) => GzOut::File(f),
+            None => return false,
         }
     } else {
         GzOut::Stdout

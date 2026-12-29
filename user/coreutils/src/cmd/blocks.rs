@@ -585,15 +585,29 @@ pub fn dd(args: &[String]) -> i32 {
         }
     }
 
-    // If the final write was a sparse seek, ensure the file extends to the sought length.
+    // If the final write was a sparse seek, ensure the file extends to the sought length
+    // without truncating a longer existing file under conv=notrunc.
     if !failed
         && pending_sparse
         && let DdOutput::File(ref mut f) = output
         && let Ok(pos) = f.seek(SeekFrom::Current(0))
-        && let Err(e) = f.set_len(pos)
     {
-        warn!("dd", "error extending sparse output: {e}");
-        failed = true;
+        let should_set_len = if conv.notrunc {
+            match f.metadata() {
+                Ok(meta) => pos > meta.len(),
+                Err(e) => {
+                    warn!("dd", "error inspecting sparse output: {e}");
+                    failed = true;
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if should_set_len && let Err(e) = f.set_len(pos) {
+            warn!("dd", "error extending sparse output: {e}");
+            failed = true;
+        }
     }
 
     if !failed
