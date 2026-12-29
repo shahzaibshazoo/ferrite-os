@@ -42,11 +42,12 @@ pub use fe_font::{
 pub use fe_theme::{Accent, Colors, Fonts, Metrics, Shadows, Theme, ThemeId};
 pub use geom::{
     Color, Constraints, CrossAlign, Direction, Edges, Length, MainAlign, Point, Rect, RectF,
-    Region, Size, Vec2, from_display_rect, scale_rect, to_display_rect,
+    Region, Size, Vec2, exp_neg_f32, from_display_rect, scale_rect, to_display_rect,
 };
 pub use id::Id;
 pub use layout::{
-    GridSpec, LayoutCursor, PanelSide, ScrollState, SplitState, StackLayout, VirtualListRange,
+    GridSpec, LayoutCursor, PanelSide, ScrollOptions, ScrollPhysics, ScrollState, SplitState,
+    StackLayout, VirtualListRange, flex_sizes,
 };
 pub use paint::{DamageTracker, PaintCmd, PaintList, Painter, render_paint_list};
 pub use text::{CursorPos, EditBuffer, Selection};

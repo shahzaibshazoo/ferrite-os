@@ -9,7 +9,10 @@ use core::any::Any;
 use core::hash::Hash;
 use core::time::Duration;
 
-use fe_abi::input::{KEY_ENTER, KEY_ESC, KEY_SPACE, KEY_TAB};
+use fe_abi::input::{
+    KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_HOME, KEY_LEFT, KEY_PAGEDOWN, KEY_PAGEUP, KEY_RIGHT,
+    KEY_SPACE, KEY_TAB, KEY_UP,
+};
 use fe_display::{Appearance, PointerShape, WindowId};
 use fe_font::{FontSet, LayoutOptions, TextStyle, layout_text};
 use fe_gfx::{Color, Point, RectF};
@@ -18,10 +21,11 @@ use fe_util::config::Config;
 
 use crate::app::{PRIMARY_WINDOW, WindowCommand, WindowOptions, primary_window_key};
 use crate::event::{InputState, PointerButton, Response};
-use crate::geom::{Direction, Edges, Length, Size, Vec2};
+use crate::geom::{CrossAlign, Direction, Edges, Length, MainAlign, Size, Vec2};
 use crate::id::Id;
 use crate::layout::{
-    GridSpec, LayoutCursor, PanelSide, ScrollState, SplitState, StackLayout, VirtualListRange,
+    GridSpec, LayoutCursor, PanelSide, ScrollOptions, ScrollPhysics, ScrollState, SplitState,
+    StackLayout, VirtualListRange, flex_sizes,
 };
 use crate::paint::{PaintList, Painter};
 
@@ -316,6 +320,15 @@ impl WidgetRecord {
 #[derive(Clone, Copy, Debug, Default)]
 struct RowLayoutMemory {
     column_count: usize,
+    item_count: usize,
+    items_main_sum: f32,
+    cross_extent: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ColumnLayoutMemory {
+    item_count: usize,
+    items_main_sum: f32,
 }
 
 /// Persistent cross-frame widget state, focus tracking, and interaction memory.
@@ -592,7 +605,7 @@ impl<'a> Ui<'a> {
             self.state.cycle_focus(self.input.modifiers.shift);
             self.request_repaint();
         }
-        if self.input.pointer.primary_released() {
+        if self.input.pointer.primary_released() || !self.input.pointer.primary_down {
             self.state.active_pointer = None;
         }
 
@@ -788,13 +801,21 @@ impl<'a> Ui<'a> {
         let parent_dir = self.current_cursor().direction();
         let slot_idx = self.current_cursor().item_count();
         let row_id = self.make_id(("row_layout", slot_idx));
-        let expected_cols = self
+        let prev_mem = self
             .state
             .get::<RowLayoutMemory>(row_id)
-            .map_or(0, |m| m.column_count);
+            .copied()
+            .unwrap_or_default();
 
         let mut cursor = LayoutCursor::new_auto_cross(avail, layout);
-        cursor.set_expected_columns(expected_cols);
+        cursor.set_expected_columns(prev_mem.column_count);
+        if layout.main_align != MainAlign::Start && prev_mem.item_count > 0 && avail.w < 1_000_000.0
+        {
+            cursor = cursor.with_main_hint(prev_mem.items_main_sum, prev_mem.item_count);
+        }
+        if layout.cross_align != CrossAlign::Start && prev_mem.cross_extent > 0.0 {
+            cursor = cursor.with_cross_hint(prev_mem.cross_extent);
+        }
         self.layout_stack.push(cursor);
         f(self);
         let finished = self
@@ -802,15 +823,31 @@ impl<'a> Ui<'a> {
             .pop()
             .expect("pushed layout cursor exists");
         let content = finished.content_size();
-        let seen_cols = finished.seen_columns();
+        let new_mem = RowLayoutMemory {
+            column_count: finished.seen_columns(),
+            item_count: finished.item_count(),
+            items_main_sum: finished.items_main_sum(),
+            cross_extent: finished.max_child_cross(),
+        };
 
-        if seen_cols != expected_cols {
+        let cols_changed = new_mem.column_count != prev_mem.column_count;
+        let main_changed = new_mem.item_count != prev_mem.item_count
+            || (new_mem.items_main_sum - prev_mem.items_main_sum).abs() > 0.5;
+        let cross_changed = (new_mem.cross_extent - prev_mem.cross_extent).abs() > 0.5;
+        if cols_changed || main_changed || cross_changed {
             *self
                 .state
-                .get_or_insert_with(row_id, RowLayoutMemory::default) = RowLayoutMemory {
-                column_count: seen_cols,
-            };
-            if seen_cols > 1 {
+                .get_or_insert_with(row_id, RowLayoutMemory::default) = new_mem;
+            let needs_col_repaint = cols_changed && new_mem.column_count > 1;
+            let needs_main_repaint = layout.main_align != MainAlign::Start
+                && main_changed
+                && new_mem.item_count > 0
+                && avail.w < 1_000_000.0;
+            let needs_cross_repaint = layout.cross_align != CrossAlign::Start
+                && cross_changed
+                && finished.item_count() > 1
+                && finished.min_child_cross() + 0.5 < finished.max_child_cross();
+            if needs_col_repaint || needs_main_repaint || needs_cross_repaint {
                 self.request_repaint();
             }
         }
@@ -834,9 +871,45 @@ impl<'a> Ui<'a> {
     pub fn column_with(&mut self, layout: StackLayout, f: impl FnOnce(&mut Ui<'_>)) -> RectF {
         let avail = self.available_rect();
         let parent_dir = self.current_cursor().direction();
+        let slot_idx = self.current_cursor().item_count();
         match parent_dir {
             Direction::Vertical => {
-                let content = self.run_sub_layout(avail, layout, f);
+                let col_id = self.make_id(("col_layout", slot_idx));
+                let prev_mem = self
+                    .state
+                    .get::<ColumnLayoutMemory>(col_id)
+                    .copied()
+                    .unwrap_or_default();
+                let mut cursor = LayoutCursor::new(avail, layout);
+                if layout.main_align != MainAlign::Start
+                    && prev_mem.item_count > 0
+                    && avail.h < 1_000_000.0
+                {
+                    cursor = cursor.with_main_hint(prev_mem.items_main_sum, prev_mem.item_count);
+                }
+                self.layout_stack.push(cursor);
+                f(self);
+                let finished = self
+                    .layout_stack
+                    .pop()
+                    .expect("pushed layout cursor exists");
+                let content = finished.content_size();
+                if layout.main_align != MainAlign::Start && avail.h < 1_000_000.0 {
+                    let new_mem = ColumnLayoutMemory {
+                        item_count: finished.item_count(),
+                        items_main_sum: finished.items_main_sum(),
+                    };
+                    if new_mem.item_count != prev_mem.item_count
+                        || (new_mem.items_main_sum - prev_mem.items_main_sum).abs() > 0.5
+                    {
+                        *self
+                            .state
+                            .get_or_insert_with(col_id, ColumnLayoutMemory::default) = new_mem;
+                        if new_mem.item_count > 0 {
+                            self.request_repaint();
+                        }
+                    }
+                }
                 let total_h = content.h + layout.padding.vertical();
                 self.allocate(Size::new(avail.w, total_h))
             }
@@ -862,6 +935,102 @@ impl<'a> Ui<'a> {
                 self.allocate(Size::new(alloc_w, total_h))
             }
         }
+    }
+
+    /// Lays out horizontal slots sized according to [`Length`] specs (including weighted `Fill`)
+    /// in a single pass with zero frame latency.
+    pub fn flex_row(
+        &mut self,
+        specs: &[Length],
+        mut f: impl FnMut(&mut Ui<'_>, usize, RectF),
+    ) -> RectF {
+        let avail = self.available_rect();
+        if specs.is_empty() {
+            return self.allocate(Size::new(avail.w, 0.0));
+        }
+        let gap = self.theme().metrics.space_2;
+        let widths = flex_sizes(avail.w, gap, specs, &[]);
+        let slot_layout = StackLayout::column(gap);
+        let mut x = avail.x;
+        let mut max_h = 0.0_f32;
+        for (idx, &w) in widths.iter().enumerate() {
+            let slot = RectF::new(x, avail.y, w, avail.h);
+            let content = self.push_id(idx, |ui| {
+                ui.with_rect(slot, slot_layout, |ui| f(ui, idx, slot))
+            });
+            max_h = max_h.max(content.h);
+            x += w + gap;
+        }
+        self.allocate(Size::new(avail.w, max_h))
+    }
+
+    /// Lays out vertical slots inside `height` sized according to [`Length`] specs (including
+    /// weighted `Fill`) in a single pass.
+    pub fn flex_column(
+        &mut self,
+        height: f32,
+        specs: &[Length],
+        mut f: impl FnMut(&mut Ui<'_>, usize, RectF),
+    ) -> RectF {
+        let avail = self.available_rect();
+        let rect = self.allocate(Size::new(avail.w, height.max(0.0)));
+        if specs.is_empty() {
+            return rect;
+        }
+        let gap = self.theme().metrics.space_2;
+        let heights = flex_sizes(rect.h, gap, specs, &[]);
+        let slot_layout = StackLayout::column(gap);
+        let mut y = rect.y;
+        for (idx, &h) in heights.iter().enumerate() {
+            let slot = RectF::new(rect.x, y, rect.w, h);
+            self.push_id(idx, |ui| {
+                ui.with_rect(slot, slot_layout, |ui| f(ui, idx, slot));
+            });
+            y += h + gap;
+        }
+        rect
+    }
+
+    /// Flows pre-sized items horizontally across multiple wrapped lines inside the available width.
+    pub fn wrap_row(
+        &mut self,
+        item_sizes: &[Size],
+        gap_x: f32,
+        gap_y: f32,
+        mut f: impl FnMut(&mut Ui<'_>, usize, RectF),
+    ) -> RectF {
+        let avail = self.available_rect();
+        if item_sizes.is_empty() {
+            return self.allocate(Size::new(avail.w, 0.0));
+        }
+        let gx = gap_x.max(0.0);
+        let gy = gap_y.max(0.0);
+        let max_w = avail.w.max(0.0);
+        let mut rects = Vec::with_capacity(item_sizes.len());
+        let mut x = 0.0_f32;
+        let mut y = 0.0_f32;
+        let mut line_h = 0.0_f32;
+        for &sz in item_sizes {
+            let w = sz.w.max(0.0);
+            let h = sz.h.max(0.0);
+            if x > 0.0 && x + w > max_w {
+                x = 0.0;
+                y += line_h + gy;
+                line_h = 0.0;
+            }
+            rects.push(RectF::new(avail.x + x, avail.y + y, w, h));
+            x += w + gx;
+            line_h = line_h.max(h);
+        }
+        let total_h = y + line_h;
+        let bounds = self.allocate(Size::new(avail.w, total_h));
+        let item_layout = StackLayout::column(0.0);
+        for (idx, item_rect) in rects.into_iter().enumerate() {
+            self.push_id(idx, |ui| {
+                ui.with_rect(item_rect, item_layout, |ui| f(ui, idx, item_rect));
+            });
+        }
+        bounds
     }
 
     /// Runs `f` inside an explicit logical `rect` with `layout`.
@@ -922,36 +1091,91 @@ impl<'a> Ui<'a> {
 
     /// Creates a clipped scrollable viewport persisting its [`ScrollState`] under `id`.
     pub fn scroll_area(&mut self, id: Id, size: Size, f: impl FnOnce(&mut Ui<'_>)) -> ScrollState {
-        let rect = self.allocate(size);
-        let hovered = self.pointer_in_rect(rect);
-        let delta = self.input.pointer.scroll_delta;
+        self.scroll_area_with(id, size, ScrollOptions::default(), f)
+    }
 
+    /// Creates a configurable clipped scrollable viewport with kinetic scrolling, interactive
+    /// overlay scrollbars, Shift+wheel horizontal scrolling, and optional keyboard navigation.
+    pub fn scroll_area_with(
+        &mut self,
+        id: Id,
+        size: Size,
+        options: ScrollOptions,
+        f: impl FnOnce(&mut Ui<'_>),
+    ) -> ScrollState {
+        let rect = self.allocate(size);
         let mut scroll = *self.state.get_or_insert_with(id, ScrollState::default);
         scroll.viewport_size = Size::new(rect.w, rect.h);
-        let prev_offset = scroll.offset;
-        if hovered && (delta.x != 0.0 || delta.y != 0.0) {
-            scroll.scroll_by(Vec2::new(-delta.x, -delta.y));
-            if scroll.offset != prev_offset {
-                self.request_repaint();
-            }
+        if scroll.content_size.w > 0.0 || scroll.content_size.h > 0.0 {
+            scroll.clamp();
         }
 
+        let bar_interaction = self.update_scroll_controls(id, rect, &mut scroll, options);
+
+        let content_w = options.content_width.unwrap_or(if options.horizontal {
+            10_000_000.0
+        } else {
+            rect.w
+        });
+        let content_h = if options.vertical {
+            10_000_000.0
+        } else {
+            rect.h
+        };
         let content_rect = RectF::new(
             rect.x - scroll.offset.x,
             rect.y - scroll.offset.y,
-            rect.w,
-            10_000_000.0,
+            content_w,
+            content_h,
         );
+        let hit_clip = bar_interaction.content_hit_clip(rect);
         self.paint.push(crate::paint::PaintCmd::PushClip { rect });
-        let layout = StackLayout::column(self.theme().metrics.space_2);
+        let layout = StackLayout::column(options.gap.unwrap_or(self.theme().metrics.space_2))
+            .padding(options.padding);
         let content_size =
-            self.with_clip_rect(rect, |ui| ui.run_sub_layout(content_rect, layout, f));
+            self.with_clip_rect(hit_clip, |ui| ui.run_sub_layout(content_rect, layout, f));
+
+        let measured = Size::new(
+            (content_size.w + options.padding.horizontal())
+                .max(options.content_width.unwrap_or(0.0)),
+            content_size.h + options.padding.vertical(),
+        );
+        scroll.content_size = measured;
+        let before_clamp = scroll.offset;
+        scroll.clamp();
+        if (scroll.offset.x - before_clamp.x).abs() > 0.5
+            || (scroll.offset.y - before_clamp.y).abs() > 0.5
+        {
+            self.request_repaint();
+        }
+
+        if options.show_scrollbars {
+            self.paint_scrollbars(rect, &scroll, options, bar_interaction);
+        }
         self.paint.push(crate::paint::PaintCmd::PopClip);
 
-        scroll.content_size = content_size;
-        scroll.clamp();
         *self.state.get_or_insert_with(id, ScrollState::default) = scroll;
         scroll
+    }
+
+    /// Reads the persisted [`ScrollState`] for scrollable container `id`, if initialized.
+    pub fn scroll_state(&self, id: Id) -> Option<ScrollState> {
+        self.state.get::<ScrollState>(id).copied()
+    }
+
+    /// Programmatically sets the scroll offset for container `id` and stops kinetic velocity.
+    pub fn set_scroll_offset(&mut self, id: Id, offset: Vec2) {
+        let clamped = Vec2::new(offset.x.max(0.0), offset.y.max(0.0));
+        let scroll = self.state.get_or_insert_with(id, ScrollState::default);
+        scroll.offset = clamped;
+        if scroll.content_size.w > 0.0 || scroll.content_size.h > 0.0 {
+            scroll.clamp();
+        }
+        let phys_id = scroll_physics_id(id);
+        if let Some(phys) = self.state.get_mut::<ScrollPhysics>(phys_id) {
+            phys.stop();
+        }
+        self.request_repaint();
     }
 
     /// Creates a draggable split pane persisting its [`SplitState`] under `id`.
@@ -1002,7 +1226,8 @@ impl<'a> Ui<'a> {
         self.run_sub_layout(r2, col, second);
     }
 
-    /// Renders only the visible subset of a potentially huge list (`item_count` rows).
+    /// Renders only the visible subset of a potentially huge list (`item_count` rows),
+    /// with kinetic scrolling and an interactive overlay scrollbar.
     pub fn virtual_list(
         &mut self,
         id: Id,
@@ -1013,23 +1238,21 @@ impl<'a> Ui<'a> {
     ) -> VirtualListRange {
         let avail = self.available_rect();
         let rect = self.allocate(Size::new(avail.w, viewport_height));
-        let hovered = self.pointer_in_rect(rect);
         let mut scroll = *self.state.get_or_insert_with(id, ScrollState::default);
         scroll.viewport_size = Size::new(rect.w, rect.h);
         scroll.content_size = Size::new(rect.w, item_count as f32 * item_height.max(1.0));
-        let prev_offset = scroll.offset;
-        if hovered && self.input.pointer.scroll_delta.y != 0.0 {
-            scroll.scroll_by(Vec2::new(0.0, -self.input.pointer.scroll_delta.y));
-            if scroll.offset != prev_offset {
-                self.request_repaint();
-            }
-        }
         scroll.clamp();
+
+        let options = ScrollOptions::vertical();
+        let bar_interaction = self.update_scroll_controls(id, rect, &mut scroll, options);
+        scroll.clamp();
+
         let range = VirtualListRange::compute(item_count, item_height, scroll.offset.y, rect.h, 1);
+        let hit_clip = bar_interaction.content_hit_clip(rect);
 
         self.paint.push(crate::paint::PaintCmd::PushClip { rect });
         let row_layout = StackLayout::column(0.0);
-        self.with_clip_rect(rect, |ui| {
+        self.with_clip_rect(hit_clip, |ui| {
             for idx in range.first_index..range.end_index {
                 let y = rect.y + idx as f32 * item_height - scroll.offset.y;
                 let row_rect = RectF::new(rect.x, y, rect.w, item_height);
@@ -1038,6 +1261,9 @@ impl<'a> Ui<'a> {
                 });
             }
         });
+        if options.show_scrollbars {
+            self.paint_scrollbars(rect, &scroll, options, bar_interaction);
+        }
         self.paint.push(crate::paint::PaintCmd::PopClip);
 
         *self.state.get_or_insert_with(id, ScrollState::default) = scroll;
@@ -1134,6 +1360,88 @@ impl<'a> Ui<'a> {
     /// Moves focus directly to `id` (non-keyboard focus).
     pub fn request_focus(&mut self, id: Id) {
         self.state.request_focus(id, false);
+    }
+
+    /// Moves focus to `id` and enables the keyboard focus ring.
+    pub fn request_keyboard_focus(&mut self, id: Id) {
+        self.state.request_focus(id, true);
+    }
+
+    /// Clears input focus from all widgets.
+    pub fn clear_focus(&mut self) {
+        self.state.clear_focus();
+    }
+
+    /// Returns the identifier of the currently focused widget, if any.
+    pub fn focused_id(&self) -> Option<Id> {
+        self.state.focused()
+    }
+
+    /// Returns true if `id` currently holds input focus.
+    pub fn is_focused(&self, id: Id) -> bool {
+        self.state.is_focused(id)
+    }
+
+    /// Returns true if `id` currently holds keyboard focus (driving the 2 px focus ring).
+    pub fn is_keyboard_focused(&self, id: Id) -> bool {
+        self.state.is_keyboard_focused(id)
+    }
+
+    /// Returns true if key `code` was pressed this frame.
+    pub fn key_pressed(&self, code: u16) -> bool {
+        self.input.key_pressed(code)
+    }
+
+    /// Returns true if key `code` was pressed or repeated this frame.
+    pub fn key_pressed_or_repeat(&self, code: u16) -> bool {
+        self.input.key_pressed_or_repeat(code)
+    }
+
+    /// Handles standard Up/Down/Home/End/PageUp/PageDown list selection when `id` is focused.
+    ///
+    /// Returns true and schedules a repaint if `*selected` changed.
+    pub fn navigate_list(
+        &mut self,
+        id: Id,
+        selected: &mut usize,
+        count: usize,
+        page_size: usize,
+    ) -> bool {
+        if count == 0 || !self.state.is_focused(id) {
+            return false;
+        }
+        let max_idx = count - 1;
+        let step = page_size.max(1);
+        let prev = (*selected).min(max_idx);
+        let mut next = prev;
+        if self.input.key_pressed_or_repeat(KEY_UP) {
+            next = next.saturating_sub(1);
+        } else if self.input.key_pressed_or_repeat(KEY_DOWN) {
+            next = (next + 1).min(max_idx);
+        } else if self.input.key_pressed_or_repeat(KEY_PAGEUP) {
+            next = next.saturating_sub(step);
+        } else if self.input.key_pressed_or_repeat(KEY_PAGEDOWN) {
+            next = (next + step).min(max_idx);
+        } else if self.input.key_pressed(KEY_HOME) {
+            next = 0;
+        } else if self.input.key_pressed(KEY_END) {
+            next = max_idx;
+        }
+        if next != prev || *selected != next {
+            *selected = next;
+            self.request_repaint();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Draws the active theme's 2-pixel keyboard focus ring around `rect`.
+    pub fn draw_focus_ring(&mut self, rect: RectF, radius: f32) {
+        let metrics = *self.metrics();
+        let color = self.colors().focus_ring;
+        self.painter()
+            .focus_ring(rect, radius, metrics.focus_width, metrics.focus_gap, color);
     }
 
     /// Marks Tab / Shift+Tab as captured for this frame so focus does not cycle away.
@@ -1448,6 +1756,240 @@ impl<'a> Ui<'a> {
         self.commands.push(cmd);
     }
 
+    fn update_scroll_controls(
+        &mut self,
+        id: Id,
+        rect: RectF,
+        scroll: &mut ScrollState,
+        options: ScrollOptions,
+    ) -> ScrollBarInteraction {
+        let metrics = *self.metrics();
+        let thickness = metrics.scrollbar_width;
+        let min_thumb = metrics.scrollbar_min_thumb;
+        let margin = 2.0;
+
+        let show_v = options.show_scrollbars && options.vertical && scroll.can_scroll_y();
+        let show_h = options.show_scrollbars && options.horizontal && scroll.can_scroll_x();
+        let corner = if show_v && show_h {
+            thickness + margin
+        } else {
+            0.0
+        };
+
+        let mut bar_info = ScrollBarInteraction {
+            v_reserve: if show_v { thickness + margin } else { 0.0 },
+            h_reserve: if show_h { thickness + margin } else { 0.0 },
+            v_hot: false,
+            h_hot: false,
+        };
+
+        let phys_id = scroll_physics_id(id);
+        let mut phys = *self.state.get_or_insert_with(phys_id, ScrollPhysics::new);
+        let reduce_motion = self.theme_ctx.reduce_motion;
+        let mut manual_scroll = false;
+
+        if show_v
+            && let Some((track, thumb)) =
+                scroll.vertical_scrollbar(rect, thickness, margin, min_thumb, corner)
+        {
+            let v_id = id.with_str("__fe_vscroll");
+            let v_resp = self.interact(v_id, track, false);
+            bar_info.v_hot = v_resp.hovered || v_resp.pressed || v_resp.dragged;
+            let max_y = scroll.max_offset().y;
+            if v_resp.dragged {
+                let dy = ScrollState::offset_delta_from_thumb(
+                    track.h,
+                    thumb.h,
+                    v_resp.drag_delta.y,
+                    max_y,
+                );
+                scroll.scroll_by(Vec2::new(0.0, dy));
+                phys.stop();
+                manual_scroll = true;
+                self.request_repaint();
+            } else if v_resp.hovered
+                && self.input.pointer.primary_pressed()
+                && let Some(pos) = self.input.pointer.pos
+                && !thumb.contains(pos.x, pos.y)
+            {
+                let page = (rect.h * 0.85).max(24.0);
+                let dir = if pos.y < thumb.y { -1.0 } else { 1.0 };
+                scroll.scroll_by(Vec2::new(0.0, dir * page));
+                phys.stop();
+                manual_scroll = true;
+                self.request_repaint();
+            }
+        }
+
+        if show_h
+            && let Some((track, thumb)) =
+                scroll.horizontal_scrollbar(rect, thickness, margin, min_thumb, corner)
+        {
+            let h_id = id.with_str("__fe_hscroll");
+            let h_resp = self.interact(h_id, track, false);
+            bar_info.h_hot = h_resp.hovered || h_resp.pressed || h_resp.dragged;
+            let max_x = scroll.max_offset().x;
+            if h_resp.dragged {
+                let dx = ScrollState::offset_delta_from_thumb(
+                    track.w,
+                    thumb.w,
+                    h_resp.drag_delta.x,
+                    max_x,
+                );
+                scroll.scroll_by(Vec2::new(dx, 0.0));
+                phys.stop();
+                manual_scroll = true;
+                self.request_repaint();
+            } else if h_resp.hovered
+                && self.input.pointer.primary_pressed()
+                && let Some(pos) = self.input.pointer.pos
+                && !thumb.contains(pos.x, pos.y)
+            {
+                let page = (rect.w * 0.85).max(24.0);
+                let dir = if pos.x < thumb.x { -1.0 } else { 1.0 };
+                scroll.scroll_by(Vec2::new(dir * page, 0.0));
+                phys.stop();
+                manual_scroll = true;
+                self.request_repaint();
+            }
+        }
+
+        let hovered = self.pointer_in_rect(rect);
+        let delta = self.input.pointer.scroll_delta;
+        if hovered && (delta.x != 0.0 || delta.y != 0.0) {
+            let (dx, dy) = if options.horizontal
+                && self.input.modifiers.shift
+                && delta.x == 0.0
+                && delta.y != 0.0
+            {
+                (-delta.y, 0.0)
+            } else {
+                (
+                    if options.horizontal { -delta.x } else { 0.0 },
+                    if options.vertical { -delta.y } else { 0.0 },
+                )
+            };
+            let prev_offset = scroll.offset;
+            scroll.scroll_by(Vec2::new(dx, dy));
+            if options.kinetic {
+                let impulse = Vec2::new(
+                    if scroll.can_scroll_x() { dx } else { 0.0 },
+                    if scroll.can_scroll_y() { dy } else { 0.0 },
+                );
+                phys.impulse(impulse, reduce_motion);
+            } else {
+                phys.stop();
+            }
+            if scroll.offset != prev_offset || phys.is_moving() {
+                self.request_repaint();
+            }
+        }
+
+        if options.keyboard_scroll && self.state.is_focused(id) {
+            let prev = scroll.offset;
+            let page_y = (rect.h * 0.85).max(32.0);
+            if options.vertical {
+                if self.input.key_pressed_or_repeat(KEY_PAGEUP) {
+                    scroll.scroll_by(Vec2::new(0.0, -page_y));
+                } else if self.input.key_pressed_or_repeat(KEY_PAGEDOWN) {
+                    scroll.scroll_by(Vec2::new(0.0, page_y));
+                } else if self.input.key_pressed(KEY_HOME) {
+                    scroll.offset.y = 0.0;
+                    scroll.clamp();
+                } else if self.input.key_pressed(KEY_END) {
+                    scroll.offset.y = scroll.max_offset().y;
+                    scroll.clamp();
+                } else if self.input.key_pressed_or_repeat(KEY_UP) {
+                    scroll.scroll_by(Vec2::new(0.0, -36.0));
+                } else if self.input.key_pressed_or_repeat(KEY_DOWN) {
+                    scroll.scroll_by(Vec2::new(0.0, 36.0));
+                }
+            }
+            if options.horizontal {
+                if self.input.key_pressed_or_repeat(KEY_LEFT) {
+                    scroll.scroll_by(Vec2::new(-36.0, 0.0));
+                } else if self.input.key_pressed_or_repeat(KEY_RIGHT) {
+                    scroll.scroll_by(Vec2::new(36.0, 0.0));
+                }
+            }
+            if scroll.offset != prev {
+                phys.stop();
+                manual_scroll = true;
+                self.request_repaint();
+            }
+        }
+
+        if options.kinetic && !manual_scroll {
+            if reduce_motion {
+                phys.stop();
+            } else if phys.is_moving() {
+                if self.input.dt > Duration::ZERO {
+                    phys.step(scroll, self.input.dt.as_secs_f32(), false);
+                }
+                if phys.is_moving() {
+                    self.request_repaint_after(Duration::from_millis(16));
+                }
+            }
+        } else if !options.kinetic {
+            phys.stop();
+        }
+
+        *self.state.get_or_insert_with(phys_id, ScrollPhysics::new) = phys;
+        bar_info
+    }
+
+    fn paint_scrollbars(
+        &mut self,
+        rect: RectF,
+        scroll: &ScrollState,
+        options: ScrollOptions,
+        bar_info: ScrollBarInteraction,
+    ) {
+        let metrics = *self.metrics();
+        let colors = *self.colors();
+        let thickness = metrics.scrollbar_width;
+        let min_thumb = metrics.scrollbar_min_thumb;
+        let margin = 2.0;
+        let show_v = options.vertical && scroll.can_scroll_y();
+        let show_h = options.horizontal && scroll.can_scroll_x();
+        let corner = if show_v && show_h {
+            thickness + margin
+        } else {
+            0.0
+        };
+        let radius = thickness * 0.5;
+
+        let mut p = Painter::new(self.paint, rect);
+        if show_v
+            && let Some((track, thumb)) =
+                scroll.vertical_scrollbar(rect, thickness, margin, min_thumb, corner)
+        {
+            if colors.scrollbar_track.a > 0 {
+                p.fill_round_rect(track, radius, colors.scrollbar_track);
+            }
+            let thumb_color = if bar_info.v_hot {
+                colors.scrollbar_thumb_hover
+            } else {
+                colors.scrollbar_thumb
+            };
+            p.fill_round_rect(thumb, radius, thumb_color);
+        }
+        if show_h
+            && let Some((track, thumb)) =
+                scroll.horizontal_scrollbar(rect, thickness, margin, min_thumb, corner)
+        {
+            if colors.scrollbar_track.a > 0 {
+                p.fill_round_rect(track, radius, colors.scrollbar_track);
+            }
+            let thumb_color = if bar_info.h_hot {
+                colors.scrollbar_thumb_hover
+            } else {
+                colors.scrollbar_thumb
+            };
+            p.fill_round_rect(thumb, radius, thumb_color);
+        }
+    }
+
     fn pointer_in_rect(&self, rect: RectF) -> bool {
         let Some(pos) = self.input.pointer.pos else {
             return false;
@@ -1519,4 +2061,27 @@ fn place_popup_rect(anchor: RectF, size: Size, window: Size, gap: f32) -> RectF 
         (window.h - h).max(0.0)
     };
     RectF::new(x.max(0.0), y.max(0.0), w, h)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrollBarInteraction {
+    v_reserve: f32,
+    h_reserve: f32,
+    v_hot: bool,
+    h_hot: bool,
+}
+
+impl ScrollBarInteraction {
+    fn content_hit_clip(self, rect: RectF) -> RectF {
+        RectF::new(
+            rect.x,
+            rect.y,
+            (rect.w - self.v_reserve).max(0.0),
+            (rect.h - self.h_reserve).max(0.0),
+        )
+    }
+}
+
+fn scroll_physics_id(id: Id) -> Id {
+    id.with_str("__fe_scroll_physics")
 }

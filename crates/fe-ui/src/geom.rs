@@ -36,6 +36,37 @@ pub fn ceil_f32(v: f32) -> f32 {
     if v > f { (i + 1) as f32 } else { f }
 }
 
+/// Computes `e^(-x)` for `x >= 0` without `std` or `libm`.
+///
+/// Returns `1.0` for `x <= 0.0`, `0.0` for `x >= 88.0` or `NaN`.
+pub fn exp_neg_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        return 0.0;
+    }
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x >= 88.0 || !x.is_finite() {
+        return 0.0;
+    }
+    const LN2: f64 = core::f64::consts::LN_2;
+    let xd = x as f64;
+    let k = (xd / LN2) as u32;
+    let r = xd - (k as f64) * LN2;
+    // Degree-9 Horner evaluation of e^(-r) on [0, ln 2), accurate to full f32 precision.
+    let poly = 1.0
+        - r * (1.0
+            - r * (0.5
+                - r * (1.0 / 6.0
+                    - r * (1.0 / 24.0
+                        - r * (1.0 / 120.0
+                            - r * (1.0 / 720.0
+                                - r * (1.0 / 5040.0
+                                    - r * (1.0 / 40320.0 - r * (1.0 / 362880.0)))))))));
+    let pow2_neg_k = f64::from_bits((1023_u64.saturating_sub(k as u64)) << 52);
+    (poly * pow2_neg_k) as f32
+}
+
 /// A two-dimensional offset or delta in logical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vec2 {
