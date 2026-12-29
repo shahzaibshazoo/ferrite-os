@@ -1,6 +1,6 @@
 //! `env`, `printenv`, `time`, `timeout`, `nohup`, `watch`: run commands in modified contexts.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 
 use fe_ulib::fs::OpenOptions;
 use fe_ulib::io::{stderr, stdin, stdout};
@@ -69,6 +69,126 @@ pub fn printenv(args: &[String]) -> i32 {
     i32::from(missing)
 }
 
+fn env_usage(what: impl core::fmt::Display) -> i32 {
+    let _ = usage("env", what);
+    125
+}
+
+/// Expand `-S`/`--split-string` inline and normalize standalone `-` (in option
+/// position only, never as an option argument like `-C -`) to `-i`.
+fn expand_env_args(args: &[String]) -> Result<Vec<String>, i32> {
+    let mut queue: VecDeque<String> = args.iter().cloned().collect();
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    let mut split_count = 0usize;
+
+    while let Some(a) = queue.pop_front() {
+        if a == "--" {
+            out.push(a);
+            out.extend(queue);
+            break;
+        }
+        if a == "-" {
+            out.push(String::from("-i"));
+            continue;
+        }
+        if !a.starts_with('-') {
+            out.push(a);
+            out.extend(queue);
+            break;
+        }
+        if a == "--split-string" {
+            let Some(val) = queue.pop_front() else {
+                return Err(env_usage("option '--split-string' needs a value"));
+            };
+            split_count += 1;
+            if split_count > 64 {
+                return Err(env_usage("too many nested -S expansions"));
+            }
+            let parts = shell::split(&val)
+                .map_err(|e| env_usage(format_args!("invalid -S string: {e}")))?;
+            for p in parts.into_iter().rev() {
+                queue.push_front(p);
+            }
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--split-string=") {
+            split_count += 1;
+            if split_count > 64 {
+                return Err(env_usage("too many nested -S expansions"));
+            }
+            let parts =
+                shell::split(val).map_err(|e| env_usage(format_args!("invalid -S string: {e}")))?;
+            for p in parts.into_iter().rev() {
+                queue.push_front(p);
+            }
+            continue;
+        }
+        if a == "--unset" || a == "--chdir" {
+            out.push(a);
+            if let Some(val) = queue.pop_front() {
+                out.push(val);
+            }
+            continue;
+        }
+        if a.starts_with("--") {
+            out.push(a);
+            continue;
+        }
+
+        // Short option cluster (e.g. `-i0`, `-uHOME`, `-C -`, `-iS...`).
+        let bytes = a.as_bytes();
+        let mut idx = 1usize;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'i' => {
+                    out.push(String::from("-i"));
+                    idx += 1;
+                }
+                b'0' => {
+                    out.push(String::from("-0"));
+                    idx += 1;
+                }
+                b'u' | b'C' => {
+                    let flag = if bytes[idx] == b'u' { "-u" } else { "-C" };
+                    out.push(String::from(flag));
+                    let rest = &a[idx + 1..];
+                    if !rest.is_empty() {
+                        out.push(String::from(rest));
+                    } else if let Some(val) = queue.pop_front() {
+                        out.push(val);
+                    }
+                    break;
+                }
+                b'S' => {
+                    let rest = &a[idx + 1..];
+                    let val = if !rest.is_empty() {
+                        String::from(rest)
+                    } else if let Some(v) = queue.pop_front() {
+                        v
+                    } else {
+                        return Err(env_usage("option '-S' needs a value"));
+                    };
+                    split_count += 1;
+                    if split_count > 64 {
+                        return Err(env_usage("too many nested -S expansions"));
+                    }
+                    let parts = shell::split(&val)
+                        .map_err(|e| env_usage(format_args!("invalid -S string: {e}")))?;
+                    for p in parts.into_iter().rev() {
+                        queue.push_front(p);
+                    }
+                    break;
+                }
+                _ => {
+                    out.push(format!("-{}", &a[idx..]));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The `env` command.
 pub fn env(args: &[String]) -> i32 {
     let command = Command::new("env")
@@ -86,70 +206,22 @@ pub fn env(args: &[String]) -> i32 {
         )
         .positional("ARG", "[NAME=VALUE]... [COMMAND [ARG]...]", 0, usize::MAX);
 
-    // Normalize standalone leading `-` to `-i`, as POSIX `env -` specifies.
-    let mut expanded: Vec<String> = Vec::with_capacity(args.len());
-    let mut i = 0;
-    let mut before_cmd = true;
-    while i < args.len() {
-        let a = &args[i];
-        if before_cmd && a == "-" {
-            expanded.push(String::from("-i"));
-        } else {
-            if before_cmd && (a == "--" || !a.starts_with('-')) {
-                before_cmd = false;
-            }
-            expanded.push(a.clone());
-        }
-        i += 1;
-    }
-
-    let matches = match options(&command, &expanded) {
-        Ok(m) => m,
+    let expanded = match expand_env_args(args) {
+        Ok(v) => v,
         Err(code) => return code,
     };
 
-    let mut clear_env = matches.flag("ignore-environment");
-    let mut null_term = matches.flag("null");
-    let mut unsets: Vec<String> = matches.values("unset").to_vec();
-    let mut chdir: Option<String> = matches.value("chdir").map(String::from);
-    let mut extra_pos: Vec<String> = Vec::new();
+    let matches = match options(&command, &expanded) {
+        Ok(m) => m,
+        Err(0) => return 0,
+        Err(_) => return 125,
+    };
 
-    for split_s in matches.values("split-string") {
-        match shell::split(split_s) {
-            Ok(parts) => {
-                let mut si = 0;
-                while si < parts.len() {
-                    match parts[si].as_str() {
-                        "-i" | "--ignore-environment" => clear_env = true,
-                        "-0" | "--null" => null_term = true,
-                        "-u" | "--unset" => {
-                            si += 1;
-                            if let Some(v) = parts.get(si) {
-                                unsets.push(v.clone());
-                            } else {
-                                return usage("env", "option '-u' needs a value");
-                            }
-                        }
-                        "-C" | "--chdir" => {
-                            si += 1;
-                            if let Some(v) = parts.get(si) {
-                                chdir = Some(v.clone());
-                            } else {
-                                return usage("env", "option '-C' needs a value");
-                            }
-                        }
-                        _ => {
-                            extra_pos.extend(parts[si..].iter().cloned());
-                            break;
-                        }
-                    }
-                    si += 1;
-                }
-            }
-            Err(e) => return usage("env", format_args!("invalid -S string: {e}")),
-        }
-    }
-    extra_pos.extend(matches.positionals().iter().cloned());
+    let clear_env = matches.flag("ignore-environment");
+    let null_term = matches.flag("null");
+    let unsets: Vec<String> = matches.values("unset").to_vec();
+    let chdir: Option<String> = matches.value("chdir").map(String::from);
+    let extra_pos = matches.positionals();
 
     let mut env_map: BTreeMap<String, String> = if clear_env {
         BTreeMap::new()
@@ -176,7 +248,7 @@ pub fn env(args: &[String]) -> i32 {
     let cmd_args = &extra_pos[cmd_start..];
     if cmd_args.is_empty() {
         if chdir.is_some() {
-            return usage("env", "must specify command with --chdir");
+            return env_usage("must specify command with --chdir");
         }
         let delim = if null_term { b'\0' } else { b'\n' };
         let mut out = Vec::new();
@@ -191,16 +263,20 @@ pub fn env(args: &[String]) -> i32 {
     }
 
     if null_term {
-        return usage("env", "cannot specify --null (-0) with command");
+        return env_usage("cannot specify --null (-0) with command");
+    }
+
+    if let Some(dir) = &chdir
+        && let Err(e) = uenv::set_current_dir(dir)
+    {
+        warn!("env", "cannot change directory to {}: {e}", quote(dir));
+        return 125;
     }
 
     let mut proc = ProcCommand::new(&cmd_args[0]);
     proc.args(&cmd_args[1..]);
     proc.env_clear();
     proc.envs(env_map.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    if let Some(dir) = &chdir {
-        proc.current_dir(dir);
-    }
     match proc.status() {
         Ok(status) => status.shell_code(),
         Err(e) => {
@@ -208,6 +284,15 @@ pub fn env(args: &[String]) -> i32 {
             spawn_error_code(e)
         }
     }
+}
+
+fn format_time_default(elapsed: Duration) -> String {
+    let total_ms = (elapsed.as_nanos() + 500_000) / 1_000_000;
+    let mins = total_ms / 60_000;
+    let rem_ms = total_ms % 60_000;
+    let rem_s = rem_ms / 1_000;
+    let ms = rem_ms % 1_000;
+    format!("\nreal\t{mins}m{rem_s}.{ms:03}s\nuser\t0m0.000s\nsys\t0m0.000s\n")
 }
 
 /// The `time` command.
@@ -240,14 +325,21 @@ pub fn time(args: &[String]) -> i32 {
         }
     };
     let elapsed = start.elapsed();
-    let secs = elapsed.as_secs_f64();
+    let quiet = matches.flag("quiet");
+    let mut report = String::new();
+    if !quiet && !status.success() {
+        if let Some(sig) = status.signal() {
+            report.push_str(&format!("Command terminated by signal {sig}\n"));
+        } else if let Some(code) = status.code() {
+            report.push_str(&format!("Command exited with non-zero status {code}\n"));
+        }
+    }
 
-    let report = if matches.flag("portability") {
-        format!("real {secs:.2}\nuser 0.00\nsys 0.00\n")
+    if matches.flag("portability") {
+        let secs = elapsed.as_secs_f64();
+        report.push_str(&format!("real {secs:.2}\nuser 0.00\nsys 0.00\n"));
     } else {
-        let mins = elapsed.as_secs() / 60;
-        let rem = secs - (mins * 60) as f64;
-        format!("\nreal\t{mins}m{rem:.3}s\nuser\t0m0.000s\nsys\t0m0.000s\n")
+        report.push_str(&format_time_default(elapsed));
     };
 
     if let Some(out_path) = matches.value("output") {
@@ -332,10 +424,19 @@ fn parse_signal(spec: &str) -> Option<i32> {
 }
 
 fn send_signal(pid: i32, sig: i32, foreground: bool) {
-    if !foreground {
-        let _ = process::kill(-pid, sig);
+    if foreground {
+        let _ = process::kill(pid, sig);
+    } else {
+        if process::kill(-pid, sig).is_err() {
+            let _ = process::kill(pid, sig);
+        }
+        if sig != signal::SIGKILL
+            && sig != signal::SIGCONT
+            && process::kill(-pid, signal::SIGCONT).is_err()
+        {
+            let _ = process::kill(pid, signal::SIGCONT);
+        }
     }
-    let _ = process::kill(pid, sig);
 }
 
 /// Wait for `child` up to `limit`, returning `Some(status)` if it exited in time.
@@ -405,6 +506,7 @@ pub fn timeout(args: &[String]) -> i32 {
     };
     let kill_after = match matches.value("kill-after") {
         Some(k) => match parse_duration(k) {
+            Some(d) if d.is_zero() => None,
             Some(d) => Some(d),
             None => {
                 let _ = usage(
@@ -521,7 +623,8 @@ pub fn nohup(args: &[String]) -> i32 {
         args
     };
     if args.is_empty() {
-        return usage("nohup", "missing operand");
+        let _ = usage("nohup", "missing operand");
+        return 125;
     }
 
     let _ = signal::ignore(signal::SIGHUP);
@@ -623,12 +726,24 @@ pub fn watch(args: &[String]) -> i32 {
         },
         None => 2.0,
     };
-    let interval = Duration::from_secs_f64(interval_secs);
+    let interval = match Duration::try_from_secs_f64(interval_secs) {
+        Ok(d) => d,
+        Err(_) => {
+            return usage(
+                "watch",
+                format_args!(
+                    "interval out of range {}",
+                    quote(matches.value("interval").unwrap_or(""))
+                ),
+            );
+        }
+    };
     let no_title = matches.flag("no-title");
     let diffs = matches.flag("differences");
     let errexit = matches.flag("errexit");
     let chgexit = matches.flag("chgexit");
     let direct_exec = matches.flag("exec");
+    let color = matches.flag("color");
     let precise = matches.flag("precise");
     let beep = matches.flag("beep");
 
@@ -653,11 +768,9 @@ pub fn watch(args: &[String]) -> i32 {
             Ok(out) => {
                 let mut combined = out.stdout;
                 combined.extend_from_slice(&out.stderr);
-                (
-                    out.status.success(),
-                    out.status.shell_code(),
-                    String::from_utf8_lossy(&combined).into_owned(),
-                )
+                let raw = String::from_utf8_lossy(&combined).into_owned();
+                let body = if color { raw } else { strip_ansi(&raw) };
+                (out.status.success(), out.status.shell_code(), body)
             }
             Err(e) => (false, spawn_error_code(e), format!("watch: {e}\n")),
         };
@@ -690,7 +803,7 @@ pub fn watch(args: &[String]) -> i32 {
         }
 
         if diffs && let Some(prev) = &prev_output {
-            render_diff(&mut frame, prev, &body, avail_rows);
+            render_diff(&mut frame, prev, &body, avail_rows, color);
         } else {
             for (li, line) in body.lines().take(avail_rows).enumerate() {
                 if li > 0 {
@@ -742,28 +855,131 @@ pub fn watch(args: &[String]) -> i32 {
     }
 }
 
-fn render_diff(out: &mut String, prev: &str, curr: &str, max_rows: usize) {
+/// Return the byte length of an ANSI escape sequence starting at `s[0] == 0x1b`.
+fn ansi_escape_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&0x1b) {
+        return 0;
+    }
+    if bytes.len() < 2 {
+        return 1;
+    }
+    match bytes[1] {
+        b'[' => {
+            // CSI: ESC [ <param/intermediate 0x20..=0x3F>* <final 0x40..=0x7E>
+            let mut i = 2;
+            while i < bytes.len() {
+                if (0x40..=0x7E).contains(&bytes[i]) {
+                    return i + 1;
+                }
+                i += 1;
+            }
+            bytes.len()
+        }
+        b']' => {
+            // OSC: ESC ] ... (BEL | ST)
+            let mut i = 2;
+            while i < bytes.len() {
+                if bytes[i] == 0x07 {
+                    return i + 1;
+                }
+                if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                    return i + 2;
+                }
+                i += 1;
+            }
+            bytes.len()
+        }
+        _ => 2,
+    }
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        let rest = &s[i..];
+        if rest.as_bytes()[0] == 0x1b {
+            i += ansi_escape_len(rest);
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn split_ansi_cells(line: &str) -> (Vec<(&str, char)>, &str) {
+    let mut cells = Vec::new();
+    let mut i = 0;
+    let mut esc_start = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        if rest.as_bytes()[0] == 0x1b {
+            i += ansi_escape_len(rest);
+        } else if let Some(ch) = rest.chars().next() {
+            cells.push((&line[esc_start..i], ch));
+            i += ch.len_utf8();
+            esc_start = i;
+        } else {
+            break;
+        }
+    }
+    (cells, &line[esc_start..])
+}
+
+fn render_diff(out: &mut String, prev: &str, curr: &str, max_rows: usize, color: bool) {
     let prev_lines: Vec<&str> = prev.lines().collect();
     for (row, line) in curr.lines().take(max_rows).enumerate() {
         if row > 0 {
             out.push('\n');
         }
         let old = prev_lines.get(row).copied().unwrap_or("");
-        let mut old_chars = old.chars();
-        let mut highlighted = false;
-        for c in line.chars() {
-            let changed = old_chars.next() != Some(c);
-            if changed && !highlighted {
-                out.push_str("\x1b[7m");
-                highlighted = true;
-            } else if !changed && highlighted {
-                out.push_str("\x1b[0m");
-                highlighted = false;
+        if !color {
+            let mut old_chars = old.chars();
+            let mut highlighted = false;
+            for c in line.chars() {
+                let changed = old_chars.next() != Some(c);
+                if changed && !highlighted {
+                    out.push_str("\x1b[7m");
+                    highlighted = true;
+                } else if !changed && highlighted {
+                    out.push_str("\x1b[0m");
+                    highlighted = false;
+                }
+                out.push(c);
             }
-            out.push(c);
-        }
-        if highlighted {
-            out.push_str("\x1b[0m");
+            if highlighted {
+                out.push_str("\x1b[0m");
+            }
+        } else {
+            let (old_cells, _) = split_ansi_cells(old);
+            let (new_cells, trailing) = split_ansi_cells(line);
+            let mut highlighted = false;
+            for (ci, &(prefix, c)) in new_cells.iter().enumerate() {
+                if !prefix.is_empty() {
+                    if highlighted {
+                        out.push_str("\x1b[27m");
+                        highlighted = false;
+                    }
+                    out.push_str(prefix);
+                }
+                let changed = old_cells.get(ci).map(|&(_, oc)| oc) != Some(c);
+                if changed && !highlighted {
+                    out.push_str("\x1b[7m");
+                    highlighted = true;
+                } else if !changed && highlighted {
+                    out.push_str("\x1b[27m");
+                    highlighted = false;
+                }
+                out.push(c);
+            }
+            if highlighted {
+                out.push_str("\x1b[27m");
+            }
+            out.push_str(trailing);
         }
     }
     if !curr.is_empty() {
@@ -778,6 +994,20 @@ mod tests {
     #[test]
     fn timeout_parsers() {
         assert_eq!(parse_duration("0.5"), Some(Duration::from_millis(500)));
+        assert_eq!(
+            format_time_default(Duration::from_nanos(59_999_900_000)),
+            "\nreal\t1m0.000s\nuser\t0m0.000s\nsys\t0m0.000s\n"
+        );
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
+        let mut diff_out = String::new();
+        render_diff(
+            &mut diff_out,
+            "\x1b[31mabc\x1b[0m",
+            "\x1b[31maXc\x1b[0m",
+            10,
+            true,
+        );
+        assert!(diff_out.contains("\x1b[31m") && diff_out.contains("\x1b[7mX\x1b[27m"));
         assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
         assert_eq!(parse_duration("-1"), None);
         assert_eq!(parse_signal("TERM"), Some(signal::SIGTERM));

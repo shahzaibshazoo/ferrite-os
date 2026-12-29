@@ -5,6 +5,7 @@ use core::fmt::Write as _;
 use fe_ulib::abi::tty::Termios;
 use fe_ulib::fs::{File, OpenOptions};
 use fe_ulib::io::{stdin, stdout};
+use fe_ulib::poll::OwnedFd;
 use fe_ulib::prelude::*;
 use fe_ulib::{Errno, signal, term, thread};
 use fe_util::args::Command;
@@ -234,10 +235,12 @@ fn parse_fixed_decimal(text: &str) -> Option<(i128, u32)> {
     }
     let mut value: i128 = 0;
     for b in int_part.bytes().chain(frac_part.bytes()) {
-        value = value.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
-    }
-    if neg {
-        value = value.checked_neg()?;
+        let digit = i128::from(b - b'0');
+        value = if neg {
+            value.checked_mul(10)?.checked_sub(digit)?
+        } else {
+            value.checked_mul(10)?.checked_add(digit)?
+        };
     }
     Some((value, scale))
 }
@@ -405,68 +408,74 @@ impl SeqConv {
         let abs = val.abs();
         let prec = self.prec.unwrap_or(6);
         let mut body = String::new();
-        match self.spec {
-            b'f' | b'F' => {
-                let _ = write!(body, "{abs:.prec$}");
-                if self.alt && prec == 0 && !body.contains('.') {
-                    body.push('.');
-                }
-            }
-            b'e' | b'E' => {
-                let mut raw = String::new();
-                let _ = write!(raw, "{abs:.prec$e}");
-                if self.alt
-                    && prec == 0
-                    && let Some((m, e)) = raw.split_once('e')
-                {
-                    raw = format!("{m}.e{e}");
-                }
-                body = format_exp(&raw, upper);
-            }
-            b'g' | b'G' => {
-                let p = prec.max(1);
-                let mut sci = String::new();
-                let _ = write!(sci, "{abs:.sci_prec$e}", sci_prec = p - 1);
-                let exp: i32 = sci
-                    .split_once('e')
-                    .and_then(|(_, e)| e.parse().ok())
-                    .unwrap_or(0);
-                if exp < -4 || exp >= p as i32 {
-                    let (m, e) = sci.split_once('e').unwrap_or((&sci, "0"));
-                    let mut mant = String::from(m);
-                    if !self.alt && mant.contains('.') {
-                        while mant.ends_with('0') {
-                            mant.pop();
-                        }
-                        if mant.ends_with('.') {
-                            mant.pop();
-                        }
-                    } else if self.alt && !mant.contains('.') {
-                        mant.push('.');
-                    }
-                    body = format_exp(&format!("{mant}e{e}"), upper);
-                } else {
-                    let frac = (p as i32 - 1 - exp).max(0) as usize;
-                    let _ = write!(body, "{abs:.frac$}");
-                    if !self.alt && body.contains('.') {
-                        while body.ends_with('0') {
-                            body.pop();
-                        }
-                        if body.ends_with('.') {
-                            body.pop();
-                        }
-                    } else if self.alt && !body.contains('.') {
+        if val.is_nan() {
+            body.push_str(if upper { "NAN" } else { "nan" });
+        } else if val.is_infinite() {
+            body.push_str(if upper { "INF" } else { "inf" });
+        } else {
+            match self.spec {
+                b'f' | b'F' => {
+                    let _ = write!(body, "{abs:.prec$}");
+                    if self.alt && prec == 0 && !body.contains('.') {
                         body.push('.');
                     }
                 }
+                b'e' | b'E' => {
+                    let mut raw = String::new();
+                    let _ = write!(raw, "{abs:.prec$e}");
+                    if self.alt
+                        && prec == 0
+                        && let Some((m, e)) = raw.split_once('e')
+                    {
+                        raw = format!("{m}.e{e}");
+                    }
+                    body = format_exp(&raw, upper);
+                }
+                b'g' | b'G' => {
+                    let p = prec.max(1);
+                    let mut sci = String::new();
+                    let _ = write!(sci, "{abs:.sci_prec$e}", sci_prec = p - 1);
+                    let exp: i32 = sci
+                        .split_once('e')
+                        .and_then(|(_, e)| e.parse().ok())
+                        .unwrap_or(0);
+                    if exp < -4 || exp >= p as i32 {
+                        let (m, e) = sci.split_once('e').unwrap_or((&sci, "0"));
+                        let mut mant = String::from(m);
+                        if !self.alt && mant.contains('.') {
+                            while mant.ends_with('0') {
+                                mant.pop();
+                            }
+                            if mant.ends_with('.') {
+                                mant.pop();
+                            }
+                        } else if self.alt && !mant.contains('.') {
+                            mant.push('.');
+                        }
+                        body = format_exp(&format!("{mant}e{e}"), upper);
+                    } else {
+                        let frac = (p as i32 - 1 - exp).max(0) as usize;
+                        let _ = write!(body, "{abs:.frac$}");
+                        if !self.alt && body.contains('.') {
+                            while body.ends_with('0') {
+                                body.pop();
+                            }
+                            if body.ends_with('.') {
+                                body.pop();
+                            }
+                        } else if self.alt && !body.contains('.') {
+                            body.push('.');
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
         let pad = self
             .width
             .unwrap_or(0)
             .saturating_sub(sign.len() + body.len());
-        let zero_pad = self.zero && !self.left;
+        let zero_pad = self.zero && !self.left && val.is_finite();
         if !self.left && !zero_pad {
             for _ in 0..pad {
                 out.push(' ');
@@ -586,33 +595,49 @@ pub fn seq(args: &[String]) -> i32 {
             if (im > 0 && fm > lm) || (im < 0 && fm < lm) {
                 return 0;
             }
-            let steps = ((lm - fm) / im) as u128;
-            let last_val = fm + (steps as i128) * im;
-            let scale_div = pow10_i128(max_sc - disp_sc).unwrap_or(1);
-            let width = if equal_width {
-                let w1 = format_fixed_value(fm / scale_div, disp_sc, 0).len();
-                let w2 = format_fixed_value(last_val / scale_div, disp_sc, 0).len();
-                w1.max(w2)
-            } else {
-                0
-            };
-            let mut out = Vec::with_capacity(8 * 1024);
-            let mut cur = fm;
-            for k in 0..=steps {
-                if k > 0 {
-                    out.extend_from_slice(sep.as_bytes());
+            let step_abs = im.unsigned_abs();
+            let steps = lm.abs_diff(fm) / step_abs;
+            let delta = steps.checked_mul(step_abs);
+            let last_val_opt = delta.and_then(|d| {
+                if im > 0 {
+                    fm.checked_add_unsigned(d)
+                } else {
+                    fm.checked_sub_unsigned(d)
                 }
-                let s = format_fixed_value(cur / scale_div, disp_sc, width);
-                out.extend_from_slice(s.as_bytes());
-                if out.len() >= 8 * 1024 {
-                    put(&out);
-                    out.clear();
+            });
+            if let Some(last_val) = last_val_opt {
+                let scale_div = pow10_i128(max_sc - disp_sc).unwrap_or(1);
+                let width = if equal_width {
+                    let w1 = format_fixed_value(fm / scale_div, disp_sc, 0).len();
+                    let w2 = format_fixed_value(last_val / scale_div, disp_sc, 0).len();
+                    w1.max(w2)
+                } else {
+                    0
+                };
+                let mut out = Vec::with_capacity(8 * 1024);
+                let mut cur = fm;
+                for k in 0..=steps {
+                    if k > 0 {
+                        out.extend_from_slice(sep.as_bytes());
+                    }
+                    let s = format_fixed_value(cur / scale_div, disp_sc, width);
+                    out.extend_from_slice(s.as_bytes());
+                    if out.len() >= 8 * 1024 {
+                        put(&out);
+                        out.clear();
+                    }
+                    if k < steps {
+                        cur = if im > 0 {
+                            cur.wrapping_add_unsigned(step_abs)
+                        } else {
+                            cur.wrapping_sub_unsigned(step_abs)
+                        };
+                    }
                 }
-                cur += im;
+                out.push(b'\n');
+                put(&out);
+                return 0;
             }
-            out.push(b'\n');
-            put(&out);
-            return 0;
         }
     }
 
@@ -651,8 +676,12 @@ pub fn seq(args: &[String]) -> i32 {
     let mut k = 0u64;
     let mut printed = false;
     loop {
-        let val = first + (k as f64) * inc;
-        if (inc > 0.0 && val > last) || (inc < 0.0 && val < last) {
+        let val = if k == 0 {
+            first
+        } else {
+            first + (k as f64) * inc
+        };
+        if val.is_nan() || (inc > 0.0 && val > last) || (inc < 0.0 && val < last) {
             break;
         }
         if printed {
@@ -672,8 +701,12 @@ pub fn seq(args: &[String]) -> i32 {
             put(&out);
             out.clear();
         }
-        k += 1;
-        if k > 0 && val == first + (k as f64) * inc {
+        let Some(next_k) = k.checked_add(1) else {
+            break;
+        };
+        k = next_k;
+        let next_val = first + (k as f64) * inc;
+        if next_val.is_nan() || val == next_val {
             break;
         }
     }
@@ -684,26 +717,101 @@ pub fn seq(args: &[String]) -> i32 {
     0
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TeeOutputError {
+    Default,
+    Warn,
+    WarnNoPipe,
+    Exit,
+    ExitNoPipe,
+}
+
+impl TeeOutputError {
+    fn ignore_sigpipe(self) -> bool {
+        !matches!(self, Self::Default)
+    }
+
+    fn ignore_epipe(self) -> bool {
+        matches!(self, Self::WarnNoPipe | Self::ExitNoPipe)
+    }
+
+    fn exit_on_error(self) -> bool {
+        matches!(self, Self::Exit | Self::ExitNoPipe)
+    }
+}
+
 enum TeeTarget {
     File(String, File),
     Stdout,
 }
 
+fn dup_raw_stdout() -> Result<File, Errno> {
+    // SAFETY: fd 1 is standard output. We duplicate it and immediately drop
+    // ownership of the original fd 1 via `into_raw_fd` so fd 1 is never closed.
+    let raw = unsafe { OwnedFd::from_raw_fd(1) };
+    let dup = raw.try_clone();
+    let _ = raw.into_raw_fd();
+    dup.map(File::from)
+}
+
 /// The `tee` command.
 pub fn tee(args: &[String]) -> i32 {
+    // Allow optional-argument `--output-error` (defaulting to `warn-nopipe`)
+    // before handing arguments to the standard parser.
+    let mut norm: Vec<String> = Vec::with_capacity(args.len());
+    let mut after_dd = false;
+    for a in args {
+        if !after_dd && a == "--" {
+            after_dd = true;
+            norm.push(a.clone());
+        } else if !after_dd && a == "--output-error" {
+            norm.push(String::from("--output-error=warn-nopipe"));
+        } else {
+            norm.push(a.clone());
+        }
+    }
+
     let command = Command::new("tee")
         .about("Copy standard input to each FILE, and also to standard output.")
         .flag('a', "append", "Append to the given FILEs, do not overwrite")
         .flag('i', "ignore-interrupts", "Ignore interrupt signals")
         .flag('p', "", "Diagnose errors writing to non-pipes")
+        .option(
+            None,
+            "output-error",
+            "MODE",
+            "Set behavior on write error (warn, warn-nopipe, exit, exit-nopipe)",
+        )
         .positional("FILE", "Output files", 0, usize::MAX);
-    let matches = match options(&command, args) {
+    let matches = match options(&command, &norm) {
         Ok(m) => m,
         Err(code) => return code,
     };
 
+    let mode = if let Some(val) = matches.value("output-error") {
+        match val {
+            "warn" => TeeOutputError::Warn,
+            "warn-nopipe" => TeeOutputError::WarnNoPipe,
+            "exit" => TeeOutputError::Exit,
+            "exit-nopipe" => TeeOutputError::ExitNoPipe,
+            _ => {
+                return usage(
+                    "tee",
+                    format_args!("invalid argument {} for '--output-error'", quote(val)),
+                );
+            }
+        }
+    } else if matches.flag("p") {
+        TeeOutputError::WarnNoPipe
+    } else {
+        TeeOutputError::Default
+    };
+
     if matches.flag("ignore-interrupts") {
         let _ = signal::ignore(signal::SIGINT);
+    }
+    if mode.ignore_sigpipe() {
+        let _ = signal::ignore(signal::SIGPIPE);
     }
 
     let append = matches.flag("append");
@@ -724,15 +832,35 @@ pub fn tee(args: &[String]) -> i32 {
             Ok(file) => targets.push(Some(TeeTarget::File(name.clone(), file))),
             Err(e) => {
                 warn!("tee", "{}: {e}", name);
+                if mode.exit_on_error() {
+                    return 1;
+                }
                 failed = true;
             }
         }
     }
 
+    // Write directly to a duplicated raw fd 1 so EPIPE returns Err(EPIPE)
+    // instead of aborting inside `write_stream` before remaining files finish.
+    let mut raw_stdout = match dup_raw_stdout() {
+        Ok(f) => Some(f),
+        Err(e) => {
+            warn!("tee", "standard output: {e}");
+            if mode.exit_on_error() {
+                return 1;
+            }
+            failed = true;
+            None
+        }
+    };
+    let mut stdout_open = raw_stdout.is_some();
+
     let mut buf = vec![0u8; BLOCK];
     let mut input = stdin();
-    let mut out = stdout();
     loop {
+        if !stdout_open && targets.iter().all(Option::is_none) {
+            break;
+        }
         let n = match input.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -744,9 +872,19 @@ pub fn tee(args: &[String]) -> i32 {
             }
         };
         let chunk = &buf[..n];
-        if let Err(e) = out.write_all(chunk).and_then(|()| out.flush()) {
-            warn!("tee", "standard output: {e}");
-            failed = true;
+        if stdout_open
+            && let Some(out_file) = raw_stdout.as_mut()
+            && let Err(e) = out_file.write_all(chunk)
+        {
+            stdout_open = false;
+            raw_stdout = None;
+            if !(e == Errno::EPIPE && mode.ignore_epipe()) {
+                warn!("tee", "standard output: {e}");
+                failed = true;
+                if mode.exit_on_error() {
+                    return 1;
+                }
+            }
         }
         for slot in &mut targets {
             let Some(target) = slot.as_mut() else {
@@ -754,15 +892,32 @@ pub fn tee(args: &[String]) -> i32 {
             };
             let res = match target {
                 TeeTarget::File(_, f) => f.write_all(chunk),
-                TeeTarget::Stdout => out.write_all(chunk).and_then(|()| out.flush()),
+                TeeTarget::Stdout => {
+                    if let Some(out_file) = raw_stdout.as_mut() {
+                        out_file.write_all(chunk)
+                    } else {
+                        *slot = None;
+                        continue;
+                    }
+                }
             };
             if let Err(e) = res {
-                match target {
-                    TeeTarget::File(name, _) => warn!("tee", "{name}: {e}"),
-                    TeeTarget::Stdout => warn!("tee", "standard output: {e}"),
+                let is_stdout = matches!(target, TeeTarget::Stdout);
+                if !(e == Errno::EPIPE && mode.ignore_epipe()) {
+                    match target {
+                        TeeTarget::File(name, _) => warn!("tee", "{name}: {e}"),
+                        TeeTarget::Stdout => warn!("tee", "standard output: {e}"),
+                    }
+                    failed = true;
+                    if mode.exit_on_error() {
+                        return 1;
+                    }
+                }
+                if is_stdout {
+                    stdout_open = false;
+                    raw_stdout = None;
                 }
                 *slot = None;
-                failed = true;
             }
         }
     }

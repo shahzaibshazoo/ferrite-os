@@ -152,11 +152,18 @@ fn eval_unary(op: &str, arg: &str) -> Result<bool, String> {
         "-G" => fs::metadata(arg).is_ok_and(|m| m.gid() == process::getgid()),
         "-N" => fs::metadata(arg).is_ok_and(|m| m.stat().mtime > m.stat().atime),
         "-t" => {
-            let fd: i32 = arg
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid integer {}", quote(arg)))?;
-            fd >= 0 && term::is_terminal(&fd)
+            let trimmed = arg.trim();
+            let digits = trimmed
+                .strip_prefix('+')
+                .or_else(|| trimmed.strip_prefix('-'))
+                .unwrap_or(trimmed);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("invalid integer {}", quote(arg)));
+            }
+            match trimmed.parse::<i32>() {
+                Ok(fd) if fd >= 0 => term::is_terminal(&fd),
+                _ => false,
+            }
         }
         _ => return Err(format!("unary operator expected: {}", quote(op))),
     })
@@ -241,7 +248,11 @@ fn eval_args(args: &[String]) -> Result<bool, String> {
 }
 
 fn parse_general(args: &[String]) -> Result<bool, String> {
-    let mut parser = Parser { args, pos: 0 };
+    let mut parser = Parser {
+        args,
+        pos: 0,
+        paren_depth: 0,
+    };
     let result = parser.or_expr()?;
     if let Some(extra) = parser.peek() {
         return Err(format!("extra argument {}", quote(extra)));
@@ -252,6 +263,7 @@ fn parse_general(args: &[String]) -> Result<bool, String> {
 struct Parser<'a> {
     args: &'a [String],
     pos: usize,
+    paren_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -290,7 +302,13 @@ impl<'a> Parser<'a> {
     }
 
     fn not_expr(&mut self) -> Result<bool, String> {
-        if self.peek() == Some("!") && !self.peek_at(1).is_some_and(is_binary) {
+        if self.peek() == Some("!")
+            && let Some(next) = self.peek_at(1)
+            && !is_binary(next)
+            && !(self.paren_depth > 0 && next == ")")
+            && next != "-a"
+            && next != "-o"
+        {
             self.pos += 1;
             return Ok(!self.not_expr()?);
         }
@@ -302,8 +320,18 @@ impl<'a> Parser<'a> {
             return Err(String::from("argument expected"));
         };
         if tok == "(" && !self.peek_at(1).is_some_and(is_binary) {
+            if self.peek_at(1) == Some(")") {
+                if self.paren_depth > 0 {
+                    // Single literal "(" inside enclosing parentheses: `( ( )`.
+                    self.pos += 1;
+                    return Ok(true);
+                }
+                return Err(String::from("argument expected"));
+            }
             self.pos += 1;
+            self.paren_depth += 1;
             let val = self.or_expr()?;
+            self.paren_depth -= 1;
             match self.next() {
                 Some(")") => return Ok(val),
                 _ => return Err(String::from("missing ')'")),
@@ -316,7 +344,10 @@ impl<'a> Parser<'a> {
             self.pos += 3;
             return eval_binary(tok, op, rhs);
         }
-        if is_unary(tok) && self.peek_at(1).is_some() {
+        if is_unary(tok)
+            && let Some(next) = self.peek_at(1)
+            && !(self.paren_depth > 0 && next == ")")
+        {
             self.pos += 1;
             let arg = self.next().unwrap_or("");
             return eval_unary(tok, arg);

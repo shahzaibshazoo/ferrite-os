@@ -72,7 +72,7 @@ pub fn expr(args: &[String]) -> i32 {
     }
 
     let mut parser = Parser { args, pos: 0 };
-    let val = match parser.parse_or() {
+    let val = match parser.parse_or(true) {
         Ok(v) => v,
         Err(e) => {
             warn!("expr", "{}", e.message);
@@ -115,6 +115,19 @@ fn has_capture_group(ere: &str) -> bool {
             continue;
         }
         if in_bracket {
+            if b == b'['
+                && let Some(&kind @ (b':' | b'.' | b'=')) = bytes.get(i + 1)
+            {
+                i += 2;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == kind && bytes[i + 1] == b']' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
             if b == b']' {
                 in_bracket = false;
             }
@@ -195,12 +208,13 @@ impl<'a> Parser<'a> {
         Ok(tok)
     }
 
-    fn parse_or(&mut self) -> Result<String, ExprError> {
-        let mut lhs = self.parse_and()?;
+    fn parse_or(&mut self, eval: bool) -> Result<String, ExprError> {
+        let mut lhs = self.parse_and(eval)?;
         while self.peek() == Some("|") {
             self.pos += 1;
-            let rhs = self.parse_and()?;
-            if is_null_or_zero(&lhs) {
+            let eval_rhs = eval && is_null_or_zero(&lhs);
+            let rhs = self.parse_and(eval_rhs)?;
+            if eval_rhs {
                 lhs = if is_null_or_zero(&rhs) {
                     String::from("0")
                 } else {
@@ -211,96 +225,105 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    fn parse_and(&mut self) -> Result<String, ExprError> {
-        let mut lhs = self.parse_cmp()?;
+    fn parse_and(&mut self, eval: bool) -> Result<String, ExprError> {
+        let mut lhs = self.parse_cmp(eval)?;
         while self.peek() == Some("&") {
             self.pos += 1;
-            let rhs = self.parse_cmp()?;
-            if is_null_or_zero(&lhs) || is_null_or_zero(&rhs) {
+            let eval_rhs = eval && !is_null_or_zero(&lhs);
+            let rhs = self.parse_cmp(eval_rhs)?;
+            if eval && (is_null_or_zero(&lhs) || is_null_or_zero(&rhs)) {
                 lhs = String::from("0");
             }
         }
         Ok(lhs)
     }
 
-    fn parse_cmp(&mut self) -> Result<String, ExprError> {
-        let mut lhs = self.parse_add()?;
+    fn parse_cmp(&mut self, eval: bool) -> Result<String, ExprError> {
+        let mut lhs = self.parse_add(eval)?;
         while let Some(op @ ("<" | "<=" | "=" | "==" | "!=" | ">=" | ">")) = self.peek() {
             self.pos += 1;
-            let rhs = self.parse_add()?;
-            let ord = match (parse_int(&lhs), parse_int(&rhs)) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                _ => lhs.cmp(&rhs),
-            };
-            let yes = match op {
-                "<" => ord.is_lt(),
-                "<=" => ord.is_le(),
-                "=" | "==" => ord.is_eq(),
-                "!=" => ord.is_ne(),
-                ">=" => ord.is_ge(),
-                ">" => ord.is_gt(),
-                _ => false,
-            };
-            lhs = String::from(if yes { "1" } else { "0" });
+            let rhs = self.parse_add(eval)?;
+            if eval {
+                let ord = match (parse_int(&lhs), parse_int(&rhs)) {
+                    (Some(a), Some(b)) => a.cmp(&b),
+                    _ => lhs.cmp(&rhs),
+                };
+                let yes = match op {
+                    "<" => ord.is_lt(),
+                    "<=" => ord.is_le(),
+                    "=" | "==" => ord.is_eq(),
+                    "!=" => ord.is_ne(),
+                    ">=" => ord.is_ge(),
+                    ">" => ord.is_gt(),
+                    _ => false,
+                };
+                lhs = String::from(if yes { "1" } else { "0" });
+            }
         }
         Ok(lhs)
     }
 
-    fn parse_add(&mut self) -> Result<String, ExprError> {
-        let mut lhs = self.parse_mul()?;
+    fn parse_add(&mut self, eval: bool) -> Result<String, ExprError> {
+        let mut lhs = self.parse_mul(eval)?;
         while let Some(op @ ("+" | "-")) = self.peek() {
             self.pos += 1;
-            let rhs = self.parse_mul()?;
-            let a = parse_int(&lhs).ok_or_else(|| ExprError::syntax("non-integer argument"))?;
-            let b = parse_int(&rhs).ok_or_else(|| ExprError::syntax("non-integer argument"))?;
-            let res = match op {
-                "+" => a.checked_add(b),
-                "-" => a.checked_sub(b),
-                _ => None,
+            let rhs = self.parse_mul(eval)?;
+            if eval {
+                let a = parse_int(&lhs).ok_or_else(|| ExprError::syntax("non-integer argument"))?;
+                let b = parse_int(&rhs).ok_or_else(|| ExprError::syntax("non-integer argument"))?;
+                let res = match op {
+                    "+" => a.checked_add(b),
+                    "-" => a.checked_sub(b),
+                    _ => None,
+                }
+                .ok_or_else(|| ExprError::runtime("integer overflow"))?;
+                lhs = res.to_string();
             }
-            .ok_or_else(|| ExprError::runtime("integer overflow"))?;
-            lhs = res.to_string();
         }
         Ok(lhs)
     }
 
-    fn parse_mul(&mut self) -> Result<String, ExprError> {
-        let mut lhs = self.parse_match()?;
+    fn parse_mul(&mut self, eval: bool) -> Result<String, ExprError> {
+        let mut lhs = self.parse_match(eval)?;
         while let Some(op @ ("*" | "/" | "%")) = self.peek() {
             self.pos += 1;
-            let rhs = self.parse_match()?;
-            let a = parse_int(&lhs).ok_or_else(|| ExprError::syntax("non-integer argument"))?;
-            let b = parse_int(&rhs).ok_or_else(|| ExprError::syntax("non-integer argument"))?;
-            if (op == "/" || op == "%") && b == 0 {
-                return Err(ExprError::syntax("division by zero"));
+            let rhs = self.parse_match(eval)?;
+            if eval {
+                let a = parse_int(&lhs).ok_or_else(|| ExprError::syntax("non-integer argument"))?;
+                let b = parse_int(&rhs).ok_or_else(|| ExprError::syntax("non-integer argument"))?;
+                if (op == "/" || op == "%") && b == 0 {
+                    return Err(ExprError::syntax("division by zero"));
+                }
+                let res = match op {
+                    "*" => a.checked_mul(b),
+                    "/" => a.checked_div(b),
+                    "%" => a.checked_rem(b),
+                    _ => None,
+                }
+                .ok_or_else(|| ExprError::runtime("integer overflow"))?;
+                lhs = res.to_string();
             }
-            let res = match op {
-                "*" => a.checked_mul(b),
-                "/" => a.checked_div(b),
-                "%" => a.checked_rem(b),
-                _ => None,
-            }
-            .ok_or_else(|| ExprError::runtime("integer overflow"))?;
-            lhs = res.to_string();
         }
         Ok(lhs)
     }
 
-    fn parse_match(&mut self) -> Result<String, ExprError> {
-        let mut lhs = self.parse_primary()?;
+    fn parse_match(&mut self, eval: bool) -> Result<String, ExprError> {
+        let mut lhs = self.parse_primary(eval)?;
         while self.peek() == Some(":") {
             self.pos += 1;
-            let rhs = self.parse_primary()?;
-            lhs = regex_match(&lhs, &rhs)?;
+            let rhs = self.parse_primary(eval)?;
+            if eval {
+                lhs = regex_match(&lhs, &rhs)?;
+            }
         }
         Ok(lhs)
     }
 
-    fn parse_primary(&mut self) -> Result<String, ExprError> {
+    fn parse_primary(&mut self, eval: bool) -> Result<String, ExprError> {
         let tok = self.next()?;
         match tok {
             "(" => {
-                let val = self.parse_or()?;
+                let val = self.parse_or(eval)?;
                 match self.next() {
                     Ok(")") => Ok(val),
                     Ok(other) => Err(ExprError::syntax(format!(
@@ -310,28 +333,39 @@ impl<'a> Parser<'a> {
                     Err(_) => Err(ExprError::syntax("syntax error: expecting ')'")),
                 }
             }
+            ")" => Err(ExprError::syntax("syntax error: unexpected ')'")),
             "+" => Ok(String::from(self.next()?)),
             "match" => {
-                let text = self.parse_primary()?;
-                let pat = self.parse_primary()?;
-                regex_match(&text, &pat)
+                let text = self.parse_primary(eval)?;
+                let pat = self.parse_primary(eval)?;
+                if eval {
+                    regex_match(&text, &pat)
+                } else {
+                    Ok(String::new())
+                }
             }
             "substr" => {
-                let text = self.parse_primary()?;
-                let pos_s = self.parse_primary()?;
-                let len_s = self.parse_primary()?;
+                let text = self.parse_primary(eval)?;
+                let pos_s = self.parse_primary(eval)?;
+                let len_s = self.parse_primary(eval)?;
+                if !eval {
+                    return Ok(String::new());
+                }
                 let pos = parse_int(&pos_s).unwrap_or(0);
                 let len = parse_int(&len_s).unwrap_or(0);
                 if pos <= 0 || len <= 0 {
                     return Ok(String::new());
                 }
-                let start = (pos - 1) as usize;
-                let count = len.min(usize::MAX as i128) as usize;
+                let start = usize::try_from(pos - 1).unwrap_or(usize::MAX);
+                let count = usize::try_from(len).unwrap_or(usize::MAX);
                 Ok(text.chars().skip(start).take(count).collect())
             }
             "index" => {
-                let text = self.parse_primary()?;
-                let chars = self.parse_primary()?;
+                let text = self.parse_primary(eval)?;
+                let chars = self.parse_primary(eval)?;
+                if !eval {
+                    return Ok(String::new());
+                }
                 let found = text
                     .chars()
                     .enumerate()
@@ -340,7 +374,10 @@ impl<'a> Parser<'a> {
                 Ok(found.to_string())
             }
             "length" => {
-                let text = self.parse_primary()?;
+                let text = self.parse_primary(eval)?;
+                if !eval {
+                    return Ok(String::new());
+                }
                 Ok(text.chars().count().to_string())
             }
             other => Ok(String::from(other)),
@@ -358,7 +395,7 @@ mod tests {
             args: &args,
             pos: 0,
         };
-        let v = p.parse_or().map_err(|e| e.code)?;
+        let v = p.parse_or(true).map_err(|e| e.code)?;
         if p.peek().is_some() {
             return Err(2);
         }
@@ -388,6 +425,10 @@ mod tests {
         assert_eq!(eval(&["index", "abcdef", "xyz"]), Ok("0".into()));
         assert_eq!(eval(&["abcdef", ":", "a.."]), Ok("3".into()));
         assert_eq!(eval(&["foo=123", ":", r"foo=\([0-9]*\)"]), Ok("123".into()));
+        assert!(!has_capture_group("[[:alpha:](]"));
+        assert!(!has_capture_group("[]a(]"));
+        assert!(!has_capture_group("[^]a(]"));
+        assert!(has_capture_group("[[:alpha:]](a)"));
         assert_eq!(eval(&["abc", ":", r"x\(.*\)"]), Ok("".into()));
         assert_eq!(eval(&["+", "length"]), Ok("length".into()));
     }

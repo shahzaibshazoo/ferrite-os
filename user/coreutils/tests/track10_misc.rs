@@ -1390,9 +1390,10 @@ fn edge_cases_od_hexdump_expr_timeout_xargs_stty_tz() {
     assert_eq!(x255.status.code(), Some(124));
     assert_eq!(x255.stdout, b"first\n");
 
+    let xs_limit = (COREUTILS_BIN.len() + 24).to_string();
     let xs = run_cu(
         "xargs",
-        &["-s", "32", COREUTILS_BIN, "echo"],
+        &["-s", &xs_limit, COREUTILS_BIN, "echo"],
         Some(b"aaaaaaaaaa bbbbbbbbbb cccccccccc\n"),
         None,
     );
@@ -1446,4 +1447,699 @@ os.close(m)
         assert_eq!(rc, 1);
         assert!(String::from_utf8_lossy(&pty_out).contains("Every 0.1s:") || !pty_out.is_empty());
     }
+}
+
+#[test]
+fn review_findings_high_regression() {
+    let dir = TempDir::new("high");
+
+    // 1. base64 -d sentinel collision ('9' == 61 == b'=') + padding validation + concatenated streams
+    for b in 0u8..=255u8 {
+        for sample in [
+            vec![b],
+            vec![b, b.wrapping_add(1)],
+            vec![b, b.wrapping_add(1), b.wrapping_add(2)],
+        ] {
+            let enc = run_cu("base64", &[], Some(&sample), None);
+            assert_eq!(enc.status.code(), Some(0));
+            let dec = run_cu("base64", &["-d"], Some(&enc.stdout), None);
+            assert_eq!(
+                dec.status.code(),
+                Some(0),
+                "failed decoding byte {b} len {}",
+                sample.len()
+            );
+            assert_eq!(
+                dec.stdout,
+                sample,
+                "round-trip mismatch for byte {b} len {}",
+                sample.len()
+            );
+        }
+    }
+    for encoded in [b"9A==".as_slice(), b"A9A=".as_slice(), b"AA9=".as_slice()] {
+        diff_gnu("base64", &["-d"], Some(encoded), None, &[]);
+    }
+    // Reject invalid embedded padding even under -di
+    assert_eq!(
+        run_cu("base64", &["-d"], Some(b"QU=A"), None).status.code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_cu("base64", &["-di"], Some(b"QU=A"), None)
+            .status
+            .code(),
+        Some(1)
+    );
+    // Allow concatenated padded streams
+    let concat = run_cu("base64", &["-d"], Some(b"QU==QU=="), None);
+    assert_eq!(concat.status.code(), Some(0));
+    assert_eq!(concat.stdout, b"AA");
+
+    // 2. *sum -c UTF-8 char-boundary panic when multi-byte UTF-8 straddles hlen
+    for (cmd, hlen) in [
+        ("md5sum", 32usize),
+        ("sha1sum", 40usize),
+        ("sha256sum", 64usize),
+        ("sha512sum", 128usize),
+    ] {
+        let mut line = "a".repeat(hlen - 1);
+        line.push('é'); // 2-byte UTF-8 straddling byte index hlen
+        line.push_str("  foo.txt\n");
+        let out = run_cu(cmd, &["-c"], Some(line.as_bytes()), Some(dir.path()));
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{cmd} -c should cleanly fail (rc=1), not panic: {:?}",
+            out.status
+        );
+    }
+
+    // 3. strings -n huge min_len must not OOM abort
+    let str_huge = run_cu(
+        "strings",
+        &["-n", "999999999999"],
+        Some(b"hello world\n"),
+        None,
+    );
+    assert_eq!(str_huge.status.code(), Some(0));
+    assert!(str_huge.stdout.is_empty());
+
+    // 4. seq i128 overflow panics and seq 1 inf 10 printing NaN
+    let s_max = run_cu(
+        "seq",
+        &[
+            "170141183460469231731687303715884105727",
+            "1",
+            "170141183460469231731687303715884105727",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(s_max.status.code(), Some(0));
+    assert_eq!(s_max.stdout, b"170141183460469231731687303715884105727\n");
+
+    let s_min = run_cu(
+        "seq",
+        &[
+            "-170141183460469231731687303715884105728",
+            "-1",
+            "-170141183460469231731687303715884105728",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(s_min.status.code(), Some(0));
+    assert_eq!(s_min.stdout, b"-170141183460469231731687303715884105728\n");
+
+    let s_wide = run_cu(
+        "seq",
+        &[
+            "-100000000000000000000000000000000000000",
+            "100000000000000000000000000000000000000",
+            "100000000000000000000000000000000000000",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(s_wide.status.code(), Some(0));
+    assert_eq!(
+        s_wide.stdout,
+        b"-100000000000000000000000000000000000000\n0\n100000000000000000000000000000000000000\n"
+    );
+
+    let s_inf = run_cu("seq", &["1", "inf", "10"], None, None);
+    assert_eq!(s_inf.status.code(), Some(0));
+    assert_eq!(s_inf.stdout, b"1\n");
+
+    // 5. watch -n 1e30 must return usage error, not panic
+    let w_big = run_cu("watch", &["-n", "1e30", "true"], None, None);
+    assert_eq!(w_big.status.code(), Some(2));
+
+    // 6. tee -p and --output-error must drain stdin into files when stdout hits EPIPE
+    let payload = vec![b'X'; 256 * 1024];
+    for (tag, extra_args, expect_rc, expect_full, expect_stderr_empty) in [
+        ("p", vec!["-p"], 0, true, true),
+        (
+            "warn_nopipe",
+            vec!["--output-error=warn-nopipe"],
+            0,
+            true,
+            true,
+        ),
+        ("warn", vec!["--output-error=warn"], 1, true, false),
+        ("exit", vec!["--output-error=exit"], 1, false, false),
+        ("default", vec![], 1, true, false),
+    ] {
+        let out_file = dir.path().join(format!("tee_{tag}.dat"));
+        let mut child = Command::new(COREUTILS_BIN)
+            .arg("tee")
+            .args(&extra_args)
+            .arg(&out_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tee");
+        // Immediately close stdout reader to force EPIPE on tee's stdout writes.
+        drop(child.stdout.take());
+        let mut sin = child.stdin.take().unwrap();
+        let data = payload.clone();
+        let writer = std::thread::spawn(move || {
+            let _ = sin.write_all(&data);
+        });
+        let output = child.wait_with_output().expect("wait tee");
+        let _ = writer.join();
+        assert_eq!(
+            output.status.code(),
+            Some(expect_rc),
+            "tee {tag} unexpected exit status: {:?}, stderr={:?}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if expect_stderr_empty {
+            assert!(
+                output.stderr.is_empty(),
+                "tee {tag} expected empty stderr, got {:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let got = fs::read(&out_file).unwrap_or_default();
+        if expect_full {
+            assert_eq!(got.len(), payload.len(), "tee {tag} truncated output file");
+        }
+    }
+
+    // 7. xargs -s MAX-CHARS enforcement + streaming whitespace tokenization
+    let x_over = run_cu(
+        "xargs",
+        &["-s", "10", "echo"],
+        Some(b"aaaaaaaaaaaaaaaaaaaa\n"),
+        None,
+    );
+    assert_eq!(x_over.status.code(), Some(1));
+
+    let x_over_i = run_cu(
+        "xargs",
+        &["-s", "12", "-I", "{}", "echo", "prefix-{}"],
+        Some(b"aaaaaaaaaaaaaaaaaaaa\n"),
+        None,
+    );
+    assert_eq!(x_over_i.status.code(), Some(1));
+
+    let x_over_0 = run_cu(
+        "xargs",
+        &["-0", "-s", "10", "echo"],
+        Some(b"aaaaaaaaaaaaaaaaaaaa\0"),
+        None,
+    );
+    assert_eq!(x_over_0.status.code(), Some(1));
+
+    // Streaming whitespace: first token must be executed and output BEFORE stdin EOF!
+    let mut x_stream = Command::new(COREUTILS_BIN)
+        .args(["xargs", "-n", "1", COREUTILS_BIN, "echo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn streaming xargs");
+    let mut x_in = x_stream.stdin.take().unwrap();
+    let mut x_out = x_stream.stdout.take().unwrap();
+    x_in.write_all(b"streamed_token\n").unwrap();
+    x_in.flush().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        let n = x_out.read(&mut buf).unwrap_or(0);
+        let _ = tx.send(buf[..n].to_vec());
+    });
+    let first_chunk = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("xargs whitespace mode must stream before stdin EOF");
+    assert_eq!(first_chunk, b"streamed_token\n");
+    drop(x_in);
+    let _ = reader.join();
+    assert_eq!(x_stream.wait().unwrap().code(), Some(0));
+
+    // 8. expr substr huge pos wrap + has_capture_group with POSIX classes & leading ']'
+    let sub_wrap = run_cu(
+        "expr",
+        &["substr", "abcdef", "18446744073709551617", "3"],
+        None,
+        None,
+    );
+    assert_eq!(sub_wrap.status.code(), Some(1));
+    assert_eq!(sub_wrap.stdout, b"\n");
+
+    let br_alpha = run_cu("expr", &["a", ":", "[[:alpha:](]"], None, None);
+    assert_eq!(br_alpha.status.code(), Some(0));
+    assert_eq!(br_alpha.stdout, b"1\n");
+
+    let br_paren = run_cu("expr", &["+", "(", ":", "[[:alpha:](]"], None, None);
+    assert_eq!(br_paren.status.code(), Some(0));
+    assert_eq!(br_paren.stdout, b"1\n");
+
+    let br_lead = run_cu("expr", &["+", "(", ":", "[]a(]"], None, None);
+    assert_eq!(br_lead.status.code(), Some(0));
+    assert_eq!(br_lead.stdout, b"1\n");
+
+    let br_neg_lead = run_cu("expr", &["z", ":", "[^]a(]"], None, None);
+    assert_eq!(br_neg_lead.status.code(), Some(0));
+    assert_eq!(br_neg_lead.stdout, b"1\n");
+
+    let br_cap = run_cu("expr", &["a(", ":", r"[[:alpha:]]\((\)"], None, None);
+    assert_eq!(br_cap.status.code(), Some(0));
+    assert_eq!(br_cap.stdout, b"(\n");
+}
+
+#[test]
+fn review_findings_medium_and_low_regression() {
+    let dir = TempDir::new("medlow");
+
+    // 9. env -S options, env -C -, and exit 125 on usage/chdir errors
+    let env_s_unset = run_cu_env(
+        "env",
+        &["-S", "--unset=DROPME", COREUTILS_BIN, "printenv", "DROPME"],
+        None,
+        None,
+        &[("DROPME", "1")],
+    );
+    assert_eq!(env_s_unset.status.code(), Some(1));
+
+    let env_s_chdir = run_cu(
+        "env",
+        &[
+            "-S",
+            &format!("--chdir={}", dir.path().display()),
+            COREUTILS_BIN,
+            "pwd",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(env_s_chdir.status.code(), Some(0));
+    assert_eq!(
+        Path::new(String::from_utf8_lossy(&env_s_chdir.stdout).trim())
+            .canonicalize()
+            .unwrap(),
+        dir.path().canonicalize().unwrap()
+    );
+
+    let env_s_comb = run_cu("env", &["-S", "-i0 FOO=1"], None, None);
+    assert_eq!(env_s_comb.status.code(), Some(0));
+    assert_eq!(env_s_comb.stdout, b"FOO=1\0");
+
+    let dash_dir = dir.path().join("-");
+    fs::create_dir(&dash_dir).unwrap();
+    let env_c_dash = run_cu(
+        "env",
+        &["-C", "-", COREUTILS_BIN, "pwd"],
+        None,
+        Some(dir.path()),
+    );
+    assert_eq!(env_c_dash.status.code(), Some(0));
+    assert_eq!(
+        Path::new(String::from_utf8_lossy(&env_c_dash.stdout).trim())
+            .canonicalize()
+            .unwrap(),
+        dash_dir.canonicalize().unwrap()
+    );
+
+    assert_eq!(
+        run_cu(
+            "env",
+            &["-C", "/no/such/dir_ferrite_t10", COREUTILS_BIN, "pwd"],
+            None,
+            None
+        )
+        .status
+        .code(),
+        Some(125)
+    );
+    assert_eq!(
+        run_cu("env", &["--unknown-flag"], None, None).status.code(),
+        Some(125)
+    );
+    assert_eq!(
+        run_cu("env", &["-0", COREUTILS_BIN, "true"], None, None)
+            .status
+            .code(),
+        Some(125)
+    );
+    assert_eq!(
+        run_cu("env", &["-C", dir.path().to_str().unwrap()], None, None)
+            .status
+            .code(),
+        Some(125)
+    );
+
+    // 10. timeout -k 0 disabled + no double-signaling
+    let to_k0 = run_cu(
+        "timeout",
+        &[
+            "-k",
+            "0",
+            "0.1",
+            "/bin/sh",
+            "-c",
+            "trap 'echo caught_term; sleep 0.15; exit 0' TERM; sleep 5 & wait",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(to_k0.status.code(), Some(124));
+    assert_eq!(to_k0.stdout, b"caught_term\n");
+
+    let to_once = run_cu(
+        "timeout",
+        &[
+            "-s",
+            "USR1",
+            "0.1",
+            "/bin/sh",
+            "-c",
+            "n=0; trap 'n=$((n+1)); echo hit_$n' USR1; sleep 0.35 & wait; echo total_$n",
+        ],
+        None,
+        None,
+    );
+    let to_once_out = String::from_utf8_lossy(&to_once.stdout);
+    assert!(
+        to_once_out.contains("hit_1") && !to_once_out.contains("hit_2"),
+        "expected single signal delivery, got: {to_once_out:?}"
+    );
+
+    // 11. nohup returns 125 on missing operand
+    assert_eq!(run_cu("nohup", &[], None, None).status.code(), Some(125));
+    assert_eq!(
+        run_cu("nohup", &["--"], None, None).status.code(),
+        Some(125)
+    );
+
+    // 12. strings -s -5 does not rewrite -5 as -n 5
+    let sfile = dir.write("s.bin", b"hello\0world\0");
+    let st_sep = run_cu(
+        "strings",
+        &["-s", "-5", sfile.to_str().unwrap()],
+        None,
+        None,
+    );
+    assert_eq!(st_sep.status.code(), Some(0));
+    assert_eq!(st_sep.stdout, b"hello-5world-5");
+
+    // 13. od -j / hexdump -s past EOF returns error; /proc zero-len not fast-skipped
+    let small = dir.write("small.bin", b"abcde");
+    assert_eq!(
+        run_cu("od", &["-j", "100", small.to_str().unwrap()], None, None)
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_cu(
+            "hexdump",
+            &["-s", "100", small.to_str().unwrap()],
+            None,
+            None
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    if Path::new("/proc/version").exists() {
+        let od_proc = run_cu(
+            "od",
+            &["-j", "2", "-N", "4", "-t", "c", "/proc/version"],
+            None,
+            None,
+        );
+        assert_eq!(od_proc.status.code(), Some(0));
+        assert!(!od_proc.stdout.is_empty());
+        let hd_proc = run_cu(
+            "hexdump",
+            &["-s", "2", "-n", "4", "-C", "/proc/version"],
+            None,
+            None,
+        );
+        assert_eq!(hd_proc.status.code(), Some(0));
+        assert!(!hd_proc.stdout.is_empty());
+    }
+
+    // 14. xargs -E disabled in -0/-d, and -L honored per record in -0/-d
+    let x0_e = run_cu(
+        "xargs",
+        &["-0", "-E", "STOP", "echo"],
+        Some(b"a\0STOP\0b\0"),
+        None,
+    );
+    assert_eq!(x0_e.status.code(), Some(0));
+    assert_eq!(x0_e.stdout, b"a STOP b\n");
+
+    let xd_e = run_cu(
+        "xargs",
+        &["-d", ",", "-E", "STOP", "echo"],
+        Some(b"a,STOP,b"),
+        None,
+    );
+    assert_eq!(xd_e.status.code(), Some(0));
+    assert_eq!(xd_e.stdout, b"a STOP b\n");
+
+    let x0_l = run_cu(
+        "xargs",
+        &["-0", "-L", "2", "echo"],
+        Some(b"a\0b\0c\0"),
+        None,
+    );
+    assert_eq!(x0_l.status.code(), Some(0));
+    assert_eq!(x0_l.stdout, b"a b\nc\n");
+
+    let xd_l = run_cu(
+        "xargs",
+        &["-d", ",", "-L", "2", "echo"],
+        Some(b"a,b,c"),
+        None,
+    );
+    assert_eq!(xd_l.status.code(), Some(0));
+    assert_eq!(xd_l.stdout, b"a b\nc\n");
+
+    // 15. date uppercase plural unit + validate flags/formats before SystemTime::set
+    let d_up = run_cu(
+        "date",
+        &["-u", "-d", "2024-01-10 + 2 DAYS", "+%Y-%m-%d"],
+        None,
+        None,
+    );
+    assert_eq!(d_up.status.code(), Some(0));
+    assert_eq!(d_up.stdout, b"2024-01-12\n");
+
+    let d_bad_op = run_cu("date", &["-s", "2024-01-01", "not_a_format"], None, None);
+    assert_eq!(d_bad_op.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&d_bad_op.stderr).contains("cannot set date"));
+
+    let d_bad_rfc = run_cu(
+        "date",
+        &["-s", "2024-01-01", "--rfc-3339=bogus"],
+        None,
+        None,
+    );
+    assert_eq!(d_bad_rfc.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&d_bad_rfc.stderr).contains("cannot set date"));
+
+    // 16. test '(' '!' ')' -a 1 = 1 and test -t overflow
+    assert_eq!(
+        run_cu("test", &["(", "!", ")", "-a", "1", "=", "1"], None, None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_cu("test", &["(", "(", ")", "-a", "1", "=", "1"], None, None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_cu("test", &["(", ")", "-a", "1", "=", "1"], None, None)
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run_cu("test", &["-t", "99999999999999999999"], None, None)
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_cu("test", &["-t", "-99999999999999999999"], None, None)
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_cu("test", &["-t", "notanint"], None, None)
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // 17. expr short-circuit | and & and stray ')'
+    let e_or = run_cu("expr", &["1", "|", "(", "1", "/", "0", ")"], None, None);
+    assert_eq!(e_or.status.code(), Some(0));
+    assert_eq!(e_or.stdout, b"1\n");
+
+    let e_and = run_cu("expr", &["0", "&", "(", "1", "/", "0", ")"], None, None);
+    assert_eq!(e_and.status.code(), Some(1));
+    assert_eq!(e_and.stdout, b"0\n");
+
+    assert_eq!(
+        run_cu("expr", &["1", "|", "(", "1", "+", ")"], None, None)
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(run_cu("expr", &[")"], None, None).status.code(), Some(2));
+    assert_eq!(
+        run_cu("expr", &["(", ")"], None, None).status.code(),
+        Some(2)
+    );
+    let e_esc = run_cu("expr", &["+", ")"], None, None);
+    assert_eq!(e_esc.status.code(), Some(0));
+    assert_eq!(e_esc.stdout, b")\n");
+
+    // 18. time -q and watch -c
+    let t_loud = run_cu("time", &[COREUTILS_BIN, "false"], None, None);
+    assert_eq!(t_loud.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&t_loud.stderr).contains("Command exited with non-zero status 1"),
+        "time without -q should report non-zero exit status: {:?}",
+        String::from_utf8_lossy(&t_loud.stderr)
+    );
+    let t_quiet = run_cu("time", &["-q", COREUTILS_BIN, "false"], None, None);
+    assert_eq!(t_quiet.status.code(), Some(1));
+    assert!(
+        !String::from_utf8_lossy(&t_quiet.stderr).contains("Command exited with non-zero status"),
+        "time -q should suppress non-zero exit status line: {:?}",
+        String::from_utf8_lossy(&t_quiet.stderr)
+    );
+
+    let w_nocolor = run_cu(
+        "watch",
+        &[
+            "-n",
+            "0.05",
+            "-t",
+            "-e",
+            "-x",
+            "/bin/sh",
+            "-c",
+            "printf '\\033[31mred\\033[0m\\n'; exit 1",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(w_nocolor.status.code(), Some(1));
+    let w_nc_s = String::from_utf8_lossy(&w_nocolor.stdout);
+    assert!(
+        w_nc_s.contains("red") && !w_nc_s.contains("\x1b[31m"),
+        "expected stripped ANSI: {w_nc_s:?}"
+    );
+
+    let w_color = run_cu(
+        "watch",
+        &[
+            "-n",
+            "0.05",
+            "-t",
+            "-c",
+            "-e",
+            "-x",
+            "/bin/sh",
+            "-c",
+            "printf '\\033[31mred\\033[0m\\n'; exit 1",
+        ],
+        None,
+        None,
+    );
+    assert_eq!(w_color.status.code(), Some(1));
+    let w_c_s = String::from_utf8_lossy(&w_color.stdout);
+    assert!(
+        w_c_s.contains("\x1b[31mred\x1b[0m"),
+        "expected preserved ANSI with -c: {w_c_s:?}"
+    );
+
+    // 19. stty intr 8 (literal '8') and stty rows X cols Y size
+    if python3_available() {
+        let py = r#"
+import os, pty, subprocess, sys
+cu = sys.argv[1]
+m, s = pty.openpty()
+def run(*args):
+    return subprocess.run([cu, "stty", *args], stdin=s, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+sz = run("rows", "33", "cols", "88", "size")
+assert sz.returncode == 0, sz.stderr
+assert sz.stdout.strip() == "33 88", repr(sz.stdout)
+
+r_intr = run("intr", "8")
+assert r_intr.returncode == 0, r_intr.stderr
+a = run("-a")
+assert "intr = 8" in a.stdout, repr(a.stdout)
+os.close(s)
+os.close(m)
+"#;
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(py)
+            .arg(COREUTILS_BIN)
+            .output()
+            .expect("run stty regression PTY script");
+        assert!(
+            out.status.success(),
+            "stty regression PTY test failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 20. printf parse_float trailing bytes & absurd width error
+    let pf_trail = run_cu("printf", &["%f", "3.14   "], None, None);
+    assert_eq!(pf_trail.status.code(), Some(1));
+    assert_eq!(pf_trail.stdout, b"3.140000");
+
+    let pf_absurd = run_cu("printf", &["%999999999999s", "x"], None, None);
+    assert_eq!(pf_absurd.status.code(), Some(1));
+
+    let pf_absurd_star = run_cu("printf", &["%*s", "999999999999", "x"], None, None);
+    assert_eq!(pf_absurd_star.status.code(), Some(1));
+
+    // 21. *sum -c escape '\' and '\n' in check-mode output filenames
+    let bslash_name = "back\\slash.txt";
+    dir.write(bslash_name, b"hello\n");
+    let sum_out = run_cu("sha256sum", &[bslash_name], None, Some(dir.path()));
+    assert_eq!(sum_out.status.code(), Some(0));
+    let chk = run_cu(
+        "sha256sum",
+        &["-c"],
+        Some(&sum_out.stdout),
+        Some(dir.path()),
+    );
+    assert_eq!(chk.status.code(), Some(0));
+    assert_eq!(chk.stdout, b"\\back\\\\slash.txt: OK\n");
+
+    let nl_name = "line\nbreak.txt";
+    dir.write(nl_name, b"world\n");
+    let gen_nl = run_cu("sha256sum", &[nl_name], None, Some(dir.path()));
+    assert_eq!(gen_nl.status.code(), Some(0));
+    let chk_nl = run_cu("sha256sum", &["-c"], Some(&gen_nl.stdout), Some(dir.path()));
+    assert_eq!(chk_nl.status.code(), Some(0));
+    assert_eq!(chk_nl.stdout, b"\\line\\nbreak.txt: OK\n");
+
+    // 22. seq -f '%010f' space-pads inf/NaN
+    let s_pad = run_cu("seq", &["-f", "%010f", "inf", "1", "inf"], None, None);
+    assert_eq!(s_pad.status.code(), Some(0));
+    assert_eq!(s_pad.stdout, b"       inf\n");
+
+    let s_pad_u = run_cu("seq", &["-f", "%010F", "inf", "1", "inf"], None, None);
+    assert_eq!(s_pad_u.status.code(), Some(0));
+    assert_eq!(s_pad_u.stdout, b"       INF\n");
 }

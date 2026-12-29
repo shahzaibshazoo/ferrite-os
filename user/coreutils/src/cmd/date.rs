@@ -263,7 +263,8 @@ fn parse_relative(text: &str, zone: &TimeZone, now: i64) -> Option<i64> {
 }
 
 fn apply_unit(base_nanos: i64, zone: &TimeZone, amount: i64, unit: &str) -> Option<i64> {
-    let u = unit.trim_end_matches('s');
+    let lower = unit.to_ascii_lowercase();
+    let u = lower.strip_suffix('s').unwrap_or(&lower);
     let z = zone.to_local_nanos(base_nanos);
     if u.eq_ignore_ascii_case("year") {
         let new_dt = DateTime {
@@ -365,48 +366,33 @@ pub fn date(args: &[String]) -> i32 {
         );
     }
 
-    let target_nanos = if let Some(spec) = matches.value("set") {
-        let Some(t) = parse_date(spec, &zone, now) else {
-            warn!("date", "invalid date {}", quote(spec));
-            return 1;
-        };
-        if let Err(e) = SystemTime::set(SystemTime::from_unix_nanos(t)) {
-            warn!("date", "cannot set date: {e}");
-            return 1;
-        }
-        t
-    } else if let Some(spec) = matches.value("date") {
-        match parse_date(spec, &zone, now) {
-            Some(t) => t,
-            None => {
-                warn!("date", "invalid date {}", quote(spec));
-                return 1;
-            }
-        }
-    } else if let Some(file) = matches.value("reference") {
-        match fs::metadata(file) {
-            Ok(m) => m.stat().mtime,
-            Err(e) => {
-                warn!("date", "{file}: {e}");
-                return 1;
-            }
-        }
-    } else {
-        now
-    };
-
-    let format_str = if let Some(pos) = matches.positional(0) {
+    // Validate all output format flags and operands before mutating the system clock.
+    let mut fmt_count = 0usize;
+    if matches.flag("iso-8601") {
+        fmt_count += 1;
+    }
+    if matches.flag("rfc-email") {
+        fmt_count += 1;
+    }
+    if matches.value("rfc-3339").is_some() {
+        fmt_count += 1;
+    }
+    let pos_fmt = if let Some(pos) = matches.positional(0) {
         if let Some(fmt) = pos.strip_prefix('+') {
-            if matches.flag("iso-8601")
-                || matches.flag("rfc-email")
-                || matches.value("rfc-3339").is_some()
-            {
-                return usage("date", "multiple output formats specified");
-            }
-            fmt
+            fmt_count += 1;
+            Some(fmt)
         } else {
             return usage("date", format_args!("invalid operand {}", quote(pos)));
         }
+    } else {
+        None
+    };
+    if fmt_count > 1 {
+        return usage("date", "multiple output formats specified");
+    }
+
+    let format_str = if let Some(fmt) = pos_fmt {
+        fmt
     } else if matches.flag("rfc-email") {
         "%a, %d %b %Y %H:%M:%S %z"
     } else if let Some(spec) = matches.value("rfc-3339") {
@@ -437,6 +423,36 @@ pub fn date(args: &[String]) -> i32 {
         }
     } else {
         "%a %b %e %H:%M:%S %Z %Y"
+    };
+
+    let target_nanos = if let Some(spec) = matches.value("set") {
+        let Some(t) = parse_date(spec, &zone, now) else {
+            warn!("date", "invalid date {}", quote(spec));
+            return 1;
+        };
+        if let Err(e) = SystemTime::set(SystemTime::from_unix_nanos(t)) {
+            warn!("date", "cannot set date: {e}");
+            return 1;
+        }
+        t
+    } else if let Some(spec) = matches.value("date") {
+        match parse_date(spec, &zone, now) {
+            Some(t) => t,
+            None => {
+                warn!("date", "invalid date {}", quote(spec));
+                return 1;
+            }
+        }
+    } else if let Some(file) = matches.value("reference") {
+        match fs::metadata(file) {
+            Ok(m) => m.stat().mtime,
+            Err(e) => {
+                warn!("date", "{file}: {e}");
+                return 1;
+            }
+        }
+    } else {
+        now
     };
 
     let zoned = local(&zone, target_nanos);

@@ -103,7 +103,13 @@ pub fn printf(args: &[String]) -> i32 {
 
     loop {
         let start_idx = idx;
-        let stopped = match format_once(fmt, vals, &mut idx, &mut out, &mut exit_code) {
+        let mut flush = |buf: &mut Vec<u8>| {
+            if buf.len() >= 8 * 1024 {
+                put(buf);
+                buf.clear();
+            }
+        };
+        let stopped = match format_once(fmt, vals, &mut idx, &mut out, &mut exit_code, &mut flush) {
             Ok(stop) => stop,
             Err(msg) => {
                 if !out.is_empty() {
@@ -356,7 +362,7 @@ fn parse_float(s: &str, exit_code: &mut i32) -> f64 {
     {
         return f64::from(ch as u32);
     }
-    let trimmed = s.trim();
+    let trimmed = s.trim_start();
     if let Ok(v) = trimmed.parse::<f64>() {
         return v;
     }
@@ -575,6 +581,7 @@ fn format_once(
     idx: &mut usize,
     out: &mut Vec<u8>,
     exit_code: &mut i32,
+    on_flush: &mut impl FnMut(&mut Vec<u8>),
 ) -> Result<bool, String> {
     let bytes = fmt.as_bytes();
     let mut pos = 0;
@@ -609,23 +616,32 @@ fn format_once(
                 if bytes.get(pos) == Some(&b'*') {
                     pos += 1;
                     let w = parse_signed(next_arg(vals, idx), exit_code);
+                    let abs_w = w.unsigned_abs();
+                    if abs_w > MAX_WIDTH as u64 {
+                        return Err(format!("invalid field width: {w}"));
+                    }
                     if w < 0 {
                         spec.left = true;
-                        spec.width = Some(w.unsigned_abs().min(MAX_WIDTH as u64) as usize);
-                    } else {
-                        spec.width = Some((w as u64).min(MAX_WIDTH as u64) as usize);
                     }
+                    spec.width = Some(abs_w as usize);
                 } else if bytes.get(pos).is_some_and(u8::is_ascii_digit) {
                     let mut w = 0usize;
+                    let mut overflow = false;
                     while let Some(&b) = bytes.get(pos) {
                         if !b.is_ascii_digit() {
                             break;
                         }
-                        w = w
-                            .saturating_mul(10)
-                            .saturating_add(usize::from(b - b'0'))
-                            .min(MAX_WIDTH);
+                        match w
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add(usize::from(b - b'0')))
+                        {
+                            Some(next) if next <= MAX_WIDTH => w = next,
+                            _ => overflow = true,
+                        }
                         pos += 1;
+                    }
+                    if overflow {
+                        return Err(String::from("field width too large"));
                     }
                     spec.width = Some(w);
                 }
@@ -635,19 +651,29 @@ fn format_once(
                         pos += 1;
                         let p = parse_signed(next_arg(vals, idx), exit_code);
                         if p >= 0 {
-                            spec.prec = Some((p as u64).min(MAX_WIDTH as u64) as usize);
+                            if (p as u64) > MAX_WIDTH as u64 {
+                                return Err(format!("invalid precision: {p}"));
+                            }
+                            spec.prec = Some(p as usize);
                         }
                     } else {
                         let mut p = 0usize;
+                        let mut overflow = false;
                         while let Some(&b) = bytes.get(pos) {
                             if !b.is_ascii_digit() {
                                 break;
                             }
-                            p = p
-                                .saturating_mul(10)
-                                .saturating_add(usize::from(b - b'0'))
-                                .min(MAX_WIDTH);
+                            match p
+                                .checked_mul(10)
+                                .and_then(|v| v.checked_add(usize::from(b - b'0')))
+                            {
+                                Some(next) if next <= MAX_WIDTH => p = next,
+                                _ => overflow = true,
+                            }
                             pos += 1;
+                        }
+                        if overflow {
+                            return Err(String::from("precision too large"));
                         }
                         spec.prec = Some(p);
                     }
@@ -782,6 +808,7 @@ fn format_once(
                 pos += 1;
             }
         }
+        on_flush(out);
     }
     Ok(false)
 }
@@ -797,7 +824,8 @@ mod tests {
         let mut idx = 0;
         loop {
             let start = idx;
-            let stop = format_once(fmt, &vals, &mut idx, &mut out, &mut code).unwrap();
+            let mut noop = |_: &mut Vec<u8>| {};
+            let stop = format_once(fmt, &vals, &mut idx, &mut out, &mut code, &mut noop).unwrap();
             if stop || idx >= vals.len() || idx == start {
                 break;
             }

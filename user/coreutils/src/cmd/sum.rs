@@ -158,10 +158,10 @@ fn parse_check_line(line: &str, alg: Alg) -> Option<(String, String)> {
     if rest.len() < hlen + 2 {
         return None;
     }
-    let (hex, tail) = rest.split_at(hlen);
-    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !rest.as_bytes()[..hlen].iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
+    let (hex, tail) = rest.split_at(hlen);
     let raw_name = tail
         .strip_prefix("  ")
         .or_else(|| tail.strip_prefix(" *"))?;
@@ -364,14 +364,16 @@ fn check_files(
                 continue;
             };
             valid_lines += 1;
+            let (esc, shown_target) = escape_filename(&target);
+            let lead = if esc { "\\" } else { "" };
             let mut target_reader = match input::open(&target) {
                 Ok(r) => r,
                 Err(Errno::ENOENT) if ignore_missing => continue,
                 Err(e) => {
                     open_fail += 1;
                     if !status {
-                        warn!(name, "{target}: {e}");
-                        put(format!("{target}: FAILED open or read\n").as_bytes());
+                        warn!(name, "{shown_target}: {e}");
+                        put(format!("{lead}{shown_target}: FAILED open or read\n").as_bytes());
                     }
                     continue;
                 }
@@ -381,8 +383,8 @@ fn check_files(
                 Err(e) => {
                     open_fail += 1;
                     if !status {
-                        warn!(name, "{target}: {e}");
-                        put(format!("{target}: FAILED open or read\n").as_bytes());
+                        warn!(name, "{shown_target}: {e}");
+                        put(format!("{lead}{shown_target}: FAILED open or read\n").as_bytes());
                     }
                     continue;
                 }
@@ -390,12 +392,12 @@ fn check_files(
             verified += 1;
             if constant_time_eq(actual.as_bytes(), expected.as_bytes()) {
                 if !quiet && !status {
-                    put(format!("{target}: OK\n").as_bytes());
+                    put(format!("{lead}{shown_target}: OK\n").as_bytes());
                 }
             } else {
                 mismatch += 1;
                 if !status {
-                    put(format!("{target}: FAILED\n").as_bytes());
+                    put(format!("{lead}{shown_target}: FAILED\n").as_bytes());
                 }
             }
         }

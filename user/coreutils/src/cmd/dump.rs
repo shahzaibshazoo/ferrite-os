@@ -157,12 +157,13 @@ fn base64_encode_stream(reader: &mut impl Read, wrap: usize) -> i32 {
     0
 }
 
+const B64_PAD: u8 = 0xFF;
+
 fn base64_decode_stream(reader: &mut impl Read, ignore_garbage: bool) -> i32 {
     let mut in_buf = vec![0u8; BLOCK];
     let mut out = Vec::with_capacity(BLOCK);
     let mut quantum = [0u8; 4];
     let mut qlen = 0usize;
-    let mut seen_pad = false;
 
     loop {
         let n = match reader.read(&mut in_buf) {
@@ -179,49 +180,45 @@ fn base64_decode_stream(reader: &mut impl Read, ignore_garbage: bool) -> i32 {
                 continue;
             }
             if b == b'=' {
-                if qlen < 2 && !ignore_garbage {
+                if qlen < 2 {
                     if !out.is_empty() {
                         put(&out);
                     }
                     warn!("base64", "invalid input");
                     return 1;
                 }
-                if qlen >= 2 {
-                    quantum[qlen] = b'=';
-                    qlen += 1;
-                    seen_pad = true;
-                    if qlen == 4 {
-                        if let Err(()) = decode_quantum(&quantum, &mut out) {
-                            if !out.is_empty() {
-                                put(&out);
-                            }
-                            warn!("base64", "invalid input");
-                            return 1;
+                quantum[qlen] = B64_PAD;
+                qlen += 1;
+                if qlen == 4 {
+                    if decode_quantum(&quantum, &mut out).is_err() {
+                        if !out.is_empty() {
+                            put(&out);
                         }
-                        qlen = 0;
+                        warn!("base64", "invalid input");
+                        return 1;
                     }
+                    qlen = 0;
                 }
                 continue;
             }
             if let Some(val) = b64_val(b) {
-                if seen_pad && !ignore_garbage {
+                if qlen == 3 && quantum[2] == B64_PAD {
                     if !out.is_empty() {
                         put(&out);
                     }
                     warn!("base64", "invalid input");
                     return 1;
                 }
-                seen_pad = false;
                 quantum[qlen] = val;
                 qlen += 1;
                 if qlen == 4 {
-                    let bits = (u32::from(quantum[0]) << 18)
-                        | (u32::from(quantum[1]) << 12)
-                        | (u32::from(quantum[2]) << 6)
-                        | u32::from(quantum[3]);
-                    out.push((bits >> 16) as u8);
-                    out.push((bits >> 8) as u8);
-                    out.push(bits as u8);
+                    if decode_quantum(&quantum, &mut out).is_err() {
+                        if !out.is_empty() {
+                            put(&out);
+                        }
+                        warn!("base64", "invalid input");
+                        return 1;
+                    }
                     qlen = 0;
                 }
             } else if !ignore_garbage {
@@ -247,17 +244,10 @@ fn base64_decode_stream(reader: &mut impl Read, ignore_garbage: bool) -> i32 {
             return 1;
         }
         if qlen == 2 {
-            if seen_pad {
-                if !out.is_empty() {
-                    put(&out);
-                }
-                warn!("base64", "invalid input");
-                return 1;
-            }
             let bits = (u32::from(quantum[0]) << 18) | (u32::from(quantum[1]) << 12);
             out.push((bits >> 16) as u8);
         } else if qlen == 3 {
-            if quantum[2] == b'=' {
+            if quantum[2] == B64_PAD {
                 // Missing second `=` padding character.
                 if !out.is_empty() {
                     put(&out);
@@ -279,16 +269,16 @@ fn base64_decode_stream(reader: &mut impl Read, ignore_garbage: bool) -> i32 {
 }
 
 fn decode_quantum(q: &[u8; 4], out: &mut Vec<u8>) -> Result<(), ()> {
-    if q[0] == b'=' || q[1] == b'=' {
+    if q[0] == B64_PAD || q[1] == B64_PAD {
         return Err(());
     }
-    if q[2] == b'=' {
-        if q[3] != b'=' {
+    if q[2] == B64_PAD {
+        if q[3] != B64_PAD {
             return Err(());
         }
         let bits = (u32::from(q[0]) << 18) | (u32::from(q[1]) << 12);
         out.push((bits >> 16) as u8);
-    } else if q[3] == b'=' {
+    } else if q[3] == B64_PAD {
         let bits = (u32::from(q[0]) << 18) | (u32::from(q[1]) << 12) | (u32::from(q[2]) << 6);
         out.push((bits >> 16) as u8);
         out.push((bits >> 8) as u8);
@@ -346,7 +336,7 @@ impl<'a> MultiStream<'a> {
         false
     }
 
-    fn skip(&mut self, mut to_skip: u64) {
+    fn skip(&mut self, mut to_skip: u64) -> bool {
         let mut discard = vec![0u8; BLOCK];
         while to_skip > 0 {
             if self.current.is_none() && !self.open_next() {
@@ -355,6 +345,7 @@ impl<'a> MultiStream<'a> {
             if let Some(Input::File(f)) = self.current.as_mut()
                 && let Ok(meta) = f.metadata()
                 && meta.is_file()
+                && meta.len() > 0
             {
                 let len = meta.len();
                 if to_skip >= len {
@@ -363,10 +354,10 @@ impl<'a> MultiStream<'a> {
                     continue;
                 }
                 if f.seek(SeekFrom::Start(to_skip)).is_ok() {
-                    return;
+                    return true;
                 }
             }
-            let want = (to_skip as usize).min(discard.len());
+            let want = (to_skip.min(discard.len() as u64)) as usize;
             let Some(inp) = self.current.as_mut() else {
                 continue;
             };
@@ -382,6 +373,12 @@ impl<'a> MultiStream<'a> {
                 }
             }
         }
+        if to_skip > 0 {
+            warn!(self.name, "cannot skip past end of combined input");
+            self.failed = true;
+            return false;
+        }
+        true
     }
 
     fn fill_line(&mut self, buf: &mut [u8]) -> usize {
@@ -526,8 +523,8 @@ pub fn hexdump(args: &[String]) -> i32 {
 
     let files = input::or_stdin(matches.positionals());
     let mut stream = MultiStream::new("hexdump", &files, limit);
-    if skip > 0 {
-        stream.skip(skip);
+    if skip > 0 && !stream.skip(skip) {
+        return 1;
     }
 
     let mut offset = skip;
@@ -554,7 +551,7 @@ pub fn hexdump(args: &[String]) -> i32 {
             prev = Some(cur.to_vec());
             format_hexdump_line(&mut out, mode, offset, cur);
         }
-        offset += n as u64;
+        offset = offset.wrapping_add(n as u64);
         if out.len() >= 8 * 1024 {
             put(out.as_bytes());
             out.clear();
@@ -923,8 +920,8 @@ pub fn od(args: &[String]) -> i32 {
 
     let files = input::or_stdin(matches.positionals());
     let mut stream = MultiStream::new("od", &files, limit);
-    if skip > 0 {
-        stream.skip(skip);
+    if skip > 0 && !stream.skip(skip) {
+        return 1;
     }
 
     let mut offset = skip;
@@ -949,7 +946,7 @@ pub fn od(args: &[String]) -> i32 {
             prev = Some(cur.to_vec());
             format_od_line(&mut out, radix, offset, cur, width, &formats);
         }
-        offset += n as u64;
+        offset = offset.wrapping_add(n as u64);
         if out.len() >= 8 * 1024 {
             put(out.as_bytes());
             out.clear();
@@ -1232,23 +1229,53 @@ impl StringsEncoding {
 
 /// The `strings` command.
 pub fn strings(args: &[String]) -> i32 {
-    // Support traditional `-NUMBER` shorthand before `--`.
+    // Support traditional `-NUMBER` shorthand before `--`, without rewriting option values.
     let mut normalized = Vec::with_capacity(args.len());
     let mut after_dd = false;
+    let mut takes_value = false;
     for arg in args {
+        if after_dd {
+            normalized.push(arg.clone());
+            continue;
+        }
+        if takes_value {
+            takes_value = false;
+            normalized.push(arg.clone());
+            continue;
+        }
         if arg == "--" {
             after_dd = true;
             normalized.push(arg.clone());
-        } else if !after_dd
-            && let Some(digits) = arg.strip_prefix('-')
+            continue;
+        }
+        if let Some(digits) = arg.strip_prefix('-')
             && !digits.is_empty()
             && digits.bytes().all(|b| b.is_ascii_digit())
         {
             normalized.push(String::from("-n"));
             normalized.push(String::from(digits));
-        } else {
-            normalized.push(arg.clone());
+            continue;
         }
+        if matches!(
+            arg.as_str(),
+            "--bytes" | "--radix" | "--encoding" | "--output-separator"
+        ) {
+            takes_value = true;
+        } else if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && !short.is_empty()
+        {
+            let mut chars = short.chars();
+            while let Some(c) = chars.next() {
+                if matches!(c, 'n' | 't' | 'e' | 's') {
+                    if chars.as_str().is_empty() {
+                        takes_value = true;
+                    }
+                    break;
+                }
+            }
+        }
+        normalized.push(arg.clone());
     }
 
     let command = Command::new("strings")
@@ -1375,7 +1402,7 @@ fn scan_strings(
     let unit = encoding.unit_size();
     let mut in_buf = vec![0u8; BLOCK];
     let mut out = Vec::with_capacity(8 * 1024);
-    let mut pending = Vec::with_capacity(min_len);
+    let mut pending = Vec::with_capacity(min_len.min(4096));
     let mut in_run = false;
     let mut run_offset = 0u64;
     let mut offset = 0u64;

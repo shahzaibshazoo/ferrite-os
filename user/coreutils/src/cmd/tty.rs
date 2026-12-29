@@ -126,7 +126,7 @@ fn parse_cc(text: &str) -> Option<u8> {
             _ => None,
         };
     }
-    if text.len() == 1 && !text.as_bytes()[0].is_ascii_digit() {
+    if text.len() == 1 {
         return Some(text.as_bytes()[0]);
     }
     if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
@@ -342,6 +342,13 @@ pub fn stty(args: &[String]) -> i32 {
         idx += 1;
 
         if tok == "size" {
+            if changed_ws {
+                if let Err(e) = term::set_size(&dev, new_ws) {
+                    warn!("stty", "{dev_name}: {e}");
+                    return 1;
+                }
+                changed_ws = false;
+            }
             match term::size(&dev) {
                 Ok(w) => put(format!("{} {}\n", w.rows, w.cols).as_bytes()),
                 Err(e) => {
@@ -511,6 +518,9 @@ mod tests {
         assert_eq!(parse_cc("^c"), Some(3));
         assert_eq!(parse_cc("^?"), Some(127));
         assert_eq!(parse_cc("undef"), Some(0));
+        assert_eq!(parse_cc("8"), Some(b'8'));
+        assert_eq!(parse_cc("0"), Some(b'0'));
+        assert_eq!(parse_cc("0x08"), Some(8));
         assert_eq!(format_cc(3), "^C");
         assert_eq!(format_cc(127), "^?");
         assert_eq!(format_cc(0), "<undef>");

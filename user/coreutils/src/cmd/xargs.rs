@@ -46,92 +46,153 @@ fn parse_delimiter(s: &str) -> Option<u8> {
     (bytes.len() == 1).then_some(bytes[0])
 }
 
+enum TokenError {
+    Io(Errno),
+    Syntax(String),
+}
+
+struct WhitespaceStream<R: Read> {
+    reader: R,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    line_no: usize,
+    eof: bool,
+}
+
+impl<R: Read> WhitespaceStream<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: vec![0u8; BLOCK],
+            pos: 0,
+            len: 0,
+            line_no: 0,
+            eof: false,
+        }
+    }
+
+    fn next_byte(&mut self) -> Result<Option<u8>, Errno> {
+        if self.pos >= self.len {
+            if self.eof {
+                return Ok(None);
+            }
+            loop {
+                match self.reader.read(&mut self.buf) {
+                    Ok(0) => {
+                        self.eof = true;
+                        return Ok(None);
+                    }
+                    Ok(n) => {
+                        self.pos = 0;
+                        self.len = n;
+                        break;
+                    }
+                    Err(Errno::EINTR) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Ok(Some(b))
+    }
+
+    /// Stream the next whitespace-delimited token with POSIX/GNU xargs quoting rules.
+    fn next_token(&mut self, eof_str: Option<&str>) -> Result<Option<(String, usize)>, TokenError> {
+        // Skip leading whitespace.
+        let mut first = loop {
+            match self.next_byte().map_err(TokenError::Io)? {
+                None => return Ok(None),
+                Some(b) if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) => {
+                    if b == b'\n' {
+                        self.line_no += 1;
+                    }
+                }
+                Some(b) => break b,
+            }
+        };
+
+        let item_line = self.line_no;
+        let mut item = Vec::new();
+        loop {
+            match first {
+                b'\'' => loop {
+                    match self.next_byte().map_err(TokenError::Io)? {
+                        Some(b'\'') => break,
+                        Some(b'\n') | None => {
+                            return Err(TokenError::Syntax(String::from("unmatched single quote")));
+                        }
+                        Some(c) => item.push(c),
+                    }
+                },
+                b'"' => loop {
+                    match self.next_byte().map_err(TokenError::Io)? {
+                        Some(b'"') => break,
+                        Some(b'\n') | None => {
+                            return Err(TokenError::Syntax(String::from("unmatched double quote")));
+                        }
+                        Some(c) => item.push(c),
+                    }
+                },
+                b'\\' => {
+                    if let Some(c) = self.next_byte().map_err(TokenError::Io)? {
+                        if c == b'\n' {
+                            self.line_no += 1;
+                        }
+                        item.push(c);
+                    }
+                }
+                other => item.push(other),
+            }
+
+            match self.next_byte().map_err(TokenError::Io)? {
+                None => break,
+                Some(b) if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) => {
+                    if b == b'\n' {
+                        self.line_no += 1;
+                    }
+                    break;
+                }
+                Some(b) => first = b,
+            }
+        }
+
+        let text = String::from_utf8_lossy(&item).into_owned();
+        if eof_str == Some(text.as_str()) {
+            self.eof = true;
+            return Ok(None);
+        }
+        Ok(Some((text, item_line)))
+    }
+}
+
+#[cfg(test)]
+struct SliceReader<'a>(&'a [u8]);
+
+#[cfg(test)]
+impl Read for SliceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> fe_ulib::io::Result<usize> {
+        let n = self.0.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
+    }
+}
+
 /// Tokenize whitespace-delimited items with POSIX/GNU xargs quoting rules.
+#[cfg(test)]
 fn parse_whitespace_items(
     data: &[u8],
     eof_str: Option<&str>,
 ) -> Result<Vec<(String, usize)>, String> {
+    let mut stream = WhitespaceStream::new(SliceReader(data));
     let mut items = Vec::new();
-    let mut i = 0;
-    let mut line_no = 0usize;
-
-    while i < data.len() {
-        while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-            if data[i] == b'\n' {
-                line_no += 1;
-            }
-            i += 1;
-        }
-        if i >= data.len() {
-            break;
-        }
-        let item_line = line_no;
-        let mut item = Vec::new();
-        while i < data.len() {
-            let b = data[i];
-            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
-                break;
-            }
-            match b {
-                b'\'' => {
-                    i += 1;
-                    let mut closed = false;
-                    while i < data.len() {
-                        if data[i] == b'\'' {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                        if data[i] == b'\n' {
-                            return Err(String::from("unmatched single quote"));
-                        }
-                        item.push(data[i]);
-                        i += 1;
-                    }
-                    if !closed {
-                        return Err(String::from("unmatched single quote"));
-                    }
-                }
-                b'"' => {
-                    i += 1;
-                    let mut closed = false;
-                    while i < data.len() {
-                        if data[i] == b'"' {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                        if data[i] == b'\n' {
-                            return Err(String::from("unmatched double quote"));
-                        }
-                        item.push(data[i]);
-                        i += 1;
-                    }
-                    if !closed {
-                        return Err(String::from("unmatched double quote"));
-                    }
-                }
-                b'\\' => {
-                    i += 1;
-                    if i < data.len() {
-                        if data[i] == b'\n' {
-                            line_no += 1;
-                        }
-                        item.push(data[i]);
-                        i += 1;
-                    }
-                }
-                other => {
-                    item.push(other);
-                    i += 1;
-                }
-            }
-        }
-        let text = String::from_utf8_lossy(&item).into_owned();
-        if eof_str == Some(text.as_str()) {
-            break;
-        }
-        items.push((text, item_line));
+    while let Some(tok) = stream.next_token(eof_str).map_err(|e| match e {
+        TokenError::Syntax(m) => m,
+        TokenError::Io(err) => format!("{err}"),
+    })? {
+        items.push(tok);
     }
     Ok(items)
 }
@@ -419,12 +480,25 @@ pub fn xargs(args: &[String]) -> i32 {
         program.len() + 1 + initial_args.iter().map(|a| a.len() + 1).sum::<usize>();
     let mut ran_any = false;
 
+    let cmd_cost = |args_slice: &[String]| -> usize {
+        program
+            .len()
+            .saturating_add(1)
+            .saturating_add(args_slice.iter().map(|a| a.len().saturating_add(1)).sum())
+    };
+
     match mode {
         DelimMode::Byte(delim) => {
             let mut reader = BufReader::with_capacity(BLOCK, stdin());
             let mut rec = Vec::new();
             let mut batch: Vec<String> = Vec::new();
             let mut batch_chars = base_len;
+            // In byte-delimited (-0/-d) mode, each record is one logical line,
+            // and -E/--eof is disabled per GNU/POSIX xargs semantics.
+            let record_limit = match (max_args, max_lines) {
+                (Some(a), Some(l)) => Some(a.min(l)),
+                (a, l) => a.or(l),
+            };
 
             loop {
                 match input::next_line(&mut reader, delim, &mut rec) {
@@ -437,11 +511,13 @@ pub fn xargs(args: &[String]) -> i32 {
                     }
                 }
                 let item = String::from_utf8_lossy(&rec).into_owned();
-                if eof_str == Some(item.as_str()) {
-                    break;
-                }
                 if let Some(rep) = replace_str {
                     let built = apply_replace(initial_args, rep, &item);
+                    if cmd_cost(&built) > max_chars {
+                        warn!("xargs", "argument line too long");
+                        runner.wait_all();
+                        return 1;
+                    }
                     ran_any = true;
                     runner.run_batch(program, &built);
                     if runner.stop {
@@ -449,10 +525,10 @@ pub fn xargs(args: &[String]) -> i32 {
                     }
                     continue;
                 }
-                let item_cost = item.len() + 1;
+                let item_cost = item.len().saturating_add(1);
                 let flush_before = !batch.is_empty()
-                    && (max_args.is_some_and(|m| batch.len() >= m)
-                        || batch_chars + item_cost > max_chars);
+                    && (record_limit.is_some_and(|m| batch.len() >= m)
+                        || batch_chars.saturating_add(item_cost) > max_chars);
                 if flush_before {
                     let mut argv = initial_args.to_vec();
                     argv.append(&mut batch);
@@ -463,9 +539,14 @@ pub fn xargs(args: &[String]) -> i32 {
                         break;
                     }
                 }
-                batch_chars += item_cost;
+                if base_len.saturating_add(item_cost) > max_chars {
+                    warn!("xargs", "argument line too long");
+                    runner.wait_all();
+                    return 1;
+                }
+                batch_chars = batch_chars.saturating_add(item_cost);
                 batch.push(item);
-                if max_args.is_some_and(|m| batch.len() >= m) {
+                if record_limit.is_some_and(|m| batch.len() >= m) {
                     let mut argv = initial_args.to_vec();
                     argv.append(&mut batch);
                     batch_chars = base_len;
@@ -513,6 +594,11 @@ pub fn xargs(args: &[String]) -> i32 {
                     break;
                 }
                 let built = apply_replace(initial_args, rep, &item);
+                if cmd_cost(&built) > max_chars {
+                    warn!("xargs", "argument line too long");
+                    runner.wait_all();
+                    return 1;
+                }
                 ran_any = true;
                 runner.run_batch(program, &built);
                 if runner.stop {
@@ -521,30 +607,33 @@ pub fn xargs(args: &[String]) -> i32 {
             }
         }
         DelimMode::Whitespace => {
-            let mut raw = Vec::new();
-            if let Err(e) = stdin().read_to_end(&mut raw) {
-                warn!("xargs", "standard input: {e}");
-                return 1;
-            }
-            let items = match parse_whitespace_items(&raw, eof_str) {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!("xargs", "{e}");
-                    return 1;
-                }
-            };
+            let mut stream = WhitespaceStream::new(stdin());
             let mut batch: Vec<String> = Vec::new();
             let mut batch_chars = base_len;
             let mut batch_lines = 0usize;
             let mut last_line: Option<usize> = None;
 
-            for (item, line_no) in items {
+            loop {
+                let (item, line_no) = match stream.next_token(eof_str) {
+                    Ok(Some(tok)) => tok,
+                    Ok(None) => break,
+                    Err(TokenError::Io(e)) => {
+                        warn!("xargs", "standard input: {e}");
+                        runner.wait_all();
+                        return 1;
+                    }
+                    Err(TokenError::Syntax(e)) => {
+                        warn!("xargs", "{e}");
+                        runner.wait_all();
+                        return 1;
+                    }
+                };
                 let new_line = last_line != Some(line_no);
-                let item_cost = item.len() + 1;
+                let item_cost = item.len().saturating_add(1);
                 let flush_before = !batch.is_empty()
                     && (max_args.is_some_and(|m| batch.len() >= m)
                         || (new_line && max_lines.is_some_and(|m| batch_lines >= m))
-                        || batch_chars + item_cost > max_chars);
+                        || batch_chars.saturating_add(item_cost) > max_chars);
                 if flush_before {
                     let mut argv = initial_args.to_vec();
                     argv.append(&mut batch);
@@ -557,12 +646,29 @@ pub fn xargs(args: &[String]) -> i32 {
                         break;
                     }
                 }
+                if base_len.saturating_add(item_cost) > max_chars {
+                    warn!("xargs", "argument line too long");
+                    runner.wait_all();
+                    return 1;
+                }
                 if last_line != Some(line_no) {
                     batch_lines += 1;
                     last_line = Some(line_no);
                 }
-                batch_chars += item_cost;
+                batch_chars = batch_chars.saturating_add(item_cost);
                 batch.push(item);
+                if max_args.is_some_and(|m| batch.len() >= m) {
+                    let mut argv = initial_args.to_vec();
+                    argv.append(&mut batch);
+                    batch_chars = base_len;
+                    batch_lines = 0;
+                    last_line = None;
+                    ran_any = true;
+                    runner.run_batch(program, &argv);
+                    if runner.stop {
+                        break;
+                    }
+                }
             }
             if !batch.is_empty() && !runner.stop {
                 let mut argv = initial_args.to_vec();
@@ -574,6 +680,11 @@ pub fn xargs(args: &[String]) -> i32 {
     }
 
     if !ran_any && !no_run_if_empty && replace_str.is_none() && !runner.stop {
+        if base_len > max_chars {
+            warn!("xargs", "argument line too long");
+            runner.wait_all();
+            return 1;
+        }
         runner.run_batch(program, initial_args);
     }
 
