@@ -1120,6 +1120,71 @@ fn safe_symlink_target_in_root(
     Ok(())
 }
 
+/// Track extracted symlinks and re-validate them in a fixed-point loop after
+/// extraction so reverse-order chained relative symlinks cannot escape `dest_root`.
+struct ExtractedSymlinks<'a> {
+    dest_root: &'a str,
+    entries: Vec<(String, String, String)>,
+}
+
+impl<'a> ExtractedSymlinks<'a> {
+    fn new(dest_root: &'a str) -> Self {
+        Self {
+            dest_root,
+            entries: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, rel: String, entry_link: String, target_path: String) {
+        self.entries.push((rel, entry_link, target_path));
+    }
+
+    fn revalidate(&mut self) -> bool {
+        let mut failed = false;
+        loop {
+            let mut removed_any = false;
+            let mut surviving = Vec::with_capacity(self.entries.len());
+            for (rel, entry_link, target_path) in core::mem::take(&mut self.entries) {
+                let still_same_link = fs::symlink_metadata(&target_path)
+                    .is_ok_and(|m| m.is_symlink())
+                    && fs::read_link(&target_path).ok().as_deref() == Some(entry_link.as_str());
+                if !still_same_link {
+                    continue;
+                }
+                if let Err(reason) =
+                    safe_symlink_target_in_root(Some(self.dest_root), &rel, &entry_link)
+                {
+                    let _ = fs::remove_file(&target_path);
+                    warn!(
+                        "tar",
+                        "refusing unsafe symlink {} -> {}: {reason}",
+                        quote(&rel),
+                        quote(&entry_link)
+                    );
+                    failed = true;
+                    removed_any = true;
+                } else {
+                    surviving.push((rel, entry_link, target_path));
+                }
+            }
+            self.entries = surviving;
+            if !removed_any {
+                break;
+            }
+        }
+        self.entries.clear();
+        failed
+    }
+}
+
+impl Drop for ExtractedSymlinks<'_> {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            let _ = self.revalidate();
+        }
+    }
+}
+
 /// Ensure a symlink target stays within the extraction directory root.
 #[cfg(test)]
 fn safe_symlink_target(rel_link: &str, target: &str) -> Result<(), &'static str> {
@@ -1213,6 +1278,7 @@ fn read_archive(opts: &TarOpts) -> i32 {
     let mut pax_next: Option<PaxAttrs> = None;
     // Defer directory permissions and mtimes so read-only dirs can receive files first.
     let mut deferred_dirs: Vec<(String, u32, i64)> = Vec::new();
+    let mut extracted_symlinks = ExtractedSymlinks::new(&dest_root);
 
     loop {
         let mut header = [0u8; TAR_BLOCK];
@@ -1674,6 +1740,8 @@ fn read_archive(opts: &TarOpts) -> i32 {
                     if let Err(e) = fs::symlink(&entry_link, &target_path) {
                         warn!("tar", "{}: {e}", quote(&target_path));
                         failed = true;
+                    } else {
+                        extracted_symlinks.push(rel, entry_link, target_path);
                     }
                 }
                 if padded_data > 0
@@ -1736,6 +1804,10 @@ fn read_archive(opts: &TarOpts) -> i32 {
                 }
             }
         }
+    }
+
+    if extracted_symlinks.revalidate() {
+        failed = true;
     }
 
     // Apply directory permissions and timestamps in reverse order (deepest first).

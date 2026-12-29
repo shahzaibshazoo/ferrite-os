@@ -1734,3 +1734,113 @@ fn layout_regression_non_utf8_cut_fold_paste_empty_and_fmt_balance() {
         "fmt -w 12 should balance lines instead of greedy 11/3 split"
     );
 }
+
+#[test]
+fn tar_regression_reverse_order_chained_symlink_escape() {
+    let tmp = TempDir::new("tar_reg_rev_symlink");
+    let victim = tmp.write("outside_victim.txt", b"untouched");
+
+    // 1. Reverse-order chained relative symlink escape:
+    //    sub/ dir, then sub/esc -> up/../outside_victim.txt, then sub/up -> ..
+    let extract = tmp.mkdir("extract");
+    let rev_escape = build_raw_tar(&[
+        ("sub/", b'5', b"", ""),
+        ("sub/esc", b'2', b"", "up/../outside_victim.txt"),
+        ("sub/up", b'2', b"", ".."),
+    ]);
+    tmp.write("rev_escape.tar", &rev_escape);
+    let res = run_cu(
+        "tar",
+        &["-xf", "rev_escape.tar", "-C", "extract"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        !res.status.success(),
+        "reverse-order chained symlink escape must exit non-zero (stderr: {})",
+        stderr_str(&res)
+    );
+    assert!(
+        fs::symlink_metadata(extract.join("sub/esc")).is_err(),
+        "escaping symlink extract/sub/esc must be removed and not remain pointing outside extract"
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+    // 2. Multi-hop reverse-order chained relative symlink escape
+    let extract_multi = tmp.mkdir("extract_multi");
+    let rev_multi = build_raw_tar(&[
+        ("sub/", b'5', b"", ""),
+        ("sub/esc", b'2', b"", "mid/../outside_victim.txt"),
+        ("sub/mid", b'2', b"", "up"),
+        ("sub/up", b'2', b"", ".."),
+    ]);
+    tmp.write("rev_multi.tar", &rev_multi);
+    let res_multi = run_cu(
+        "tar",
+        &["-xf", "rev_multi.tar", "-C", "extract_multi"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        !res_multi.status.success(),
+        "multi-hop reverse-order chained symlink escape must exit non-zero"
+    );
+    assert!(
+        fs::symlink_metadata(extract_multi.join("sub/esc")).is_err(),
+        "escaping multi-hop symlink extract_multi/sub/esc must be removed"
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+    // 3. Harmless reverse-order in-root symlink chain must still succeed with exit 0
+    let extract_safe = tmp.mkdir("extract_safe");
+    let rev_safe = build_raw_tar(&[
+        ("a/", b'5', b"", ""),
+        ("a/b/", b'5', b"", ""),
+        ("a/b/link", b'2', b"", "up/in_root.txt"),
+        ("a/b/up", b'2', b"", ".."),
+        ("a/in_root.txt", b'0', b"safe_in_root", ""),
+    ]);
+    tmp.write("rev_safe.tar", &rev_safe);
+    let res_safe = run_cu(
+        "tar",
+        &["-xf", "rev_safe.tar", "-C", "extract_safe"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(
+        res_safe.status.success(),
+        "harmless reverse-order in-root symlink chain must succeed (stderr: {})",
+        stderr_str(&res_safe)
+    );
+    assert!(
+        fs::symlink_metadata(extract_safe.join("a/b/link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read(extract_safe.join("a/b/link")).unwrap(),
+        b"safe_in_root"
+    );
+
+    // 4. Reverse-order escape followed by a corrupt header must still unlink escaping symlink
+    let extract_corrupt = tmp.mkdir("extract_corrupt");
+    let mut rev_corrupt = Vec::new();
+    rev_corrupt.extend_from_slice(&tar_header("sub/", b'5', 0, ""));
+    rev_corrupt.extend_from_slice(&tar_header("sub/esc", b'2', 0, "up/../outside_victim.txt"));
+    rev_corrupt.extend_from_slice(&tar_header("sub/up", b'2', 0, ".."));
+    rev_corrupt.extend_from_slice(&[0x55u8; 512]);
+    tmp.write("rev_corrupt.tar", &rev_corrupt);
+    let res_corrupt = run_cu(
+        "tar",
+        &["-xf", "rev_corrupt.tar", "-C", "extract_corrupt"],
+        Some(tmp.path()),
+        None,
+    );
+    assert!(!res_corrupt.status.success());
+    assert!(
+        fs::symlink_metadata(extract_corrupt.join("sub/esc")).is_err(),
+        "escaping symlink must still be unlinked even when archive aborts on a later corrupt header"
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+}
