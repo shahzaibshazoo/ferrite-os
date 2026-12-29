@@ -658,3 +658,61 @@ fn security_hardening_symlinks_vnc_and_datetime_regression() {
     snap.remoted_port = 6100;
     assert_eq!(snap.vnc_connect_command(), "vncviewer 192.168.1.42::6100");
 }
+
+#[test]
+fn r3_sudo_prompt_detection_secret_scrubbing_and_cli_apply_extra_args() {
+    use settings::worker::{detect_sudo_rejection, is_sudo_password_prompt, pick_safe_helper_line};
+
+    // Actual interactive sudo prompts must match.
+    assert!(is_sudo_password_prompt("[sudo] password for alice: "));
+    assert!(is_sudo_password_prompt("Password:"));
+    assert!(is_sudo_password_prompt("password for root: "));
+    assert!(is_sudo_password_prompt("line1\n[sudo] password for pi: "));
+
+    // Completed helper outputs mentioning "password" must NEVER trigger a password write.
+    assert!(!is_sudo_password_prompt("SSH password login enabled.\n"));
+    assert!(!is_sudo_password_prompt(
+        "SSH password login disabled (keys only)."
+    ));
+    assert!(!is_sudo_password_prompt("Password changed for 'alice'.\n"));
+    assert!(!is_sudo_password_prompt(
+        "Password: must be at least 8 characters.\n"
+    ));
+    assert!(!is_sudo_password_prompt("FERRITE_SECRET_PROMPT\nPassword:"));
+
+    // Upfront sudoers denials must be detected even before sending a password.
+    assert!(
+        detect_sudo_rejection(
+            "bob is not in the sudoers file. This incident will be reported.",
+            false
+        )
+        .is_some()
+    );
+    assert!(detect_sudo_rejection(
+        "Sorry, user bob is not allowed to execute '/bin/settings --apply sshd.password_auth on' as root.",
+        false
+    )
+    .is_some());
+    assert!(detect_sudo_rejection("sudo: authentication failure", false).is_some());
+    // Retry messages only trigger after we already sent a password.
+    assert!(detect_sudo_rejection("Sorry, try again.", false).is_none());
+    assert!(detect_sudo_rejection("Sorry, try again.", true).is_some());
+
+    // Secret scrubbing guarantees no echoed password can leak to the UI banner.
+    let raw = "SSH password login enabled.\nSuperSecretPass123!\n";
+    let picked = pick_safe_helper_line(raw, &[b"SuperSecretPass123!"], "Setting updated.");
+    assert_eq!(picked, "SSH password login enabled.");
+    let only_secret = "SuperSecretPass123!\n";
+    let picked_fb =
+        pick_safe_helper_line(only_secret, &[b"SuperSecretPass123!"], "Setting updated.");
+    assert_eq!(picked_fb, "Setting updated.");
+
+    // Trailing positional arguments with --apply must be rejected.
+    let parsed = LaunchArgs::parse(&[
+        String::from("--apply"),
+        String::from("hostname"),
+        String::from("pi4"),
+        String::from("about"),
+    ]);
+    assert!(parsed.cli_error.is_some());
+}

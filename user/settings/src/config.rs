@@ -330,6 +330,14 @@ impl LaunchArgs {
                 }
             }
         }
+        if out.cli_error.is_none()
+            && out.apply.is_some()
+            && (out.page.is_some() || out.unknown_page.is_some())
+        {
+            out.cli_error = Some(String::from(
+                "--apply accepts exactly KEY and VALUE with no extra arguments.",
+            ));
+        }
         out
     }
 }
@@ -616,7 +624,7 @@ pub struct InputPrefs {
     pub repeat_delay_ms: u32,
     /// Key repeat rate in characters per second (`5..=60`).
     pub repeat_rate_cps: u32,
-    /// Pointer speed multiplier (`0.4..=2.5`).
+    /// Pointer speed multiplier (`0.25..=2.5`).
     pub pointer_speed: f32,
     /// Invert wheel scrolling direction when true.
     pub natural_scroll: bool,

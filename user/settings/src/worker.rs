@@ -4,7 +4,7 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -219,9 +219,7 @@ impl SettingsWorker {
         }
         match &task {
             WorkerTask::RefreshAll => {
-                if g.tasks.iter().any(|t| matches!(t, WorkerTask::RefreshAll)) {
-                    return;
-                }
+                g.tasks.retain(|t| !matches!(t, WorkerTask::RefreshAll));
             }
             WorkerTask::ScanStorage => {
                 if g.tasks.iter().any(|t| matches!(t, WorkerTask::ScanStorage)) {
@@ -528,26 +526,23 @@ fn run_sudo_apply(
                 }
             }
             let text = String::from_utf8_lossy(&output);
-            if status.success() {
-                let last_line = text
-                    .lines()
-                    .rev()
-                    .find(|l| !l.trim().is_empty() && !l.contains("FERRITE_SECRET_PROMPT"))
-                    .unwrap_or("Setting updated.")
-                    .trim();
-                break Ok(last_line.to_string());
+            let mut secrets: Vec<&[u8]> = Vec::new();
+            if !sudo_password.is_empty() {
+                secrets.push(sudo_password);
             }
-            let err_line = text
-                .lines()
-                .rev()
-                .find(|l| {
-                    let t = l.trim();
-                    !t.is_empty()
-                        && !t.contains("[sudo] password")
-                        && !t.contains("FERRITE_SECRET_PROMPT")
-                })
-                .unwrap_or("Administrator authentication failed or helper rejected the value.");
-            break Err(err_line.trim().to_string());
+            if let Some(sec) = secret_stdin
+                && !sec.is_empty()
+            {
+                secrets.push(sec);
+            }
+            if status.success() {
+                break Ok(pick_safe_helper_line(&text, &secrets, "Setting updated."));
+            }
+            break Err(pick_safe_helper_line(
+                &text,
+                &secrets,
+                "Administrator authentication failed or helper rejected the value.",
+            ));
         }
 
         if Instant::now() >= deadline {
@@ -565,19 +560,12 @@ fn run_sudo_apply(
                 output.extend_from_slice(&buf[..keep]);
             }
             let text = String::from_utf8_lossy(&output);
-            let lower = text.to_ascii_lowercase();
-            if sent_sudo_pw
-                && (lower.contains("sorry, try again")
-                    || lower.contains("incorrect password")
-                    || lower.contains("authentication failure")
-                    || lower.contains("is not in the sudoers")
-                    || lower.contains("not allowed"))
-            {
+            if let Some(reason) = detect_sudo_rejection(&text, sent_sudo_pw) {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err(String::from("Administrator password was rejected by sudo."));
+                break Err(String::from(reason));
             }
-            if !sent_sudo_pw && lower.contains("password") {
+            if !sent_sudo_pw && is_sudo_password_prompt(&text) {
                 if pty.master.write_all(sudo_password).is_err()
                     || pty.master.write_all(b"\n").is_err()
                 {
@@ -607,4 +595,71 @@ fn run_sudo_apply(
     zero_bytes(&mut buf);
     zero_vec(&mut output);
     result
+}
+
+/// Checks whether sudo output reports an authorization or authentication rejection.
+///
+/// Upfront permission denials (`is not in the sudoers`, `not allowed`,
+/// `authentication failure`) are checked unconditionally before any password
+/// prompt check, while retry/wrong-password phrases require `sent_sudo_pw`.
+pub fn detect_sudo_rejection(text: &str, sent_sudo_pw: bool) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("is not in the sudoers") || lower.contains("not allowed") {
+        return Some("Administrator permission was denied by sudo.");
+    }
+    if lower.contains("authentication failure") {
+        return Some("Administrator authentication failed.");
+    }
+    if sent_sudo_pw && (lower.contains("sorry, try again") || lower.contains("incorrect password"))
+    {
+        return Some("Administrator password was rejected by sudo.");
+    }
+    None
+}
+
+/// Returns `true` only when the current unterminated trailing PTY line is an
+/// actual `sudo` password prompt (not completed helper output containing the
+/// word "password").
+pub fn is_sudo_password_prompt(text: &str) -> bool {
+    if text.contains("FERRITE_SECRET_PROMPT") {
+        return false;
+    }
+    // Completed lines end with '\n'; an interactive sudo prompt waits on the
+    // trailing unterminated segment ending in ':'.
+    let tail = text.rsplit(['\n', '\r']).next().unwrap_or("").trim();
+    if !tail.ends_with(':') {
+        return false;
+    }
+    let lower = tail.to_ascii_lowercase();
+    lower == "password:"
+        || lower.starts_with("password for ")
+        || lower.contains("[sudo] password")
+        || lower.contains(" password:")
+        || lower.contains(" password for ")
+}
+
+/// Selects the last safe, non-empty helper output line while excluding prompt
+/// lines and any line containing a known secret.
+pub fn pick_safe_helper_line(text: &str, secrets: &[&[u8]], fallback: &str) -> String {
+    let secret_strs: Vec<&str> = secrets
+        .iter()
+        .filter_map(|s| core::str::from_utf8(s).ok())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.contains("FERRITE_SECRET_PROMPT")
+            || trimmed.contains("[sudo] password")
+            || is_sudo_password_prompt(trimmed)
+        {
+            continue;
+        }
+        if secret_strs.iter().any(|sec| trimmed.contains(sec)) {
+            continue;
+        }
+        return String::from(trimmed);
+    }
+    String::from(fallback)
 }

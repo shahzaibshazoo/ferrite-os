@@ -1582,32 +1582,35 @@ impl SettingsApp {
                 });
 
                 let ssh_running = self.remote.ssh_service_state == "running";
+                let services_unavailable = self.services_error.is_some();
                 ui.row_with(StackLayout::row(metrics.space_2), |ui| {
-                    if ssh_running {
-                        if ui.button("Stop SSH").clicked {
+                    ui.with_disabled(services_unavailable, |ui| {
+                        if ssh_running {
+                            if ui.button("Stop SSH").clicked {
+                                self.prompt_privileged(
+                                    "service.stop",
+                                    "sshd",
+                                    "Stop SSH server (sshd)",
+                                    None,
+                                );
+                            }
+                            if ui.button("Restart SSH").clicked {
+                                self.prompt_privileged(
+                                    "service.restart",
+                                    "sshd",
+                                    "Restart SSH server (sshd)",
+                                    None,
+                                );
+                            }
+                        } else if ui.primary_button("Start SSH").clicked {
                             self.prompt_privileged(
-                                "service.stop",
+                                "service.start",
                                 "sshd",
-                                "Stop SSH server (sshd)",
+                                "Start SSH server (sshd)",
                                 None,
                             );
                         }
-                        if ui.button("Restart SSH").clicked {
-                            self.prompt_privileged(
-                                "service.restart",
-                                "sshd",
-                                "Restart SSH server (sshd)",
-                                None,
-                            );
-                        }
-                    } else if ui.primary_button("Start SSH").clicked {
-                        self.prompt_privileged(
-                            "service.start",
-                            "sshd",
-                            "Start SSH server (sshd)",
-                            None,
-                        );
-                    }
+                    });
                 });
 
                 let mut pw_auth = self.remote.ssh_password_auth;
@@ -1744,24 +1747,27 @@ impl SettingsApp {
                 });
 
                 let vnc_running = self.remote.remoted_service_state == "running";
+                let vnc_services_unavailable = self.services_error.is_some();
                 ui.row_with(StackLayout::row(metrics.space_2), |ui| {
-                    if vnc_running {
-                        if ui.button("Stop remote desktop").clicked {
+                    ui.with_disabled(vnc_services_unavailable, |ui| {
+                        if vnc_running {
+                            if ui.button("Stop remote desktop").clicked {
+                                self.prompt_privileged(
+                                    "service.stop",
+                                    "remoted",
+                                    "Stop remote desktop service (remoted)",
+                                    None,
+                                );
+                            }
+                        } else if ui.primary_button("Start remote desktop").clicked {
                             self.prompt_privileged(
-                                "service.stop",
+                                "service.start",
                                 "remoted",
-                                "Stop remote desktop service (remoted)",
+                                "Start remote desktop service (remoted)",
                                 None,
                             );
                         }
-                    } else if ui.primary_button("Start remote desktop").clicked {
-                        self.prompt_privileged(
-                            "service.start",
-                            "remoted",
-                            "Start remote desktop service (remoted)",
-                            None,
-                        );
-                    }
+                    });
                 });
 
                 let vnc_port_ok = self

@@ -1102,9 +1102,11 @@ fn read_regular_text_bounded(file_path: &str, limit: usize) -> Result<Option<Str
     let mut raw = Vec::with_capacity((meta.len() as usize).min(limit));
     let mut chunk = [0u8; 4096];
     loop {
-        let n = file
-            .read(&mut chunk)
-            .map_err(|e| format!("Could not read '{file_path}': {e}"))?;
+        let n = match file.read(&mut chunk) {
+            Ok(n) => n,
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(format!("Could not read '{file_path}': {e}")),
+        };
         if n == 0 {
             break;
         }
@@ -1204,12 +1206,18 @@ pub fn save_authorized_keys(home: &str, entries: &[AuthKeyEntry]) -> Result<(), 
         .map_err(|e| format!("Could not set 0700 permissions on '{ssh_dir}': {e}"))?;
 
     let auth_path = path::join(&ssh_dir, "authorized_keys");
-    if let Ok(meta) = fs::symlink_metadata(&auth_path)
-        && (meta.is_symlink() || !meta.is_file())
-    {
-        return Err(format!(
-            "Refusing to overwrite non-regular file or symbolic link '{auth_path}'."
-        ));
+    match fs::symlink_metadata(&auth_path) {
+        Ok(meta) => {
+            if meta.is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "Refusing to overwrite non-regular file or symbolic link '{auth_path}'."
+                ));
+            }
+        }
+        Err(Errno::ENOENT) => {}
+        Err(e) => {
+            return Err(format!("Could not inspect '{auth_path}': {e}"));
+        }
     }
     let mut body = String::new();
     for entry in entries {

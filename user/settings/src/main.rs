@@ -168,6 +168,7 @@ fn read_secret_line() -> Result<Vec<u8>, &'static str> {
                     line.push(byte[0]);
                 }
             }
+            Err(fe_abi::errno::Errno::EINTR) => continue,
             Err(_) => {
                 zero_bytes(&mut byte);
                 zero_vec(&mut line);
