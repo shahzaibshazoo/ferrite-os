@@ -555,7 +555,7 @@ impl State {
         }
         self.vol.sync_all()?;
         // A volume that was not clean before stays so until a check.
-        if self.was_clean {
+        if self.was_clean && self.vol.sb.state() & STATE_ERROR == 0 {
             self.vol.sb.set_state(self.vol.sb.state() | STATE_VALID);
         }
         self.vol.write_superblock()?;

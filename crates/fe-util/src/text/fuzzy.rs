@@ -182,7 +182,7 @@ pub fn fuzzy_match(pattern: &str, candidate: &str) -> Option<FuzzyMatch> {
     matched.dedup();
     if !matched.is_empty() {
         // Among equal matches the shorter name is the better one.
-        score -= (text.chars.len() / 8).min(8) as i32;
+        score = score.saturating_sub((text.chars.len() / 8).min(8) as i32);
     }
     Some(FuzzyMatch {
         score,
@@ -268,5 +268,13 @@ mod tests {
         let m = fuzzy_match("aaab", &long).unwrap();
         assert_eq!(m.positions, [0, 2, 4, 5]);
         assert!(fuzzy_match(&"a".repeat(100), &long).is_some());
+    }
+
+    #[test]
+    fn repeated_negative_words_do_not_underflow() {
+        let candidate = alloc::format!("a{}b", "x".repeat(200));
+        let pattern = "ab ".repeat(100);
+        let m = fuzzy_match(&pattern, &candidate).expect("match");
+        assert!(m.score <= 0);
     }
 }

@@ -1,5 +1,5 @@
 // Zone names and their current rules as POSIX TZ strings, taken from the IANA
-// time zone database, release 2026e, which is in the public domain.
+// time zone database, release 2026f, which is in the public domain.
 // Sorted by name so that it can be searched by halving.
 
 pub(crate) const ZONES: &[(&str, &str)] = &[

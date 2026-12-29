@@ -130,6 +130,10 @@ fn encode_value(value: &str) -> String {
     if !needs_quotes {
         return value.to_string();
     }
+    quote_value(value)
+}
+
+fn quote_value(value: &str) -> String {
     let mut out = String::from("\"");
     for c in value.chars() {
         match c {
@@ -548,7 +552,17 @@ impl Config {
         }
         let mut head = line.raw[..*start].to_string();
         let tail = line.raw[*end..].to_string();
-        let encoded = encode_value(new);
+        let tail_trimmed = tail.trim_start();
+        let tight_comment = tail_trimmed.starts_with('#')
+            && tail_trimmed
+                .as_bytes()
+                .get(1)
+                .is_some_and(|b| !b.is_ascii_whitespace());
+        let encoded = if tight_comment {
+            quote_value(new)
+        } else {
+            encode_value(new)
+        };
         // `key =` with nothing after it gets the same spacing on both sides.
         if head.ends_with(" =") && !encoded.is_empty() {
             head.push(' ');
@@ -879,5 +893,14 @@ enabled = sshd, netd ,, remoted
             assert_eq!(parse_int(bad), None, "{bad}");
         }
         assert_eq!(Config::parse("a = inf").get_float("a"), None);
+    }
+
+    #[test]
+    fn set_preserves_tight_hash_comment_roundtrip() {
+        let mut cfg = Config::parse("k = \"old\" #note\n");
+        assert_eq!(cfg.get("k"), Some("old"));
+        cfg.set("k", "new").unwrap();
+        let reparsed = Config::parse(&cfg.to_string());
+        assert_eq!(reparsed.get("k"), Some("new"));
     }
 }

@@ -75,7 +75,13 @@ impl State {
         let size = if fixed {
             u64::from(self.vol.geo.root_entries) * 32
         } else if is_dir {
-            u64::from(self.vol.walk(ino, u32::MAX)?.count()) * cs
+            let most = (crate::entry::MAX_SLOTS * crate::entry::SLOT as u32)
+                .div_ceil(self.vol.geo.cluster_size);
+            let chain = self.vol.walk(ino, most + 1)?;
+            if chain.count() > most {
+                return Err(Errno::EIO);
+            }
+            u64::from(chain.count()) * cs
         } else {
             u64::from(meta.size)
         };
@@ -192,7 +198,12 @@ impl State {
     }
 
     fn statfs(&mut self) -> Result<StatFs> {
-        let free = self.vol.fat.free_count(&self.vol.disk)? + self.vol.deferred_count;
+        let free = self
+            .vol
+            .fat
+            .free_count(&self.vol.disk)?
+            .saturating_add(self.vol.deferred_count)
+            .min(self.vol.geo.clusters);
         let cs = self.vol.geo.cluster_size;
         let mut fs_type = [0; 16];
         fs_type[..3].copy_from_slice(b"fat");
@@ -231,8 +242,14 @@ impl State {
         }
         // A closed file should be on the disk, as users of removable media expect.
         // A failure shows at the next operation and in `sync`.
+        let is_dir = node.is_dir();
         if node.written && !self.vol.read_only {
             let _ = self.vol.commit();
+        }
+        // Reclaim unreferenced clean non-directory leaf nodes so traversing large
+        // trees does not grow `nodes` and `by_pos` without bound.
+        if !is_dir {
+            self.vol.evict_unused_leaves();
         }
     }
 

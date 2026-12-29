@@ -233,8 +233,27 @@ impl Volume {
                 _ => break,
             }
         }
-        self.deferred_count += seen.count();
-        self.deferred.extend(seen.runs());
+        let mut added = 0u32;
+        for (start, len) in seen.runs() {
+            for offset in 0..len {
+                let cluster = start + offset;
+                let already = self
+                    .deferred
+                    .iter()
+                    .any(|&(ds, dl)| cluster >= ds && cluster - ds < dl);
+                if !already {
+                    added = added.saturating_add(1);
+                    match self.deferred.last_mut() {
+                        Some((ls, ll)) if *ls + *ll == cluster => *ll += 1,
+                        _ => self.deferred.push((cluster, 1)),
+                    }
+                }
+            }
+        }
+        self.deferred_count = self
+            .deferred_count
+            .saturating_add(added)
+            .min(self.geo.clusters);
     }
 
     // Allocation.
@@ -470,6 +489,7 @@ impl Volume {
     pub fn add_node(&mut self, loc: Loc, meta: Meta) -> Ino {
         let ino = self.next_ino;
         self.next_ino += 1;
+        self.evict_unused_leaves();
         self.nodes.insert(ino, Node::new(Some(loc), meta));
         self.by_pos.insert((loc.dir, loc.slot), ino);
         ino
@@ -487,6 +507,36 @@ impl Volume {
         node.removed = true;
         if node.holds == 0 {
             self.destroy(ino);
+        }
+    }
+
+    /// Bounds in-memory node growth by reclaiming unreferenced, clean leaf file
+    /// nodes once the table exceeds `MAX_CACHED_NODES`.
+    pub fn evict_unused_leaves(&mut self) {
+        const MAX_CACHED_NODES: usize = 4096;
+        if self.nodes.len() <= MAX_CACHED_NODES {
+            return;
+        }
+        let excess = self.nodes.len() - MAX_CACHED_NODES;
+        let victims: Vec<Ino> = self
+            .nodes
+            .iter()
+            .filter(|&(&ino, n)| {
+                ino != ROOT
+                    && n.holds == 0
+                    && !n.removed
+                    && !n.is_dir()
+                    && !self.dirty.contains(&ino)
+            })
+            .take(excess)
+            .map(|(&ino, _)| ino)
+            .collect();
+        for ino in victims {
+            if let Some(node) = self.nodes.remove(&ino)
+                && let Some(loc) = node.loc
+            {
+                self.by_pos.remove(&(loc.dir, loc.slot));
+            }
         }
     }
 

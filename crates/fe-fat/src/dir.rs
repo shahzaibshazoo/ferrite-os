@@ -67,7 +67,7 @@ impl DirIndex {
                 continue;
             }
             // "." and ".." are never names of their own.
-            if short[0] == b'.' {
+            if short == *b".          " || short == *b"..         " {
                 long.reset();
                 index.fixed.push((i, short));
                 continue;
