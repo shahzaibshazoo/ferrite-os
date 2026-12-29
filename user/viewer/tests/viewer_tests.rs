@@ -252,17 +252,22 @@ fn zoom_pan_rotate_flip_fullscreen_slideshow_trash_wallpaper_and_save_as() {
     assert!(ta.app().orientation().flip_v);
     assert!(ta.app().show_info());
 
-    // Save As QOI applies orientation atomically.
+    // Save As QOI runs asynchronously on worker and applies orientation atomically.
     let out_qoi = sb.root.join("exported.qoi");
     ta.app_mut()
         .save_active_as(&out_qoi.to_string_lossy(), Format::Qoi)
-        .expect("save as qoi");
+        .expect("queue save as qoi");
+    Sandbox::wait_idle(&mut ta, Duration::from_secs(5));
     let reloaded = fe_image::decode(&fs::read(&out_qoi).unwrap(), &fe_image::Limits::default())
         .expect("decode saved qoi");
     assert_eq!((reloaded.image.width, reloaded.image.height), (200, 320));
 
-    // Set as wallpaper updates ~/.config/appearance.conf atomically.
-    let conf_path = ta.app_mut().apply_as_wallpaper().expect("set wallpaper");
+    // Set as wallpaper runs asynchronously on worker and updates ~/.config/appearance.conf.
+    ta.app_mut()
+        .apply_as_wallpaper()
+        .expect("queue set wallpaper");
+    Sandbox::wait_idle(&mut ta, Duration::from_secs(5));
+    let conf_path = sb.home.join(".config/appearance.conf");
     let conf_txt = fs::read_to_string(&conf_path).unwrap();
     assert!(conf_txt.contains(&format!("wallpaper = {}", path_a.to_string_lossy())));
 
@@ -301,9 +306,10 @@ fn zoom_pan_rotate_flip_fullscreen_slideshow_trash_wallpaper_and_save_as() {
         Some(path_b.to_string_lossy().as_ref())
     );
 
-    // Delete to Trash moves beta.qoi into ~/.local/share/Trash/{files,info} and switches back to alpha.png.
-    let trashed = ta.app_mut().trash_active().expect("move to trash");
-    assert!(Path::new(&trashed).exists());
+    // Delete to Trash runs asynchronously on the worker, moves beta.qoi into ~/.local/share/Trash/{files,info}, and switches back to alpha.png.
+    ta.app_mut().trash_active().expect("enqueue move to trash");
+    Sandbox::wait_idle(&mut ta, Duration::from_secs(5));
+    assert!(sb.home.join(".local/share/Trash/files/beta.qoi").exists());
     assert!(!path_b.exists());
     assert!(
         sb.home
@@ -408,4 +414,39 @@ fn damaged_file_shows_clear_error_and_renders_screenshots() {
             fs::write(Path::new(d).join(format!("{name}.png")), png).unwrap();
         }
     }
+}
+
+#[test]
+fn natural_sort_trash_collision_and_bounded_read() {
+    let sb = Sandbox::new("regress");
+    let img = gradient_image(16, 16, false);
+    let png = fe_image::encode(&img, Format::Png).unwrap();
+    for name in ["img10.png", "img2.png", "img1.png", "img20.png"] {
+        fs::write(sb.root.join(name), &png).unwrap();
+    }
+    let listed = viewer::ops::list_folder_images(&sb.root.to_string_lossy());
+    let names: Vec<&str> = listed.iter().map(|p| viewer::ops::basename(p)).collect();
+    assert_eq!(
+        names,
+        vec!["img1.png", "img2.png", "img10.png", "img20.png"]
+    );
+
+    // Orphan file in Trash/files must not be overwritten by move_to_trash.
+    let files_dir = sb.home.join(".local/share/Trash/files");
+    fs::create_dir_all(&files_dir).unwrap();
+    let orphan = files_dir.join("img1.png");
+    fs::write(&orphan, b"KEEP_ORPHAN").unwrap();
+    let moved = viewer::ops::move_to_trash(
+        &sb.root.join("img1.png").to_string_lossy(),
+        &sb.home.to_string_lossy(),
+    )
+    .expect("trash avoids orphan collision");
+    assert_ne!(PathBuf::from(&moved), orphan);
+    assert_eq!(fs::read(&orphan).unwrap(), b"KEEP_ORPHAN");
+
+    // Bounded read rejects directories and files over limit.
+    assert!(viewer::ops::read_bounded_file(&sb.root.to_string_lossy(), 1024).is_err());
+    assert!(
+        viewer::ops::read_bounded_file(&sb.root.join("img2.png").to_string_lossy(), 8).is_err()
+    );
 }

@@ -3,8 +3,11 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use fe_ulib::fs;
 use fe_ulib::io::Write;
+
+static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 use fe_util::config::Config;
 
 /// Default canvas width for a new document.
@@ -204,23 +207,36 @@ impl PaintConfig {
         }
     }
 
-    /// Atomically saves configuration to `path` via temp file, sync, and rename.
+    /// Atomically saves configuration to `path` via exclusive temp file, sync, rename, and dir sync.
     pub fn save_to(&self, path: &str) -> Result<(), String> {
-        if let Some((parent, _)) = path.rsplit_once('/')
-            && !parent.is_empty()
-        {
-            let _ = fs::create_dir_all(parent);
-        }
+        let parent_dir = match path.rsplit_once('/') {
+            Some((p, _)) if !p.is_empty() => {
+                let _ = fs::create_dir_all(p);
+                p
+            }
+            Some(_) => "/",
+            None => ".",
+        };
         let body = self.to_conf_string();
         let pid = fe_ulib::process::id();
-        let tmp = format!("{path}.tmp.{pid}");
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|_| String::from("Could not create settings file."))?;
+        let mut opened = None;
+        for _ in 0..64 {
+            let n = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("{path}.tmp.{pid}.{n}");
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    opened = Some((candidate, f));
+                    break;
+                }
+                Err(_) => continue,
+            }
+        }
+        let (tmp, mut f) = opened.ok_or_else(|| String::from("Could not create settings file."))?;
         if f.write_all(body.as_bytes()).is_err() || f.sync_all().is_err() {
             drop(f);
             let _ = fs::remove_file(&tmp);
@@ -230,7 +246,11 @@ impl PaintConfig {
         fs::rename(&tmp, path).map_err(|_| {
             let _ = fs::remove_file(&tmp);
             String::from("Could not replace settings file.")
-        })
+        })?;
+        if let Ok(dir) = fs::File::open(parent_dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
 
     /// Records a custom color at the front of the recent color list.

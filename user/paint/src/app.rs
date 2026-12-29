@@ -21,7 +21,7 @@ use crate::canvas::{
     ShapeMode, Tool, ViewportCache, floor_f32, round_f32, straight_to_premul,
 };
 use crate::config::{LaunchArgs, PaintConfig, default_config_path};
-use crate::worker::{IoOutcome, IoTask, PaintWorker, format_from_path};
+use crate::worker::{IoOutcome, IoTask, PaintWorker, SaveFollowUp, format_from_path};
 
 const TOOLBAR_H: f32 = 40.0;
 const OPTIONS_H: f32 = 34.0;
@@ -98,7 +98,7 @@ enum ActiveDialog {
         path: String,
         format: Format,
         jpeg_quality: u8,
-        close_after: bool,
+        follow_up: SaveFollowUp,
     },
     ColorPicker {
         editing_secondary: bool,
@@ -193,6 +193,9 @@ pub struct PaintApp {
     notice: Option<Notice>,
     allow_close_now: bool,
     request_close_after_save: bool,
+    open_gen: u64,
+    doc_gen: u64,
+    config_dirty_ms: Option<u32>,
 }
 
 impl PaintApp {
@@ -237,6 +240,9 @@ impl PaintApp {
             notice: None,
             allow_close_now: false,
             request_close_after_save: false,
+            open_gen: 0,
+            doc_gen: 1,
+            config_dirty_ms: None,
         };
 
         if let Some(path) = opts.launch.initial_path {
@@ -402,25 +408,38 @@ impl PaintApp {
 
     /// Starts an asynchronous file open on the background worker.
     pub fn open_path_async(&mut self, path: String) {
+        self.drag = DragMode::None;
+        self.canvas.end_stroke();
         self.notice = None;
-        self.worker.submit(IoTask::Open { path });
+        self.open_gen = self.open_gen.wrapping_add(1);
+        self.worker.submit(IoTask::Open {
+            path,
+            open_gen: self.open_gen,
+        });
     }
 
     /// Starts an asynchronous atomic save to `path` in `format`.
     pub fn save_as_async(&mut self, path: String, format: Format) {
         self.commit_selection();
         let img = self.canvas.to_image();
+        let doc_gen = self.doc_gen;
+        let edit_gen = self.canvas.generation();
         self.worker.submit(IoTask::Save {
             path,
             format,
             jpeg_quality: self.config.jpeg_quality,
             image: img,
-            close_after: false,
+            doc_gen,
+            edit_gen,
+            follow_up: SaveFollowUp::None,
         });
     }
 
     /// Creates a brand new blank canvas immediately.
     pub fn new_canvas(&mut self, width: u32, height: u32, transparent: bool, bg_argb: u32) {
+        self.drag = DragMode::None;
+        self.open_gen = self.open_gen.wrapping_add(1);
+        self.doc_gen = self.doc_gen.wrapping_add(1);
         self.selection = None;
         self.polygon_points.clear();
         self.text_anchor = None;
@@ -448,12 +467,13 @@ impl PaintApp {
             self.selection = Some(ActiveSelection {
                 rect: cl,
                 floating: None,
+                source_hole: None,
             });
-            self.viewport_cache.invalidate();
         }
     }
 
     /// Lifts the active selection into a movable floating buffer if not already lifted.
+    /// Defers clearing the source hole until commit so move + commit is one atomic undo entry.
     pub fn lift_selection(&mut self) {
         let Some(sel) = self.selection.as_mut() else {
             return;
@@ -468,8 +488,8 @@ impl PaintApp {
             } else {
                 straight_to_premul(self.config.secondary_color | 0xFF00_0000)
             };
-            self.canvas.clear_rect(rect, hole);
             sel.floating = Some(clip.pixels);
+            sel.source_hole = Some((rect, hole));
             self.dirty = true;
             self.viewport_cache.invalidate();
         }
@@ -488,12 +508,16 @@ impl PaintApp {
         }
     }
 
-    /// Stamps any floating selection back onto the canvas and clears the selection.
+    /// Stamps any floating selection back onto the canvas in one atomic undo entry and clears it.
     pub fn commit_selection(&mut self) {
         if let Some(sel) = self.selection.take() {
             if let Some(px) = sel.floating {
-                self.canvas.stamp_floating(sel.rect, &px);
-                self.dirty = true;
+                let r = self
+                    .canvas
+                    .apply_selection_commit(sel.source_hole, sel.rect, &px);
+                if !r.is_empty() {
+                    self.dirty = true;
+                }
             }
             self.viewport_cache.invalidate();
         }
@@ -541,6 +565,7 @@ impl PaintApp {
         self.selection = Some(ActiveSelection {
             rect: RectI::new(x, y, clip.width as i32, clip.height as i32),
             floating: Some(clip.pixels),
+            source_hole: None,
         });
         self.dirty = true;
         self.viewport_cache.invalidate();
@@ -552,11 +577,13 @@ impl PaintApp {
 
     /// Crops the canvas to the active selection rectangle.
     pub fn crop_to_selection(&mut self) -> bool {
+        self.drag = DragMode::None;
         let Some(sel) = self.selection.take() else {
             return false;
         };
         if let Some(px) = sel.floating {
-            self.canvas.stamp_floating(sel.rect, &px);
+            self.canvas
+                .apply_selection_commit(sel.source_hole, sel.rect, &px);
         }
         let ok = self.canvas.crop(sel.rect);
         if ok {
@@ -574,6 +601,7 @@ impl PaintApp {
 
     /// Deletes the active selection contents.
     pub fn delete_selection(&mut self) {
+        self.drag = DragMode::None;
         let Some(sel) = self.selection.take() else {
             return;
         };
@@ -585,13 +613,25 @@ impl PaintApp {
             };
             self.canvas.clear_rect(sel.rect, fill);
             self.dirty = true;
+        } else if let Some((hrect, hfill)) = sel.source_hole {
+            self.canvas.clear_rect(hrect, hfill);
+            self.dirty = true;
         }
         self.viewport_cache.invalidate();
     }
 
-    /// Undoes the last canvas edit.
+    /// Undoes the last canvas edit. Discards an uncommitted floating selection first without
+    /// pushing a spurious history entry.
     pub fn undo(&mut self) -> bool {
-        self.commit_selection();
+        self.drag = DragMode::None;
+        if let Some(sel) = &self.selection
+            && sel.floating.is_some()
+        {
+            self.selection = None;
+            self.viewport_cache.invalidate();
+            return true;
+        }
+        self.selection = None;
         if self.canvas.undo() {
             self.dirty = true;
             true
@@ -600,9 +640,15 @@ impl PaintApp {
         }
     }
 
-    /// Redoes the last undone canvas edit.
+    /// Redoes the last undone canvas edit without pushing history or wiping the redo stack.
     pub fn redo(&mut self) -> bool {
-        self.commit_selection();
+        self.drag = DragMode::None;
+        if let Some(sel) = &self.selection {
+            if sel.floating.is_some() {
+                return false;
+            }
+            self.selection = None;
+        }
         if self.canvas.redo() {
             self.dirty = true;
             true
@@ -613,6 +659,7 @@ impl PaintApp {
 
     /// Rotates canvas 90 degrees clockwise.
     pub fn rotate_cw(&mut self) {
+        self.drag = DragMode::None;
         self.commit_selection();
         self.canvas.rotate_90_cw();
         self.dirty = true;
@@ -621,6 +668,7 @@ impl PaintApp {
 
     /// Rotates canvas 90 degrees counter-clockwise.
     pub fn rotate_ccw(&mut self) {
+        self.drag = DragMode::None;
         self.commit_selection();
         self.canvas.rotate_90_ccw();
         self.dirty = true;
@@ -629,6 +677,7 @@ impl PaintApp {
 
     /// Flips canvas horizontally.
     pub fn flip_h(&mut self) {
+        self.drag = DragMode::None;
         self.commit_selection();
         self.canvas.flip_horizontal();
         self.dirty = true;
@@ -637,6 +686,7 @@ impl PaintApp {
 
     /// Flips canvas vertically.
     pub fn flip_v(&mut self) {
+        self.drag = DragMode::None;
         self.commit_selection();
         self.canvas.flip_vertical();
         self.dirty = true;
@@ -645,6 +695,7 @@ impl PaintApp {
 
     /// Inverts all RGB channels while preserving alpha.
     pub fn invert(&mut self) {
+        self.drag = DragMode::None;
         self.commit_selection();
         self.canvas.invert_colors();
         self.dirty = true;
@@ -652,6 +703,7 @@ impl PaintApp {
 
     /// Resizes canvas keeping existing pixels at 1:1 anchored at `anchor`.
     pub fn resize_canvas(&mut self, new_w: u32, new_h: u32, anchor: Anchor) {
+        self.drag = DragMode::None;
         self.commit_selection();
         let fill = if self.transparent_bg {
             0
@@ -670,6 +722,7 @@ impl PaintApp {
 
     /// Resamples the image to `new_w x new_h`.
     pub fn resize_image(&mut self, new_w: u32, new_h: u32, smooth: bool) {
+        self.drag = DragMode::None;
         self.commit_selection();
         match self.canvas.resize_image(new_w, new_h, smooth) {
             Ok(()) => {
@@ -751,63 +804,92 @@ impl PaintApp {
     fn drain_worker(&mut self) {
         for out in self.worker.drain_outcomes() {
             match out {
-                IoOutcome::Opened(Ok(opened)) => {
-                    let budget = self.canvas.history_stats().budget_bytes;
-                    match PaintCanvas::from_image(opened.image, budget) {
-                        Ok(c) => {
-                            let opaque = c.pixels().iter().all(|&p| (p >> 24) == 255);
-                            self.canvas = c;
-                            self.transparent_bg = !opaque;
-                            self.file_path = Some(opened.path.clone());
-                            self.file_format = if opened.format.can_encode() {
-                                opened.format
-                            } else {
-                                Format::Png
-                            };
-                            self.dirty = false;
-                            self.selection = None;
-                            self.polygon_points.clear();
-                            self.text_anchor = None;
-                            self.viewport_cache.invalidate();
-                            self.fit_on_next_frame = true;
-                            if opened.truncated {
-                                self.set_error(format!(
-                                    "Opened '{}', but the file appeared truncated.",
-                                    basename(&opened.path)
-                                ));
-                            } else {
-                                self.set_info(format!(
-                                    "Opened '{}' ({} x {} px).",
-                                    basename(&opened.path),
-                                    self.canvas.width(),
-                                    self.canvas.height()
-                                ));
+                IoOutcome::Opened { open_gen, result } => {
+                    if open_gen != self.open_gen {
+                        continue;
+                    }
+                    match result {
+                        Ok(opened) => {
+                            let budget = self.canvas.history_stats().budget_bytes;
+                            match PaintCanvas::from_image(opened.image, budget) {
+                                Ok(c) => {
+                                    let opaque = c.pixels().iter().all(|&p| (p >> 24) == 255);
+                                    self.drag = DragMode::None;
+                                    self.doc_gen = self.doc_gen.wrapping_add(1);
+                                    self.canvas = c;
+                                    self.transparent_bg = !opaque;
+                                    self.file_path = Some(opened.path.clone());
+                                    self.file_format = if opened.format.can_encode() {
+                                        opened.format
+                                    } else {
+                                        Format::Png
+                                    };
+                                    self.dirty = false;
+                                    self.selection = None;
+                                    self.polygon_points.clear();
+                                    self.text_anchor = None;
+                                    self.viewport_cache.invalidate();
+                                    self.fit_on_next_frame = true;
+                                    if opened.truncated {
+                                        self.set_error(format!(
+                                            "Opened '{}', but the file appeared truncated.",
+                                            basename(&opened.path)
+                                        ));
+                                    } else {
+                                        self.set_info(format!(
+                                            "Opened '{}' ({} x {} px).",
+                                            basename(&opened.path),
+                                            self.canvas.width(),
+                                            self.canvas.height()
+                                        ));
+                                    }
+                                }
+                                Err(e) => self.set_error(String::from(e)),
                             }
                         }
-                        Err(e) => self.set_error(String::from(e)),
+                        Err(err) => self.set_error(err),
                     }
-                }
-                IoOutcome::Opened(Err(err)) => {
-                    self.set_error(err);
                 }
                 IoOutcome::Saved {
                     path,
                     format,
-                    close_after,
+                    doc_gen,
+                    edit_gen,
+                    follow_up,
                     result,
-                } => match result {
-                    Ok(()) => {
-                        self.file_path = Some(path.clone());
-                        self.file_format = format;
-                        self.dirty = false;
-                        self.set_info(format!("Saved '{}' ({}).", basename(&path), format.name()));
-                        if close_after {
-                            self.allow_close_now = true;
-                            self.request_close_after_save = true;
-                        }
+                } => {
+                    if doc_gen != self.doc_gen {
+                        continue;
                     }
-                    Err(err) => self.set_error(err),
-                },
+                    match result {
+                        Ok(()) => {
+                            self.file_path = Some(path.clone());
+                            self.file_format = format;
+                            let unchanged_since_save = self.canvas.generation() == edit_gen
+                                && self.selection.as_ref().is_none_or(|s| s.floating.is_none());
+                            if unchanged_since_save {
+                                self.dirty = false;
+                            }
+                            self.set_info(format!(
+                                "Saved '{}' ({}).",
+                                basename(&path),
+                                format.name()
+                            ));
+                            if unchanged_since_save {
+                                match follow_up {
+                                    SaveFollowUp::None => {}
+                                    SaveFollowUp::NewDoc => self.open_new_dialog(),
+                                    SaveFollowUp::OpenDialog => self.open_file_dialog(),
+                                    SaveFollowUp::CloseWindow => {
+                                        self.allow_close_now = true;
+                                        self.request_close_after_save = true;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => self.set_error(err),
+                    }
+                }
             }
         }
     }
@@ -876,17 +958,21 @@ impl PaintApp {
         Point::new(cr.x + cx * self.zoom, cr.y + cy * self.zoom)
     }
 
-    fn trigger_save(&mut self, force_dialog: bool, close_after: bool) {
+    fn trigger_save(&mut self, force_dialog: bool, follow_up: SaveFollowUp) {
         self.commit_selection();
         if !force_dialog && let Some(path) = self.file_path.clone() {
             let fmt = self.file_format;
             let img = self.canvas.to_image();
+            let doc_gen = self.doc_gen;
+            let edit_gen = self.canvas.generation();
             self.worker.submit(IoTask::Save {
                 path,
                 format: fmt,
                 jpeg_quality: self.config.jpeg_quality,
                 image: img,
-                close_after,
+                doc_gen,
+                edit_gen,
+                follow_up,
             });
             return;
         }
@@ -899,8 +985,13 @@ impl PaintApp {
             path: suggested,
             format: fmt,
             jpeg_quality: self.config.jpeg_quality,
-            close_after,
+            follow_up,
         };
+    }
+
+    fn open_file_dialog(&mut self) {
+        let home = fe_ulib::env::var("HOME").unwrap_or_else(|_| String::from("/tmp"));
+        self.dialog = ActiveDialog::OpenFile { path: home };
     }
 
     fn request_new_doc(&mut self) {
@@ -927,8 +1018,7 @@ impl PaintApp {
                 action: PendingAction::OpenDialog,
             };
         } else {
-            let home = fe_ulib::env::var("HOME").unwrap_or_else(|_| String::from("/tmp"));
-            self.dialog = ActiveDialog::OpenFile { path: home };
+            self.open_file_dialog();
         }
     }
 
@@ -957,6 +1047,7 @@ impl PaintApp {
         ui.painter()
             .hline(rect.x, rect.bottom() - 1.0, rect.w, colors.line);
 
+        let interactive = self.dialog == ActiveDialog::None;
         let mut x = rect.x + 8.0;
         let y = rect.y + 6.0;
         let h = 28.0;
@@ -972,7 +1063,7 @@ impl PaintApp {
             let r = RectF::new(*x, y, w, h);
             *x += w + 4.0;
             let wid = ui.make_id(id);
-            let resp = ui.interact(wid, r, enabled);
+            let resp = ui.interact(wid, r, enabled && interactive);
             ui.record_widget(wid, "button", label, r);
             let bg = if !enabled {
                 colors.surface2
@@ -999,10 +1090,10 @@ impl PaintApp {
             let tw = ui.measure_text(label, st).w;
             ui.painter()
                 .text(Point::new(r.x + (r.w - tw) * 0.5, r.y + 7.0), label, st);
-            if resp.hovered && enabled {
+            if resp.hovered && enabled && interactive {
                 ui.set_pointer(PointerShape::Hand);
             }
-            enabled && resp.clicked
+            enabled && interactive && resp.clicked
         };
 
         if btn(ui, &mut x, "tb_new", "New", 42.0, false, true) {
@@ -1012,10 +1103,10 @@ impl PaintApp {
             self.request_open_dialog();
         }
         if btn(ui, &mut x, "tb_save", "Save", 46.0, false, true) {
-            self.trigger_save(false, false);
+            self.trigger_save(false, SaveFollowUp::None);
         }
         if btn(ui, &mut x, "tb_saveas", "Save As", 60.0, false, true) {
-            self.trigger_save(true, false);
+            self.trigger_save(true, SaveFollowUp::None);
         }
 
         // Divider
@@ -1131,11 +1222,12 @@ impl PaintApp {
         ui.painter().text(Point::new(x, y + 4.0), &t_lbl, t_st);
         x += ui.measure_text(&t_lbl, t_st).w + 10.0;
 
+        let interactive = self.dialog == ActiveDialog::None;
         let draw_small_btn =
             |ui: &mut Ui<'_>, id: &str, text: &str, rx: f32, rw: f32, active: bool| -> bool {
                 let r = RectF::new(rx, y, rw, h);
                 let wid = ui.make_id(id);
-                let resp = ui.interact(wid, r, true);
+                let resp = ui.interact(wid, r, interactive);
                 ui.record_widget(wid, "button", text, r);
                 let bg = if active {
                     colors.accent_soft
@@ -1160,10 +1252,10 @@ impl PaintApp {
                 let tw = ui.measure_text(text, st).w;
                 ui.painter()
                     .text(Point::new(r.x + (r.w - tw) * 0.5, r.y + 4.0), text, st);
-                if resp.hovered {
+                if resp.hovered && interactive {
                     ui.set_pointer(PointerShape::Hand);
                 }
-                resp.clicked
+                interactive && resp.clicked
             };
 
         match self.tool {
@@ -1297,16 +1389,21 @@ impl PaintApp {
                 }
                 x += 34.0;
                 let tf_r = RectF::new(x, y - 1.0, 180.0, 26.0);
-                ui.with_rect(tf_r, StackLayout::row(0.0), |ui| {
-                    ui.text_field_with(
-                        "paint_text_input",
-                        &mut self.text_draft,
-                        &TextFieldOptions {
-                            placeholder: "Type text, then click canvas...",
-                            ..TextFieldOptions::default()
-                        },
-                    );
-                });
+                if interactive {
+                    ui.with_rect(tf_r, StackLayout::row(0.0), |ui| {
+                        ui.text_field_with(
+                            "paint_text_input",
+                            &mut self.text_draft,
+                            &TextFieldOptions {
+                                placeholder: "Type text, then click canvas...",
+                                ..TextFieldOptions::default()
+                            },
+                        );
+                    });
+                } else {
+                    ui.painter().fill_round_rect(tf_r, 5.0, colors.surface2);
+                    ui.painter().stroke_round_rect(tf_r, 5.0, 1.0, colors.line);
+                }
                 x += 186.0;
                 if self.text_anchor.is_some()
                     && draw_small_btn(ui, "opt_text_stamp", "Stamp", x, 52.0, true)
@@ -1379,12 +1476,13 @@ impl PaintApp {
         ui.painter()
             .vline(rect.right() - 1.0, rect.y, rect.h, colors.line);
 
+        let interactive = self.dialog == ActiveDialog::None;
         let mut y = rect.y + 6.0;
         for tool in Tool::ALL {
             let r = RectF::new(rect.x + 5.0, y, 36.0, 29.0);
             y += 31.0;
             let wid = ui.make_id(("tool_btn", tool.label()));
-            let resp = ui.interact(wid, r, true);
+            let resp = ui.interact(wid, r, interactive);
             ui.record_widget(wid, "tool_button", tool.label(), r);
             let active = self.tool == tool;
             let bg = if active {
@@ -1439,10 +1537,10 @@ impl PaintApp {
                 Tool::Picker => ui.painter().icon("picker", ir, icon_col),
                 Tool::Select => ui.painter().icon("crop", ir, icon_col),
             }
-            if resp.hovered {
+            if resp.hovered && interactive {
                 ui.set_pointer(PointerShape::Hand);
             }
-            if resp.clicked {
+            if interactive && resp.clicked {
                 self.set_tool(tool);
             }
         }
@@ -1453,22 +1551,22 @@ impl PaintApp {
         let pri_r = RectF::new(rect.x + 7.0, wells_y + 3.0, 22.0, 22.0);
 
         let sec_id = ui.make_id("rail_secondary_color");
-        let sec_resp = ui.interact(sec_id, sec_r, true);
+        let sec_resp = ui.interact(sec_id, sec_r, interactive);
         ui.record_widget(sec_id, "swatch", "Secondary Color", sec_r);
         ui.painter()
             .fill_round_rect(sec_r, 4.0, argb_to_color(self.config.secondary_color));
         ui.painter().stroke_round_rect(sec_r, 4.0, 1.5, colors.line);
 
         let pri_id = ui.make_id("rail_primary_color");
-        let pri_resp = ui.interact(pri_id, pri_r, true);
+        let pri_resp = ui.interact(pri_id, pri_r, interactive);
         ui.record_widget(pri_id, "swatch", "Primary Color", pri_r);
         ui.painter()
             .fill_round_rect(pri_r, 4.0, argb_to_color(self.config.primary_color));
         ui.painter().stroke_round_rect(pri_r, 4.0, 1.5, colors.text);
 
-        if pri_resp.clicked {
+        if interactive && pri_resp.clicked {
             self.open_color_dialog(false);
-        } else if sec_resp.clicked {
+        } else if interactive && sec_resp.clicked {
             self.open_color_dialog(true);
         }
     }
@@ -1478,6 +1576,7 @@ impl PaintApp {
         ui.painter().fill_rect(rect, colors.surface2);
         ui.painter().hline(rect.x, rect.y, rect.w, colors.line);
 
+        let interactive = self.dialog == ActiveDialog::None;
         let mut x = rect.x + 10.0;
         let y = rect.y + 6.0;
         let sw = 22.0;
@@ -1490,7 +1589,7 @@ impl PaintApp {
             let r = RectF::new(x, y, sw, sh);
             x += sw + 4.0;
             let wid = ui.make_id(("pal_swatch", i as u64));
-            let resp = ui.interact(wid, r, true);
+            let resp = ui.interact(wid, r, interactive);
             ui.painter().fill_round_rect(r, 4.0, argb_to_color(argb));
             let sel = argb == self.config.primary_color;
             ui.painter().stroke_round_rect(
@@ -1499,12 +1598,12 @@ impl PaintApp {
                 if sel { 2.0 } else { 1.0 },
                 if sel { colors.accent } else { colors.line },
             );
-            if resp.hovered {
+            if resp.hovered && interactive {
                 ui.set_pointer(PointerShape::Hand);
             }
-            if resp.clicked {
+            if interactive && resp.clicked {
                 self.set_primary_color(argb);
-            } else if resp.secondary_clicked {
+            } else if interactive && resp.secondary_clicked {
                 self.set_secondary_color(argb);
             }
         }
@@ -1520,12 +1619,12 @@ impl PaintApp {
                 let r = RectF::new(x, y, sw, sh);
                 x += sw + 4.0;
                 let wid = ui.make_id(("recent_swatch", i as u64));
-                let resp = ui.interact(wid, r, true);
+                let resp = ui.interact(wid, r, interactive);
                 ui.painter().fill_round_rect(r, 4.0, argb_to_color(argb));
                 ui.painter().stroke_round_rect(r, 4.0, 1.0, colors.line);
-                if resp.clicked {
+                if interactive && resp.clicked {
                     self.set_primary_color(argb);
-                } else if resp.secondary_clicked {
+                } else if interactive && resp.secondary_clicked {
                     self.set_secondary_color(argb);
                 }
             }
@@ -1852,6 +1951,7 @@ impl PaintApp {
                         }
                     }
                 }
+                return;
             }
         }
 
@@ -1877,51 +1977,57 @@ impl PaintApp {
             } => {
                 if button_held {
                     let (cx, cy) = self.screen_to_canvas(pos, vp);
-                    let color = if use_secondary {
-                        self.config.secondary_color
-                    } else {
-                        self.config.primary_color
-                    };
-                    match self.tool {
-                        Tool::Pencil => {
-                            self.canvas.draw_pencil_segment(
-                                floor_f32(last_canvas.0),
-                                floor_f32(last_canvas.1),
-                                floor_f32(cx),
-                                floor_f32(cy),
-                                self.config.brush_size,
-                                color,
-                            );
+                    if (cx - last_canvas.0).abs() >= 1e-3 || (cy - last_canvas.1).abs() >= 1e-3 {
+                        let color = if use_secondary {
+                            self.config.secondary_color
+                        } else {
+                            self.config.primary_color
+                        };
+                        match self.tool {
+                            Tool::Pencil => {
+                                let (lx, ly) = (floor_f32(last_canvas.0), floor_f32(last_canvas.1));
+                                let (nx, ny) = (floor_f32(cx), floor_f32(cy));
+                                if nx != lx || ny != ly {
+                                    self.canvas.draw_pencil_segment(
+                                        lx,
+                                        ly,
+                                        nx,
+                                        ny,
+                                        self.config.brush_size,
+                                        color,
+                                    );
+                                }
+                            }
+                            Tool::Brush => {
+                                self.canvas.draw_brush_segment(
+                                    last_canvas.0,
+                                    last_canvas.1,
+                                    cx,
+                                    cy,
+                                    self.config.brush_size,
+                                    self.config.brush_softness,
+                                    color,
+                                );
+                            }
+                            Tool::Eraser => {
+                                self.canvas.draw_eraser_segment(
+                                    last_canvas.0,
+                                    last_canvas.1,
+                                    cx,
+                                    cy,
+                                    self.config.brush_size,
+                                    self.config.brush_softness,
+                                    self.transparent_bg,
+                                    self.config.secondary_color,
+                                );
+                            }
+                            _ => {}
                         }
-                        Tool::Brush => {
-                            self.canvas.draw_brush_segment(
-                                last_canvas.0,
-                                last_canvas.1,
-                                cx,
-                                cy,
-                                self.config.brush_size,
-                                self.config.brush_softness,
-                                color,
-                            );
-                        }
-                        Tool::Eraser => {
-                            self.canvas.draw_eraser_segment(
-                                last_canvas.0,
-                                last_canvas.1,
-                                cx,
-                                cy,
-                                self.config.brush_size,
-                                self.config.brush_softness,
-                                self.transparent_bg,
-                                self.config.secondary_color,
-                            );
-                        }
-                        _ => {}
+                        self.drag = DragMode::Stroke {
+                            last_canvas: (cx, cy),
+                            use_secondary,
+                        };
                     }
-                    self.drag = DragMode::Stroke {
-                        last_canvas: (cx, cy),
-                        use_secondary,
-                    };
                 } else {
                     self.canvas.end_stroke();
                     self.drag = DragMode::None;
@@ -1929,8 +2035,8 @@ impl PaintApp {
             }
             DragMode::Shape {
                 start,
-                current,
                 use_secondary,
+                ..
             } => {
                 let (cx, cy) = self.screen_to_canvas(pos, vp);
                 let cur = (floor_f32(cx), floor_f32(cy));
@@ -1942,7 +2048,7 @@ impl PaintApp {
                     };
                 } else {
                     let (stroke_c, fill_c) = self.shape_colors(use_secondary);
-                    let r = RectI::from_corners(start.0, start.1, current.0, current.1);
+                    let r = RectI::from_corners(start.0, start.1, cur.0, cur.1);
                     match self.tool {
                         Tool::Line => {
                             let fg = if use_secondary {
@@ -1953,8 +2059,8 @@ impl PaintApp {
                             self.canvas.draw_line(
                                 start.0,
                                 start.1,
-                                current.0,
-                                current.1,
+                                cur.0,
+                                cur.1,
                                 self.config.brush_size,
                                 fg,
                             );
@@ -1982,7 +2088,7 @@ impl PaintApp {
                     self.drag = DragMode::None;
                 }
             }
-            DragMode::SelectCreate { start, current } => {
+            DragMode::SelectCreate { start, .. } => {
                 let (cx, cy) = self.screen_to_canvas(pos, vp);
                 let cur = (floor_f32(cx), floor_f32(cy));
                 if button_held {
@@ -1991,12 +2097,13 @@ impl PaintApp {
                         current: cur,
                     };
                 } else {
-                    let r = RectI::from_corners(start.0, start.1, current.0, current.1)
+                    let r = RectI::from_corners(start.0, start.1, cur.0, cur.1)
                         .clamp_to(self.canvas.width(), self.canvas.height());
                     if r.w >= 2 && r.h >= 2 {
                         self.selection = Some(ActiveSelection {
                             rect: r,
                             floating: None,
+                            source_hole: None,
                         });
                     }
                     self.drag = DragMode::None;
@@ -2116,20 +2223,21 @@ impl PaintApp {
                 continue;
             }
             let m = kev.modifiers;
+            let text_focused = ui.focused_id().is_some();
             if m.ctrl {
                 match kev.code {
-                    KEY_Z => {
+                    KEY_Z if !text_focused => {
                         if m.shift {
                             self.redo();
                         } else {
                             self.undo();
                         }
                     }
-                    KEY_Y => {
+                    KEY_Y if !text_focused => {
                         self.redo();
                     }
                     KEY_S => {
-                        self.trigger_save(m.shift, false);
+                        self.trigger_save(m.shift, SaveFollowUp::None);
                     }
                     KEY_O => {
                         self.request_open_dialog();
@@ -2137,10 +2245,10 @@ impl PaintApp {
                     KEY_N => {
                         self.request_new_doc();
                     }
-                    KEY_C => {
+                    KEY_C if !text_focused => {
                         self.copy_selection();
                     }
-                    KEY_V => {
+                    KEY_V if !text_focused => {
                         self.paste_selection();
                     }
                     KEY_EQUAL => {
@@ -2262,19 +2370,7 @@ impl PaintApp {
                 }
             }
             ActiveDialog::OpenFile { mut path } => {
-                let mut result = FileChooserResult::Pending;
-                ui.dialog(
-                    DialogSpec {
-                        id: ui.make_id("paint_dlg_open"),
-                        title: String::from("Open Image"),
-                        size: Size::new(560.0, 400.0),
-                        modal: true,
-                        native_window: false,
-                    },
-                    |ui| {
-                        result = ui.file_chooser(FileChooserMode::OpenFile, &mut path);
-                    },
-                );
+                let result = ui.file_chooser(FileChooserMode::OpenFile, &mut path);
                 match result {
                     FileChooserResult::Selected(p) => {
                         self.dialog = ActiveDialog::None;
@@ -2292,7 +2388,7 @@ impl PaintApp {
                 mut path,
                 mut format,
                 mut jpeg_quality,
-                close_after,
+                follow_up,
             } => {
                 let mut cancel = false;
                 let mut do_save = false;
@@ -2338,12 +2434,16 @@ impl PaintApp {
                     self.persist_config();
                     self.dialog = ActiveDialog::None;
                     let img = self.canvas.to_image();
+                    let doc_gen = self.doc_gen;
+                    let edit_gen = self.canvas.generation();
                     self.worker.submit(IoTask::Save {
                         path: final_path,
                         format,
                         jpeg_quality,
                         image: img,
-                        close_after,
+                        doc_gen,
+                        edit_gen,
+                        follow_up,
                     });
                 } else if cancel {
                     self.dialog = ActiveDialog::None;
@@ -2352,7 +2452,7 @@ impl PaintApp {
                         path,
                         format,
                         jpeg_quality,
-                        close_after,
+                        follow_up,
                     };
                 }
             }
@@ -2552,7 +2652,12 @@ impl PaintApp {
                     }
                     3 => {
                         self.dialog = ActiveDialog::None;
-                        self.trigger_save(false, action == PendingAction::CloseWindow);
+                        let follow_up = match action {
+                            PendingAction::NewDoc => SaveFollowUp::NewDoc,
+                            PendingAction::OpenDialog => SaveFollowUp::OpenDialog,
+                            PendingAction::CloseWindow => SaveFollowUp::CloseWindow,
+                        };
+                        self.trigger_save(false, follow_up);
                     }
                     _ => {}
                 }
@@ -2566,6 +2671,16 @@ impl App for PaintApp {
         self.drain_worker();
         if self.worker.is_busy() {
             ui.request_repaint_after(Duration::from_millis(25));
+        }
+        if let Some(rem) = self.config_dirty_ms {
+            let dt_ms = ui.input().dt.as_millis().min(200) as u32;
+            if dt_ms >= rem {
+                self.config_dirty_ms = None;
+                self.persist_config();
+            } else {
+                self.config_dirty_ms = Some(rem - dt_ms);
+                ui.request_repaint_after(Duration::from_millis(100));
+            }
         }
 
         let win = ui.window_size();
@@ -2619,7 +2734,7 @@ impl App for PaintApp {
         {
             self.config.window_width = *width;
             self.config.window_height = *height;
-            self.persist_config();
+            self.config_dirty_ms = Some(400);
         }
     }
 
@@ -2653,13 +2768,21 @@ fn basename(path: &str) -> String {
     }
 }
 
-fn ensure_extension(path: &str, fmt: Format) -> String {
+pub fn ensure_extension(path: &str, fmt: Format) -> String {
     let ext = fmt.extension();
     let lower = path.to_ascii_lowercase();
     let suffix = format!(".{ext}");
     if lower.ends_with(&suffix) || (fmt == Format::Jpeg && lower.ends_with(".jpeg")) {
-        String::from(path)
-    } else {
-        format!("{path}.{ext}")
+        return String::from(path);
     }
+    const KNOWN: [&str; 8] = [
+        ".png", ".jpg", ".jpeg", ".bmp", ".qoi", ".gif", ".ppm", ".pnm",
+    ];
+    for k in KNOWN {
+        if lower.ends_with(k) && path.len() > k.len() {
+            let stem = &path[..path.len() - k.len()];
+            return format!("{stem}.{ext}");
+        }
+    }
+    format!("{path}.{ext}")
 }

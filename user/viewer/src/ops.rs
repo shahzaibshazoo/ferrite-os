@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use fe_image::{Format, Image, JpegOptions, PngCompression, Subsampling};
 use fe_ulib::fs::{self, OpenOptions};
-use fe_ulib::io::Write;
+use fe_ulib::io::{Read, Write};
 use fe_ulib::{path, process};
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -443,20 +443,80 @@ pub fn describe_decode_error(err: &fe_image::Error) -> String {
     }
 }
 
-/// Reads up to `max_bytes` from `file_path`, returning a plain-language error if it exceeds the cap.
+/// Resolves `file_path` to an absolute normalized path using `current_dir` when relative.
+pub fn resolve_absolute_path(file_path: &str) -> String {
+    let trimmed = file_path.trim();
+    let combined = if trimmed.starts_with('/') {
+        String::from(trimmed)
+    } else if let Ok(cwd) = fe_ulib::env::current_dir() {
+        path::join(&cwd, trimmed)
+    } else {
+        String::from(trimmed)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    let is_abs = combined.starts_with('/');
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !parts.is_empty() && parts.last() != Some(&"..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..");
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    if is_abs {
+        if parts.is_empty() {
+            String::from("/")
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else if parts.is_empty() {
+        String::from(".")
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Reads up to `max_bytes` from a regular file using a bounded streaming loop (no TOCTOU/OOM).
 pub fn read_bounded_file(file_path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let meta = fs::metadata(file_path).map_err(|_| format!("Could not open '{file_path}'."))?;
     if meta.is_dir() {
         return Err(format!("'{file_path}' is a folder, not an image file."));
     }
-    if meta.len() as usize > max_bytes {
+    if !meta.is_file() {
+        return Err(format!("'{file_path}' is not a regular file."));
+    }
+    if meta.len() > max_bytes as u64 {
         return Err(format!(
             "Image file is too large ({} MiB; limit is {} MiB).",
             meta.len() / (1024 * 1024),
             max_bytes / (1024 * 1024)
         ));
     }
-    fs::read(file_path).map_err(|_| format!("Could not read '{file_path}'."))
+    let mut file =
+        fs::File::open(file_path).map_err(|_| format!("Could not read '{file_path}'."))?;
+    let mut out = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(1024 * 1024));
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .map_err(|_| format!("Could not read '{file_path}'."))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(format!(
+                "Image file is too large (limit is {} MiB).",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    Ok(out)
 }
 
 /// Encodes `image` in `format` (using `jpeg_quality` for JPEG) and writes it atomically to `dst_path`.
@@ -573,6 +633,8 @@ pub fn move_to_trash(file_path: &str, home_dir: &str) -> Result<String, String> 
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    let abs_orig = resolve_absolute_path(file_path);
+
     for attempt in 0u32..1000 {
         let candidate_name = if attempt == 0 {
             String::from(base)
@@ -581,6 +643,11 @@ pub fn move_to_trash(file_path: &str, home_dir: &str) -> Result<String, String> 
         };
         let info_path = path::join(&info_dir, &format!("{candidate_name}.trashinfo"));
         let dst_path = path::join(&files_dir, &candidate_name);
+
+        // Avoid overwriting any orphaned file already present in Trash/files.
+        if fs::symlink_metadata(&dst_path).is_ok() {
+            continue;
+        }
 
         let mut info_file = match OpenOptions::new()
             .write(true)
@@ -593,7 +660,7 @@ pub fn move_to_trash(file_path: &str, home_dir: &str) -> Result<String, String> 
             Err(_) => return Err(String::from("Could not reserve Trash metadata slot.")),
         };
 
-        let encoded_orig = percent_encode_path(file_path);
+        let encoded_orig = percent_encode_path(&abs_orig);
         let info_body = format!(
             "[Trash Info]\nPath={encoded_orig}\nDeletionDate={}\n",
             format_iso_date(now_sec as i64)
@@ -606,14 +673,14 @@ pub fn move_to_trash(file_path: &str, home_dir: &str) -> Result<String, String> 
             return Err(String::from("Could not write Trash metadata."));
         }
 
-        if fs::rename(file_path, &dst_path).is_ok() {
+        if fs::rename(&abs_orig, &dst_path).is_ok() {
             return Ok(dst_path);
         }
-        // Fallback for cross-device move: copy atomically then remove original.
-        if let Ok(data) = fs::read(file_path)
+        // Fallback for cross-device move: bounded regular-file read + atomic copy then remove.
+        if let Ok(data) = read_bounded_file(&abs_orig, MAX_IMAGE_FILE_BYTES)
             && atomic_write_bytes(&dst_path, &data, 0o600).is_ok()
         {
-            if fs::remove_file(file_path).is_ok() {
+            if fs::remove_file(&abs_orig).is_ok() {
                 return Ok(dst_path);
             }
             let _ = fs::remove_file(&dst_path);
@@ -628,6 +695,8 @@ pub fn move_to_trash(file_path: &str, home_dir: &str) -> Result<String, String> 
 /// Sets `image_path` as the desktop wallpaper by atomically updating
 /// `<home_dir>/.config/appearance.conf`.
 pub fn set_as_wallpaper(image_path: &str, home_dir: &str) -> Result<String, String> {
+    let abs_image = resolve_absolute_path(image_path);
+    let image_path = abs_image.as_str();
     if image_path.is_empty()
         || image_path.len() > fe_display::MAX_PATH
         || image_path.bytes().any(|b| b < 0x20 || b == 0x7f)
@@ -663,10 +732,58 @@ pub fn set_as_wallpaper(image_path: &str, home_dir: &str) -> Result<String, Stri
     Ok(conf_path)
 }
 
-/// Lists supported sibling image files in `dir_path`, sorted case-insensitively.
+/// Case-insensitive natural ordering (`img2.png` sorts before `img10.png`).
+pub fn cmp_natural_ci(a: &str, b: &str) -> core::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let i0 = i;
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            let j0 = j;
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let na = &ab[i0..i];
+            let nb = &bb[j0..j];
+            let ta = na
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&[][..], |k| &na[k..]);
+            let tb = nb
+                .iter()
+                .position(|&c| c != b'0')
+                .map_or(&[][..], |k| &nb[k..]);
+            match ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)) {
+                core::cmp::Ordering::Equal => {
+                    // Tie-break on leading-zero count (shorter first).
+                    match na.len().cmp(&nb.len()) {
+                        core::cmp::Ordering::Equal => continue,
+                        other => return other,
+                    }
+                }
+                other => return other,
+            }
+        }
+        let ca = ab[i].to_ascii_lowercase();
+        let cb = bb[j].to_ascii_lowercase();
+        if ca != cb {
+            return ca.cmp(&cb);
+        }
+        i += 1;
+        j += 1;
+    }
+    ab.len().cmp(&bb.len())
+}
+
+/// Lists supported sibling image files in `dir_path`, sorted naturally and case-insensitively.
 pub fn list_folder_images(dir_path: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir_path) else {
+    let abs_dir = resolve_absolute_path(dir_path);
+    let Ok(entries) = fs::read_dir(&abs_dir) else {
         return out;
     };
     for ent in entries.flatten() {
@@ -677,7 +794,7 @@ pub fn list_folder_images(dir_path: &str) -> Vec<String> {
         if Format::from_file_name(&name).is_none() {
             continue;
         }
-        let full = path::join(dir_path, &name);
+        let full = path::join(&abs_dir, &name);
         if let Ok(meta) = fs::metadata(&full)
             && meta.is_file()
         {
@@ -687,7 +804,7 @@ pub fn list_folder_images(dir_path: &str) -> Vec<String> {
     out.sort_by(|a, b| {
         let ba = basename(a);
         let bb = basename(b);
-        cmp_ascii_ci(ba, bb).then_with(|| a.cmp(b))
+        cmp_natural_ci(ba, bb).then_with(|| a.cmp(b))
     });
     out
 }
@@ -719,16 +836,6 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{:.2} MiB", bytes as f64 / (1024.0 * 1024.0))
     }
-}
-
-fn cmp_ascii_ci(a: &str, b: &str) -> core::cmp::Ordering {
-    for (ca, cb) in a.bytes().zip(b.bytes()) {
-        let o = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
-        if o != core::cmp::Ordering::Equal {
-            return o;
-        }
-    }
-    a.len().cmp(&b.len())
 }
 
 fn percent_encode_path(p: &str) -> String {

@@ -1,4 +1,4 @@
-//! Background image decoding, folder preloading, and thumbnail worker thread.
+//! Background image decoding, folder preloading, thumbnails, and file actions worker thread.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -11,8 +11,8 @@ use fe_ulib::sync::{Condvar, Mutex};
 use fe_ulib::thread::{self, JoinHandle};
 
 use crate::ops::{
-    MAX_IMAGE_DIM, MAX_IMAGE_FILE_BYTES, THUMB_H, THUMB_W, describe_decode_error, make_thumbnail,
-    read_bounded_file,
+    MAX_IMAGE_DIM, MAX_IMAGE_FILE_BYTES, Orientation, THUMB_H, THUMB_W, describe_decode_error,
+    make_thumbnail, move_to_trash, read_bounded_file, save_image_as, set_as_wallpaper,
 };
 
 /// A fully decoded still image or GIF animation.
@@ -52,7 +52,7 @@ impl DecodedMedia {
     }
 }
 
-/// Request sent to the background decoder thread.
+/// Request sent to the background decoder and file-action thread.
 #[derive(Clone, Debug)]
 pub enum DecodeRequest {
     /// Decode a full image (still or GIF animation) for viewing or preloading.
@@ -71,9 +71,47 @@ pub enum DecodeRequest {
         /// Target file path.
         path: String,
     },
+    /// Orient, encode, and atomically write an image to `dst_path`.
+    SaveAs {
+        /// Source decoded image frame.
+        image: Image,
+        /// Active rotation and flip orientation.
+        orient: Orientation,
+        /// Destination file path.
+        dst_path: String,
+        /// Output format.
+        format: Format,
+        /// JPEG quality (40..=100).
+        jpeg_quality: u8,
+    },
+    /// Move `path` to FreeDesktop Trash under `home_dir`.
+    Trash {
+        /// Source file path.
+        path: String,
+        /// Active user home directory.
+        home_dir: String,
+    },
+    /// Atomically set `path` as desktop wallpaper in `appearance.conf`.
+    SetWallpaper {
+        /// Source file path.
+        path: String,
+        /// Active user home directory.
+        home_dir: String,
+    },
 }
 
-/// Result returned from the background decoder thread.
+impl DecodeRequest {
+    fn is_mutation(&self) -> bool {
+        matches!(
+            self,
+            DecodeRequest::SaveAs { .. }
+                | DecodeRequest::Trash { .. }
+                | DecodeRequest::SetWallpaper { .. }
+        )
+    }
+}
+
+/// Result returned from the background decoder and file-action thread.
 #[derive(Clone, Debug)]
 pub enum DecodeEvent {
     /// Full image decoded successfully.
@@ -101,16 +139,40 @@ pub enum DecodeEvent {
         /// Scaled thumbnail image.
         image: Option<Image>,
     },
+    /// Asynchronous Save As completed.
+    Saved {
+        /// Destination file path.
+        dst_path: String,
+        /// Output format.
+        format: Format,
+        /// Result of encoding and atomic write.
+        result: Result<(), String>,
+    },
+    /// Asynchronous Trash move completed.
+    Trashed {
+        /// Original source path.
+        source_path: String,
+        /// Trashed path or plain-English error.
+        result: Result<String, String>,
+    },
+    /// Asynchronous wallpaper update completed.
+    WallpaperSet {
+        /// Source image path.
+        source_path: String,
+        /// Updated appearance.conf path or plain-English error.
+        result: Result<String, String>,
+    },
 }
 
 struct SharedQueue {
     high: VecDeque<DecodeRequest>,
     low: VecDeque<DecodeRequest>,
     out: VecDeque<DecodeEvent>,
+    in_flight: usize,
     shutdown: bool,
 }
 
-/// Single background thread handling image decoding, neighbor preloading, and thumbnails.
+/// Single background thread handling decoding, preloading, thumbnails, and disk actions.
 pub struct DecodeWorker {
     state: Arc<(Mutex<SharedQueue>, Condvar)>,
     handle: Option<JoinHandle<()>>,
@@ -124,6 +186,7 @@ impl DecodeWorker {
                 high: VecDeque::new(),
                 low: VecDeque::new(),
                 out: VecDeque::new(),
+                in_flight: 0,
                 shutdown: false,
             }),
             Condvar::new(),
@@ -137,8 +200,21 @@ impl DecodeWorker {
         Self { state, handle }
     }
 
-    /// Submits a decode or thumbnail request.
+    /// Submits a decode, thumbnail, or file-action request.
+    ///
+    /// If the background thread failed to spawn, executes synchronously so callers
+    /// never hang waiting for an unreachable worker.
     pub fn submit(&self, req: DecodeRequest) {
+        if self.handle.is_none() {
+            let ev = execute_request(req);
+            let (lock, _) = &*self.state;
+            let mut q = match lock.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            q.out.push_back(ev);
+            return;
+        }
         let (lock, cv) = &*self.state;
         let mut q = match lock.lock() {
             Ok(g) => g,
@@ -148,19 +224,33 @@ impl DecodeWorker {
             return;
         }
         match &req {
-            DecodeRequest::Full { priority: true, .. } => q.high.push_back(req),
+            DecodeRequest::Full { priority: true, .. }
+            | DecodeRequest::SaveAs { .. }
+            | DecodeRequest::Trash { .. }
+            | DecodeRequest::SetWallpaper { .. } => q.high.push_back(req),
             _ => q.low.push_back(req),
         }
         cv.notify_one();
     }
 
-    /// Clears queued low-priority requests (e.g., on rapid folder navigation).
+    /// Clears queued low-priority decode/thumbnail requests (e.g., on folder navigation).
     pub fn clear_low_priority(&self) {
         let (lock, _) = &*self.state;
         let mut q = match lock.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        q.low.clear();
+    }
+
+    /// Clears stale queued high-priority `Full` decodes while preserving file mutations.
+    pub fn clear_stale_decodes(&self) {
+        let (lock, _) = &*self.state;
+        let mut q = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        q.high.retain(DecodeRequest::is_mutation);
         q.low.clear();
     }
 
@@ -174,14 +264,14 @@ impl DecodeWorker {
         q.out.drain(..).collect()
     }
 
-    /// True if any work is still queued in the worker.
+    /// True if any work is queued or actively executing in the worker.
     pub fn has_pending(&self) -> bool {
         let (lock, _) = &*self.state;
         let q = match lock.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        !q.high.is_empty() || !q.low.is_empty()
+        q.in_flight > 0 || !q.high.is_empty() || !q.low.is_empty()
     }
 }
 
@@ -194,7 +284,8 @@ impl Drop for DecodeWorker {
                 Err(p) => p.into_inner(),
             };
             q.shutdown = true;
-            q.high.clear();
+            // Drop read-only decodes/thumbnails, but let queued mutations finish cleanly.
+            q.high.retain(DecodeRequest::is_mutation);
             q.low.clear();
             cv.notify_all();
         }
@@ -213,13 +304,15 @@ fn worker_loop(state: Arc<(Mutex<SharedQueue>, Condvar)>, proxy: Option<Proxy>) 
                 Err(p) => p.into_inner(),
             };
             loop {
+                if let Some(r) = q.high.pop_front() {
+                    q.in_flight += 1;
+                    break r;
+                }
                 if q.shutdown {
                     return;
                 }
-                if let Some(r) = q.high.pop_front() {
-                    break r;
-                }
                 if let Some(r) = q.low.pop_front() {
+                    q.in_flight += 1;
                     break r;
                 }
                 q = match cv.wait(q) {
@@ -229,26 +322,7 @@ fn worker_loop(state: Arc<(Mutex<SharedQueue>, Condvar)>, proxy: Option<Proxy>) 
             }
         };
 
-        let ev = match req {
-            DecodeRequest::Full {
-                generation, path, ..
-            } => match decode_media_file(&path) {
-                Ok(media) => DecodeEvent::Loaded { generation, media },
-                Err(error) => DecodeEvent::Failed {
-                    generation,
-                    path,
-                    error,
-                },
-            },
-            DecodeRequest::Thumbnail { generation, path } => {
-                let image = decode_thumbnail_file(&path);
-                DecodeEvent::Thumbnail {
-                    generation,
-                    path,
-                    image,
-                }
-            }
-        };
+        let event = execute_request(req);
 
         {
             let (lock, _) = &*state;
@@ -256,10 +330,8 @@ fn worker_loop(state: Arc<(Mutex<SharedQueue>, Condvar)>, proxy: Option<Proxy>) 
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            if q.shutdown {
-                return;
-            }
-            q.out.push_back(ev);
+            q.in_flight = q.in_flight.saturating_sub(1);
+            q.out.push_back(event);
         }
         if let Some(ref p) = proxy {
             p.wake();
@@ -267,14 +339,65 @@ fn worker_loop(state: Arc<(Mutex<SharedQueue>, Condvar)>, proxy: Option<Proxy>) 
     }
 }
 
-/// Decodes a still image or animated GIF from disk with safe memory limits.
-pub fn decode_media_file(path: &str) -> Result<DecodedMedia, String> {
+fn execute_request(req: DecodeRequest) -> DecodeEvent {
+    match req {
+        DecodeRequest::Full {
+            generation, path, ..
+        } => match decode_full_file(&path) {
+            Ok(media) => DecodeEvent::Loaded { generation, media },
+            Err(error) => DecodeEvent::Failed {
+                generation,
+                path,
+                error,
+            },
+        },
+        DecodeRequest::Thumbnail { generation, path } => {
+            let image = decode_thumbnail_file(&path);
+            DecodeEvent::Thumbnail {
+                generation,
+                path,
+                image,
+            }
+        }
+        DecodeRequest::SaveAs {
+            image,
+            orient,
+            dst_path,
+            format,
+            jpeg_quality,
+        } => {
+            let result = save_image_as(&image, orient, &dst_path, format, jpeg_quality);
+            DecodeEvent::Saved {
+                dst_path,
+                format,
+                result,
+            }
+        }
+        DecodeRequest::Trash { path, home_dir } => {
+            let result = move_to_trash(&path, &home_dir);
+            DecodeEvent::Trashed {
+                source_path: path,
+                result,
+            }
+        }
+        DecodeRequest::SetWallpaper { path, home_dir } => {
+            let result = set_as_wallpaper(&path, &home_dir);
+            DecodeEvent::WallpaperSet {
+                source_path: path,
+                result,
+            }
+        }
+    }
+}
+
+/// Decodes a still image or animated GIF with bounded memory limits.
+pub fn decode_full_file(path: &str) -> Result<DecodedMedia, String> {
     let bytes = read_bounded_file(path, MAX_IMAGE_FILE_BYTES)?;
     let file_bytes = bytes.len() as u64;
     let limits = Limits {
         max_width: MAX_IMAGE_DIM,
         max_height: MAX_IMAGE_DIM,
-        max_pixels: u64::from(MAX_IMAGE_DIM) * u64::from(MAX_IMAGE_DIM),
+        max_pixels: 64 * 1024 * 1024,
         max_frames: 256,
         max_memory: 256 * 1024 * 1024,
     };
@@ -283,39 +406,39 @@ pub fn decode_media_file(path: &str) -> Result<DecodedMedia, String> {
         .ok_or_else(|| describe_decode_error(&fe_image::Error::UnknownFormat))?;
 
     if format == Format::Gif {
-        match fe_image::decode_animation(&bytes, &limits) {
-            Ok(anim) if !anim.frames.is_empty() => {
-                let opaque = anim.frames[0].image.is_opaque();
-                return Ok(DecodedMedia {
-                    path: String::from(path),
-                    format,
-                    file_bytes,
-                    frames: anim.frames,
-                    truncated: false,
-                    opaque,
-                });
-            }
-            Ok(_) => {
-                return Err(String::from(
-                    "This GIF file contains no readable animation frames.",
-                ));
-            }
-            Err(_) => {
-                // Fall back to single-frame decode to surface partial/truncated GIFs cleanly.
-            }
+        let anim =
+            fe_image::decode_animation(&bytes, &limits).map_err(|e| describe_decode_error(&e))?;
+        if anim.frames.is_empty() {
+            return Err(describe_decode_error(&fe_image::Error::Damaged(
+                "GIF contains no image frames",
+            )));
         }
+        let opaque = anim.frames[0]
+            .image
+            .pixels
+            .iter()
+            .all(|&px| (px >> 24) == 0xFF);
+        return Ok(DecodedMedia {
+            path: String::from(path),
+            format,
+            file_bytes,
+            frames: anim.frames,
+            truncated: anim.truncated,
+            opaque,
+        });
     }
 
     let decoded = fe_image::decode(&bytes, &limits).map_err(|e| describe_decode_error(&e))?;
-    let opaque = decoded.image.is_opaque();
+    let opaque = decoded.image.pixels.iter().all(|&px| (px >> 24) == 0xFF);
+    let frame = Frame {
+        image: decoded.image,
+        delay_ms: 0,
+    };
     Ok(DecodedMedia {
         path: String::from(path),
         format: decoded.format,
         file_bytes,
-        frames: vec![Frame {
-            image: decoded.image,
-            delay_ms: 0,
-        }],
+        frames: vec![frame],
         truncated: decoded.truncated,
         opaque,
     })
@@ -326,9 +449,9 @@ fn decode_thumbnail_file(path: &str) -> Option<Image> {
     let limits = Limits {
         max_width: MAX_IMAGE_DIM,
         max_height: MAX_IMAGE_DIM,
-        max_pixels: u64::from(MAX_IMAGE_DIM) * u64::from(MAX_IMAGE_DIM),
+        max_pixels: 64 * 1024 * 1024,
         max_frames: 1,
-        max_memory: 64 * 1024 * 1024,
+        max_memory: 128 * 1024 * 1024,
     };
     let decoded = fe_image::decode(&bytes, &limits).ok()?;
     Some(make_thumbnail(&decoded.image, THUMB_W, THUMB_H))

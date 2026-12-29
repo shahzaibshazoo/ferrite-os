@@ -371,6 +371,8 @@ pub struct ActiveSelection {
     pub rect: RectI,
     /// Floating pixels (premultiplied `0xAARRGGBB`) once lifted or pasted; `None` for marquee-only.
     pub floating: Option<Vec<u32>>,
+    /// Deferred original canvas hole `(rect, fill_premul)` cleared atomically on commit.
+    pub source_hole: Option<(RectI, u32)>,
 }
 
 /// Snapshot of a single undoable/redoable edit.
@@ -487,9 +489,10 @@ impl History {
 /// Pending patch transaction for live multi-segment brush strokes.
 #[derive(Clone, Debug)]
 struct StrokePatch {
-    /// Full snapshot of the canvas before stroke start, discarded when stroke finishes and
-    /// trimmed down to the exact dirty bounding box!
-    /// To avoid copying huge canvases on every click, we store tile-backed snapshots (64x64 tiles).
+    /// Dimensions this patch was created for (guards against out-of-bounds indexing if resized).
+    width: u32,
+    height: u32,
+    /// Tile-backed snapshots (64x64 tiles), trimmed to exact dirty bounding box on commit.
     tiles_x: usize,
     tiles: Vec<Option<Vec<u32>>>,
     touched: RectI,
@@ -502,6 +505,8 @@ impl StrokePatch {
         let tx = (width as usize).div_ceil(TILE_SIZE).max(1);
         let ty = (height as usize).div_ceil(TILE_SIZE).max(1);
         Self {
+            width,
+            height,
             tiles_x: tx,
             tiles: vec![None; tx * ty],
             touched: RectI::default(),
@@ -509,6 +514,9 @@ impl StrokePatch {
     }
 
     fn snapshot_before_rect(&mut self, canvas: &PaintCanvas, rect: RectI) {
+        if canvas.width != self.width || canvas.height != self.height {
+            return;
+        }
         let r = rect.clamp_to(canvas.width, canvas.height);
         if r.is_empty() {
             return;
@@ -521,6 +529,9 @@ impl StrokePatch {
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
                 let idx = ty * self.tiles_x + tx;
+                if idx >= self.tiles.len() {
+                    continue;
+                }
                 if self.tiles[idx].is_none() {
                     let bx = (tx * TILE_SIZE) as i32;
                     let by = (ty * TILE_SIZE) as i32;
@@ -538,6 +549,9 @@ impl StrokePatch {
     }
 
     fn into_history_entry(self, canvas: &PaintCanvas) -> Option<HistoryEntry> {
+        if canvas.width != self.width || canvas.height != self.height {
+            return None;
+        }
         let r = self.touched.clamp_to(canvas.width, canvas.height);
         if r.is_empty() {
             return None;
@@ -905,7 +919,11 @@ impl PaintCanvas {
             let dy = y1 - y0;
             let dist = sqrt_f32(dx * dx + dy * dy);
             let step = (radius * 0.3).max(0.75);
-            let steps = ((dist / step) as i32).max(1);
+            let steps = if dist < 1e-4 {
+                0
+            } else {
+                ((dist / step) as i32).max(1)
+            };
             for i in 0..=steps {
                 let t = if steps == 0 {
                     0.0
@@ -942,7 +960,11 @@ impl PaintCanvas {
             let dy = y1 - y0;
             let dist = sqrt_f32(dx * dx + dy * dy);
             let step = (radius * 0.3).max(0.75);
-            let steps = ((dist / step) as i32).max(1);
+            let steps = if dist < 1e-4 {
+                0
+            } else {
+                ((dist / step) as i32).max(1)
+            };
             for i in 0..=steps {
                 let t = if steps == 0 {
                     0.0
@@ -1457,54 +1479,74 @@ impl PaintCanvas {
         let premul = straight_to_premul(straight_argb);
         let style = TextStyle::new(size_px.clamp(10, 96) as f32).color(premul);
         let laid = layout_text(fonts, text, style, &LayoutOptions::default());
-        let w = (laid.width() as i32).max(1) + 8;
-        let h = laid.height().max(size_px as i32) + 8;
-        let bbox = RectI::new(x - 2, y - 2, w + 4, h + 4);
 
-        self.edit_region(bbox, |c| {
-            struct CanvasMask<'a> {
-                canvas: &'a mut PaintCanvas,
-            }
-            impl MaskTarget for CanvasMask<'_> {
-                fn mask(
-                    &mut self,
-                    mx: i32,
-                    my: i32,
-                    mw: u32,
-                    mh: u32,
-                    stride: usize,
-                    coverage: &[u8],
-                    color: u32,
-                ) {
-                    let cw = self.canvas.width as i32;
-                    let ch = self.canvas.height as i32;
-                    for row in 0..(mh as i32) {
-                        let py = my + row;
-                        if py < 0 || py >= ch {
+        let started_here = self.active_stroke.is_none();
+        if started_here {
+            self.begin_stroke();
+        }
+        struct CanvasMask<'a> {
+            canvas: &'a mut PaintCanvas,
+            touched: RectI,
+        }
+        impl MaskTarget for CanvasMask<'_> {
+            fn mask(
+                &mut self,
+                mx: i32,
+                my: i32,
+                mw: u32,
+                mh: u32,
+                stride: usize,
+                coverage: &[u8],
+                color: u32,
+            ) {
+                let glyph_rect = RectI::new(mx, my, mw as i32, mh as i32)
+                    .clamp_to(self.canvas.width, self.canvas.height);
+                if glyph_rect.is_empty() {
+                    return;
+                }
+                self.canvas.snapshot_before(glyph_rect);
+                self.touched = self.touched.union(glyph_rect);
+                let cw = self.canvas.width as i32;
+                let ch = self.canvas.height as i32;
+                for row in 0..(mh as i32) {
+                    let py = my + row;
+                    if py < 0 || py >= ch {
+                        continue;
+                    }
+                    let dst_row = (py as usize) * (self.canvas.width as usize);
+                    let src_row = (row as usize) * stride;
+                    for col in 0..(mw as i32) {
+                        let px = mx + col;
+                        if px < 0 || px >= cw {
                             continue;
                         }
-                        let dst_row = (py as usize) * (self.canvas.width as usize);
-                        let src_row = (row as usize) * stride;
-                        for col in 0..(mw as i32) {
-                            let px = mx + col;
-                            if px < 0 || px >= cw {
-                                continue;
-                            }
-                            let cov = coverage[src_row + col as usize];
-                            if cov == 0 {
-                                continue;
-                            }
-                            let idx = dst_row + px as usize;
-                            let scaled = scale_premul_coverage(color, cov);
-                            self.canvas.pixels[idx] =
-                                blend_over_premul(self.canvas.pixels[idx], scaled);
+                        let cov = coverage[src_row + col as usize];
+                        if cov == 0 {
+                            continue;
                         }
+                        let idx = dst_row + px as usize;
+                        let scaled = scale_premul_coverage(color, cov);
+                        self.canvas.pixels[idx] =
+                            blend_over_premul(self.canvas.pixels[idx], scaled);
                     }
                 }
             }
-            let mut target = CanvasMask { canvas: c };
+        }
+        let touched = {
+            let mut target = CanvasMask {
+                canvas: self,
+                touched: RectI::default(),
+            };
             laid.draw(fonts, cache, x as f32, y, &mut target);
-        })
+            target.touched
+        };
+        if !touched.is_empty() {
+            self.mark_dirty(touched);
+        }
+        if started_here {
+            self.end_stroke();
+        }
+        touched
     }
 
     /// Copies pixels from `rect` into a [`SelectionClipboard`].
@@ -1535,10 +1577,34 @@ impl PaintCanvas {
 
     /// Stamps floating selection pixels onto the canvas at `dest_rect` (source-over blended).
     pub fn stamp_floating(&mut self, dest: RectI, pixels: &[u32]) -> RectI {
+        self.apply_selection_commit(None, dest, pixels)
+    }
+
+    /// Atomically clears an optional lifted source hole and stamps floating selection pixels at
+    /// `dest` inside a single undoable history patch.
+    pub fn apply_selection_commit(
+        &mut self,
+        source_hole: Option<(RectI, u32)>,
+        dest: RectI,
+        pixels: &[u32],
+    ) -> RectI {
         if dest.is_empty() || pixels.len() != (dest.w as usize) * (dest.h as usize) {
             return RectI::default();
         }
-        self.edit_region(dest, |c| {
+        let region = match source_hole {
+            Some((hole, _)) => hole.union(dest),
+            None => dest,
+        };
+        self.edit_region(region, |c| {
+            if let Some((hole, fill_premul)) = source_hole {
+                let hcl = hole.clamp_to(c.width, c.height);
+                for py in hcl.y..hcl.bottom() {
+                    let row = (py as usize) * (c.width as usize);
+                    for px in hcl.x..hcl.right() {
+                        c.pixels[row + px as usize] = fill_premul;
+                    }
+                }
+            }
             let cl = dest.clamp_to(c.width, c.height);
             for py in cl.y..cl.bottom() {
                 let sy = (py - dest.y) as usize;
@@ -1558,6 +1624,9 @@ impl PaintCanvas {
 
     /// Replaces the entire canvas with a new width, height, and pixel buffer, recording undo.
     fn apply_whole_transform(&mut self, new_w: u32, new_h: u32, new_px: Vec<u32>) {
+        // Close any active interactive stroke cleanly before changing canvas dimensions.
+        self.end_stroke();
+        self.active_stroke = None;
         let old_w = self.width;
         let old_h = self.height;
         let old_px = core::mem::replace(&mut self.pixels, new_px);
@@ -1776,6 +1845,8 @@ impl PaintCanvas {
 
     /// Undoes the most recent edit, returning true if an entry was undone.
     pub fn undo(&mut self) -> bool {
+        self.end_stroke();
+        self.active_stroke = None;
         let Some(entry) = self.history.undo.pop_back() else {
             return false;
         };
@@ -1801,6 +1872,8 @@ impl PaintCanvas {
 
     /// Redoes the most recently undone edit, returning true if an entry was redone.
     pub fn redo(&mut self) -> bool {
+        self.end_stroke();
+        self.active_stroke = None;
         let Some(entry) = self.history.redo.pop() else {
             return false;
         };
@@ -1843,6 +1916,9 @@ pub struct ViewportCache {
     last_grid: bool,
     last_dark: bool,
     last_canvas_gen: u64,
+    last_has_floating_pixels: bool,
+    last_floating_rect: Option<RectI>,
+    last_floating_hole: Option<(RectI, u32)>,
     /// Number of viewport pixels updated on the most recent sync (proves partial work!).
     pub last_updated_pixels: usize,
 }
@@ -1872,6 +1948,9 @@ impl ViewportCache {
             last_grid: false,
             last_dark: false,
             last_canvas_gen: 0,
+            last_has_floating_pixels: false,
+            last_floating_rect: None,
+            last_floating_hole: None,
             last_updated_pixels: 0,
         }
     }
@@ -1902,6 +1981,13 @@ impl ViewportCache {
         let grid_active = show_grid && zoom >= 4.0;
         let dirty = canvas.take_dirty();
 
+        let has_floating_pixels = floating.is_some_and(|s| s.floating.is_some());
+        let cur_float_rect = floating.filter(|s| s.floating.is_some()).map(|s| s.rect);
+        let cur_float_hole = floating.and_then(|s| s.source_hole);
+        let floating_changed = has_floating_pixels != self.last_has_floating_pixels
+            || cur_float_rect != self.last_floating_rect
+            || cur_float_hole != self.last_floating_hole;
+
         let params_changed = force_full
             || self.last_w != dw
             || self.last_h != dh
@@ -1912,7 +1998,7 @@ impl ViewportCache {
             || self.last_origin_y_bits != src_origin_y.to_bits()
             || self.last_grid != grid_active
             || self.last_dark != dark_theme
-            || floating.is_some();
+            || floating_changed;
 
         if self.image.width != dw || self.image.height != dh {
             self.image = Image {
@@ -1950,6 +2036,9 @@ impl ViewportCache {
         self.last_grid = grid_active;
         self.last_dark = dark_theme;
         self.last_canvas_gen = canvas.generation();
+        self.last_has_floating_pixels = has_floating_pixels;
+        self.last_floating_rect = cur_float_rect;
+        self.last_floating_hole = cur_float_hole;
 
         if update_rect.is_empty() {
             self.last_updated_pixels = 0;
@@ -1968,6 +2057,7 @@ impl ViewportCache {
         };
         let inv_zoom = 1.0 / zoom.max(0.05);
         let float_ref = floating.and_then(|s| s.floating.as_deref().map(|f| (s.rect, f)));
+        let hole_ref = floating.and_then(|s| s.source_hole);
 
         for vy in update_rect.y..update_rect.bottom() {
             let cy_f = src_origin_y + (vy as f32 + 0.5) * inv_zoom;
@@ -1989,6 +2079,11 @@ impl ViewportCache {
                 };
 
                 let mut src_px = px_buf[src_row + cx as usize];
+                if let Some((hrect, hfill)) = hole_ref
+                    && hrect.contains(cx, cy)
+                {
+                    src_px = hfill;
+                }
                 if let Some((frect, fpx)) = float_ref
                     && frect.contains(cx, cy)
                 {

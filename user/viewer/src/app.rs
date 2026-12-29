@@ -22,8 +22,8 @@ use fe_ulib::path;
 use crate::config::ViewerConfig;
 use crate::ops::{
     MAX_ZOOM, MIN_ZOOM, Orientation, THUMB_H, THUMB_W, ZoomMode, basename, clamp_pan,
-    compute_fit_zoom, format_bytes, list_folder_images, move_to_trash, parent_dir,
-    render_viewport_tile, save_image_as, set_as_wallpaper, zoom_at_pointer,
+    cmp_natural_ci, compute_fit_zoom, format_bytes, list_folder_images, parent_dir,
+    render_viewport_tile, resolve_absolute_path, zoom_at_pointer,
 };
 use crate::worker::{DecodeEvent, DecodeRequest, DecodeWorker, DecodedMedia};
 
@@ -142,6 +142,7 @@ pub struct ViewerApp {
 
     /// Last observed window size to persist changes cleanly.
     last_win_size: (u32, u32),
+    config_dirty_ms: Option<u32>,
     /// Monotonic clock snapshot from previous frame for animation/slideshow delta.
     last_frame_ms: Option<u64>,
 }
@@ -167,6 +168,7 @@ impl ViewerApp {
         let open_path_input = home_dir.clone();
         let mut app = Self {
             last_win_size: (config.window_width, config.window_height),
+            config_dirty_ms: None,
             config,
             config_path,
             home_dir,
@@ -228,15 +230,17 @@ impl ViewerApp {
         if trimmed.is_empty() {
             return;
         }
+        let resolved = resolve_absolute_path(trimmed);
         self.generation = self.generation.wrapping_add(1);
-        self.worker.clear_low_priority();
+        self.worker.clear_stale_decodes();
+        self.thumbs_in_flight.clear();
 
-        let is_dir = fe_ulib::fs::metadata(trimmed)
+        let is_dir = fe_ulib::fs::metadata(&resolved)
             .map(|m| m.is_dir())
             .unwrap_or(false);
 
         if is_dir {
-            self.folder_paths = list_folder_images(trimmed);
+            self.folder_paths = list_folder_images(&resolved);
             if let Some(first) = self.folder_paths.first().cloned() {
                 self.select_index(0, &first);
             } else {
@@ -249,20 +253,24 @@ impl ViewerApp {
             return;
         }
 
-        let dir = parent_dir(trimmed);
+        let dir = parent_dir(&resolved);
         let dir_to_scan = if dir.is_empty() { "." } else { dir };
         let mut siblings = list_folder_images(dir_to_scan);
-        if !siblings.iter().any(|p| p == trimmed) {
-            siblings.push(String::from(trimmed));
-            siblings.sort();
+        if !siblings.iter().any(|p| p == &resolved) {
+            siblings.push(resolved.clone());
+            siblings
+                .sort_by(|a, b| cmp_natural_ci(basename(a), basename(b)).then_with(|| a.cmp(b)));
         }
-        let idx = siblings.iter().position(|p| p == trimmed).unwrap_or(0);
+        let idx = siblings.iter().position(|p| p == &resolved).unwrap_or(0);
         self.folder_paths = siblings;
         let path_owned = self.folder_paths[idx].clone();
         self.select_index(idx, &path_owned);
     }
 
     fn select_index(&mut self, idx: usize, target_path: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        self.worker.clear_stale_decodes();
+        self.thumbs_in_flight.clear();
         self.current_idx = Some(idx);
         self.active_path = Some(String::from(target_path));
         self.orient = Orientation::identity();
@@ -471,92 +479,79 @@ impl ViewerApp {
         self.vp_cache = None;
     }
 
-    /// Sets the active image as the desktop wallpaper in `~/.config/appearance.conf`.
-    pub fn apply_as_wallpaper(&mut self) -> Result<String, String> {
-        let Some(ref p) = self.active_path else {
+    /// Queues updating the desktop wallpaper in `~/.config/appearance.conf` on the worker thread.
+    pub fn apply_as_wallpaper(&mut self) -> Result<(), String> {
+        if self.active_media.is_none() {
+            let e = String::from("No decoded image is currently open.");
+            self.set_toast(e.clone(), true);
+            return Err(e);
+        }
+        let Some(path) = self.active_path.clone() else {
             let e = String::from("No image is currently open.");
             self.set_toast(e.clone(), true);
             return Err(e);
         };
-        match set_as_wallpaper(p, &self.home_dir) {
-            Ok(conf) => {
-                self.set_toast(
-                    format!("Set '{}' as desktop wallpaper.", basename(p)),
-                    false,
-                );
-                Ok(conf)
-            }
-            Err(err) => {
-                self.set_toast(err.clone(), true);
-                Err(err)
-            }
-        }
+        self.set_toast(
+            format!("Setting '{}' as wallpaper...", basename(&path)),
+            false,
+        );
+        self.worker.submit(DecodeRequest::SetWallpaper {
+            path,
+            home_dir: self.home_dir.clone(),
+        });
+        Ok(())
     }
 
-    /// Moves the active image to FreeDesktop Trash and advances to the next sibling image.
-    pub fn trash_active(&mut self) -> Result<String, String> {
+    /// Queues moving the active image to FreeDesktop Trash on the worker thread.
+    pub fn trash_active(&mut self) -> Result<(), String> {
         let Some(target) = self.active_path.clone() else {
             let e = String::from("No image is currently open.");
             self.set_toast(e.clone(), true);
             return Err(e);
         };
-        match move_to_trash(&target, &self.home_dir) {
-            Ok(dst) => {
-                self.media_cache.retain(|m| m.path != target);
-                self.thumbs.remove(&target);
-                self.folder_paths.retain(|p| p != &target);
-                self.set_toast(format!("Moved '{}' to Trash.", basename(&target)), false);
-                if self.folder_paths.is_empty() {
-                    self.current_idx = None;
-                    self.active_path = None;
-                    self.active_media = None;
-                    self.loading = false;
-                    self.load_error = None;
-                    self.vp_cache = None;
-                } else {
-                    let next_idx = self
-                        .current_idx
-                        .unwrap_or(0)
-                        .min(self.folder_paths.len() - 1);
-                    let next_path = self.folder_paths[next_idx].clone();
-                    self.select_index(next_idx, &next_path);
-                }
-                Ok(dst)
-            }
-            Err(err) => {
-                self.set_toast(err.clone(), true);
-                Err(err)
-            }
-        }
+        self.set_toast(format!("Moving '{}' to Trash...", basename(&target)), false);
+        self.worker.submit(DecodeRequest::Trash {
+            path: target,
+            home_dir: self.home_dir.clone(),
+        });
+        Ok(())
     }
 
-    /// Saves the active image (with current rotation/flip applied) to `dst_path` in `format`.
+    /// Queues encoding and saving the active image on the worker thread.
     pub fn save_active_as(&mut self, dst_path: &str, format: Format) -> Result<(), String> {
+        self.save_active_as_with_quality(dst_path, format, self.config.jpeg_quality)
+    }
+
+    /// Queues encoding and saving the active image with explicit `jpeg_quality` on the worker thread.
+    pub fn save_active_as_with_quality(
+        &mut self,
+        dst_path: &str,
+        format: Format,
+        jpeg_quality: u8,
+    ) -> Result<(), String> {
+        let trimmed = dst_path.trim();
+        if trimmed.is_empty() {
+            let e = String::from("Please enter a destination file path.");
+            self.set_toast(e.clone(), true);
+            return Err(e);
+        }
         let Some(ref media) = self.active_media else {
             let e = String::from("No decoded image to save.");
             self.set_toast(e.clone(), true);
             return Err(e);
         };
-        let frame_img = &media.frames[self.anim_frame.min(media.frames.len() - 1)].image;
-        match save_image_as(
-            frame_img,
-            self.orient,
-            dst_path,
+        let frame_img = media.frames[self.anim_frame.min(media.frames.len() - 1)]
+            .image
+            .clone();
+        self.set_toast(format!("Saving '{}'...", basename(trimmed)), false);
+        self.worker.submit(DecodeRequest::SaveAs {
+            image: frame_img,
+            orient: self.orient,
+            dst_path: String::from(trimmed),
             format,
-            self.config.jpeg_quality,
-        ) {
-            Ok(()) => {
-                self.set_toast(
-                    format!("Saved '{}' ({}).", basename(dst_path), format.name()),
-                    false,
-                );
-                Ok(())
-            }
-            Err(err) => {
-                self.set_toast(err.clone(), true);
-                Err(err)
-            }
-        }
+            jpeg_quality,
+        });
+        Ok(())
     }
 
     /// Opens the Save As dialog pre-populated for the active image.
@@ -634,6 +629,61 @@ impl ViewerApp {
                     }
                     self.thumbs.insert(path, image);
                 }
+                DecodeEvent::Saved {
+                    dst_path,
+                    format,
+                    result,
+                } => match result {
+                    Ok(()) => self.set_toast(
+                        format!("Saved '{}' ({}).", basename(&dst_path), format.name()),
+                        false,
+                    ),
+                    Err(err) => self.set_toast(err, true),
+                },
+                DecodeEvent::Trashed {
+                    source_path,
+                    result,
+                } => match result {
+                    Ok(_) => {
+                        let was_active = self.active_path.as_deref() == Some(source_path.as_str());
+                        self.media_cache.retain(|m| m.path != source_path);
+                        self.thumbs.remove(&source_path);
+                        self.thumbs_in_flight.remove(&source_path);
+                        self.folder_paths.retain(|p| p != &source_path);
+                        self.set_toast(
+                            format!("Moved '{}' to Trash.", basename(&source_path)),
+                            false,
+                        );
+                        if was_active {
+                            if self.folder_paths.is_empty() {
+                                self.current_idx = None;
+                                self.active_path = None;
+                                self.active_media = None;
+                                self.loading = false;
+                                self.load_error = None;
+                                self.vp_cache = None;
+                            } else {
+                                let next_idx = self
+                                    .current_idx
+                                    .unwrap_or(0)
+                                    .min(self.folder_paths.len() - 1);
+                                let next_path = self.folder_paths[next_idx].clone();
+                                self.select_index(next_idx, &next_path);
+                            }
+                        }
+                    }
+                    Err(err) => self.set_toast(err, true),
+                },
+                DecodeEvent::WallpaperSet {
+                    source_path,
+                    result,
+                } => match result {
+                    Ok(_) => self.set_toast(
+                        format!("Set '{}' as desktop wallpaper.", basename(&source_path)),
+                        false,
+                    ),
+                    Err(err) => self.set_toast(err, true),
+                },
             }
         }
     }
@@ -1029,7 +1079,7 @@ impl ViewerApp {
             "vw_fit",
             "Fit",
             RectF::new(x, by, 38.0, btn_h),
-            self.zoom_mode == ZoomMode::Fit,
+            has_img && self.zoom_mode == ZoomMode::Fit,
             has_img,
         ) {
             self.set_fit();
@@ -1136,7 +1186,7 @@ impl ViewerApp {
             "Wallpaper",
             RectF::new(rx, by, 76.0, btn_h),
             false,
-            self.active_path.is_some(),
+            has_img,
         ) {
             let _ = self.apply_as_wallpaper();
         }
@@ -1276,7 +1326,7 @@ impl ViewerApp {
                 }
                 let scroll_y = ptr.scroll_delta.y;
                 if scroll_y.abs() > 0.01 {
-                    let factor = if scroll_y < 0.0 { 1.15 } else { 1.0 / 1.15 };
+                    let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
                     let pos = ptr.pos.unwrap_or_else(|| rect.center());
                     self.zoom_by_at(factor, pos.x, pos.y);
                 }
@@ -1385,8 +1435,8 @@ impl ViewerApp {
         };
 
         // Composite or reuse cached viewport tile.
-        let vp_w = (rect.w as u32).clamp(1, 2048);
-        let vp_h = (rect.h as u32).clamp(1, 2048);
+        let vp_w = (rect.w as u32).clamp(1, 4096);
+        let vp_h = (rect.h as u32).clamp(1, 4096);
         let dark = ui.theme().id.is_dark();
         let frame_idx = self.anim_frame.min(media.frames.len() - 1);
         let key = ViewportCacheKey {
@@ -1758,8 +1808,22 @@ impl ViewerApp {
                     });
                 });
                 if confirm {
-                    self.dialog = ActiveDialog::None;
-                    let _ = self.save_active_as(&path_input, format);
+                    let trimmed = path_input.trim();
+                    if trimmed.is_empty() {
+                        self.set_toast(String::from("Please enter a destination file path."), true);
+                        self.dialog = ActiveDialog::SaveAs {
+                            path_input,
+                            format,
+                            jpeg_quality,
+                        };
+                    } else {
+                        let effective_fmt = Format::from_file_name(trimmed)
+                            .filter(|f| f.can_encode())
+                            .unwrap_or(format);
+                        self.dialog = ActiveDialog::None;
+                        let _ =
+                            self.save_active_as_with_quality(trimmed, effective_fmt, jpeg_quality);
+                    }
                 } else if cancel {
                     self.dialog = ActiveDialog::None;
                 } else {
@@ -1817,7 +1881,17 @@ impl App for ViewerApp {
             self.last_win_size = cur_win;
             self.config.window_width = cur_win.0;
             self.config.window_height = cur_win.1;
-            self.persist_config();
+            self.config_dirty_ms = Some(400);
+        }
+        if let Some(rem) = self.config_dirty_ms {
+            let dt_ms = ui.input().dt.as_millis().min(200) as u32;
+            if dt_ms >= rem {
+                self.config_dirty_ms = None;
+                self.persist_config();
+            } else {
+                self.config_dirty_ms = Some(rem - dt_ms);
+                ui.request_repaint_after(Duration::from_millis(100));
+            }
         }
 
         self.handle_shortcuts(ui);
@@ -1909,4 +1983,12 @@ fn wrap_words(text: &str, max_cols: usize) -> Vec<String> {
         lines.push(cur);
     }
     lines
+}
+
+impl Drop for ViewerApp {
+    fn drop(&mut self) {
+        if self.config_dirty_ms.take().is_some() {
+            self.persist_config();
+        }
+    }
 }

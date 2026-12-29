@@ -5,27 +5,41 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use fe_image::{Format, Image, JpegOptions, Limits, PngCompression, Subsampling};
 use fe_ui::Proxy;
 use fe_ulib::fs;
-use fe_ulib::io::Write;
+use fe_ulib::io::{Read, Write};
 use fe_ulib::sync::{Condvar, Mutex};
 use fe_ulib::thread::{self, JoinHandle};
 
 /// Maximum encoded file size accepted when opening an image (64 MiB).
 pub const MAX_OPEN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
+static TMP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Follow-up UI action to perform once a save completes for the current document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveFollowUp {
+    None,
+    NewDoc,
+    OpenDialog,
+    CloseWindow,
+}
+
 /// Background I/O request submitted by the UI thread.
 pub enum IoTask {
     /// Reads and decodes an image file from disk.
-    Open { path: String },
+    Open { path: String, open_gen: u64 },
     /// Encodes and atomically saves an image to disk.
     Save {
         path: String,
         format: Format,
         jpeg_quality: u8,
         image: Image,
-        close_after: bool,
+        doc_gen: u64,
+        edit_gen: u64,
+        follow_up: SaveFollowUp,
     },
 }
 
@@ -40,12 +54,17 @@ pub struct OpenedImage {
 /// Background I/O result polled by the UI thread.
 pub enum IoOutcome {
     /// Result of an `IoTask::Open`.
-    Opened(Result<OpenedImage, String>),
+    Opened {
+        open_gen: u64,
+        result: Result<OpenedImage, String>,
+    },
     /// Result of an `IoTask::Save`.
     Saved {
         path: String,
         format: Format,
-        close_after: bool,
+        doc_gen: u64,
+        edit_gen: u64,
+        follow_up: SaveFollowUp,
         result: Result<(), String>,
     },
 }
@@ -61,6 +80,7 @@ struct SharedState {
 pub struct PaintWorker {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     handle: Option<JoinHandle<()>>,
+    proxy: Option<Proxy>,
 }
 
 impl PaintWorker {
@@ -76,15 +96,56 @@ impl PaintWorker {
             Condvar::new(),
         ));
         let worker_shared = Arc::clone(&shared);
+        let worker_proxy = proxy.clone();
         let handle = thread::Builder::new()
             .name(String::from("paint-io"))
-            .spawn(move || worker_loop(worker_shared, proxy))
+            .stack_size(256 * 1024)
+            .spawn(move || worker_loop(worker_shared, worker_proxy))
             .ok();
-        Self { shared, handle }
+        Self {
+            shared,
+            handle,
+            proxy,
+        }
     }
 
-    /// Enqueues an I/O task.
+    /// Enqueues an I/O task. If the worker thread failed to spawn, reports an immediate error outcome.
     pub fn submit(&self, task: IoTask) {
+        if self.handle.is_none() {
+            let err = String::from("Background file worker could not be started.");
+            let outcome = match task {
+                IoTask::Open { open_gen, .. } => IoOutcome::Opened {
+                    open_gen,
+                    result: Err(err),
+                },
+                IoTask::Save {
+                    path,
+                    format,
+                    doc_gen,
+                    edit_gen,
+                    follow_up,
+                    ..
+                } => IoOutcome::Saved {
+                    path,
+                    format,
+                    doc_gen,
+                    edit_gen,
+                    follow_up,
+                    result: Err(err),
+                },
+            };
+            let mut guard = match self.shared.0.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            guard.outcomes.push_back(outcome);
+            guard.busy = false;
+            drop(guard);
+            if let Some(p) = &self.proxy {
+                p.wake();
+            }
+            return;
+        }
         let mut guard = match self.shared.0.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -121,7 +182,9 @@ impl Drop for PaintWorker {
                 Err(p) => p.into_inner(),
             };
             guard.shutdown = true;
-            guard.tasks.clear();
+            // Drop pending Open tasks on shutdown, but keep queued Save tasks so closing
+            // immediately after saving never loses user work.
+            guard.tasks.retain(|t| matches!(t, IoTask::Save { .. }));
             self.shared.1.notify_all();
         }
         if let Some(h) = self.handle.take() {
@@ -138,12 +201,16 @@ fn worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, proxy: Option<Proxy>)
                 Err(p) => p.into_inner(),
             };
             loop {
-                if guard.shutdown {
-                    return;
-                }
                 if let Some(t) = guard.tasks.pop_front() {
+                    if guard.shutdown && !matches!(t, IoTask::Save { .. }) {
+                        continue;
+                    }
                     guard.busy = true;
                     break t;
+                }
+                if guard.shutdown {
+                    guard.busy = false;
+                    return;
                 }
                 guard.busy = false;
                 guard = match shared.1.wait(guard) {
@@ -154,19 +221,26 @@ fn worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, proxy: Option<Proxy>)
         };
 
         let outcome = match task {
-            IoTask::Open { path } => IoOutcome::Opened(open_image_blocking(&path)),
+            IoTask::Open { path, open_gen } => IoOutcome::Opened {
+                open_gen,
+                result: open_image_blocking(&path),
+            },
             IoTask::Save {
                 path,
                 format,
                 jpeg_quality,
                 image,
-                close_after,
+                doc_gen,
+                edit_gen,
+                follow_up,
             } => {
                 let res = save_image_atomic(&path, &image, format, jpeg_quality);
                 IoOutcome::Saved {
                     path,
                     format,
-                    close_after,
+                    doc_gen,
+                    edit_gen,
+                    follow_up,
                     result: res,
                 }
             }
@@ -188,22 +262,55 @@ fn worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, proxy: Option<Proxy>)
     }
 }
 
-/// Loads and decodes an image file synchronously (called on the worker thread).
-pub fn open_image_blocking(path: &str) -> Result<OpenedImage, String> {
-    let meta = fs::metadata(path).map_err(|_| format!("Could not find '{}'.", path))?;
+/// Reads up to `max_bytes` from a regular file, avoiding TOCTOU unbounded allocations and special files.
+pub fn read_bounded_regular_file(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let mut file = fs::File::open(path).map_err(|_| format!("Could not open '{}'.", path))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| format!("Could not inspect '{}'.", path))?;
     if meta.is_dir() {
         return Err(format!("'{}' is a folder, not an image file.", path));
     }
-    if meta.len() == 0 {
-        return Err(format!("'{}' is empty.", path));
+    if !meta.is_file() {
+        return Err(format!("'{}' is not a regular image file.", path));
     }
-    if meta.len() > MAX_OPEN_FILE_BYTES {
+    if meta.len() > max_bytes {
         return Err(format!(
-            "'{}' is too large to open (limit is 64 MiB).",
-            path
+            "'{}' is too large to open (limit is {} MiB).",
+            path,
+            max_bytes / (1024 * 1024)
         ));
     }
-    let raw = fs::read(path).map_err(|_| format!("Could not read '{}'.", path))?;
+    let cap = (meta.len() as usize)
+        .min(max_bytes as usize)
+        .min(16 * 1024 * 1024);
+    let mut out = Vec::with_capacity(cap);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if (out.len() as u64).saturating_add(n as u64) > max_bytes {
+                    return Err(format!(
+                        "'{}' is too large to open (limit is {} MiB).",
+                        path,
+                        max_bytes / (1024 * 1024)
+                    ));
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(_) => return Err(format!("Could not read '{}'.", path)),
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("'{}' is empty.", path));
+    }
+    Ok(out)
+}
+
+/// Loads and decodes an image file synchronously (called on the worker thread).
+pub fn open_image_blocking(path: &str) -> Result<OpenedImage, String> {
+    let raw = read_bounded_regular_file(path, MAX_OPEN_FILE_BYTES)?;
     let limits = Limits {
         max_width: crate::canvas::MAX_CANVAS_SIDE,
         max_height: crate::canvas::MAX_CANVAS_SIDE,
@@ -247,21 +354,35 @@ pub fn save_image_atomic(
         }
     };
 
-    if let Some((parent, _)) = path.rsplit_once('/')
-        && !parent.is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
+    let parent_dir = match path.rsplit_once('/') {
+        Some((p, _)) if !p.is_empty() => {
+            let _ = fs::create_dir_all(p);
+            p
+        }
+        Some(_) => "/",
+        None => ".",
+    };
 
     let pid = fe_ulib::process::id();
-    let tmp = format!("{path}.paint_tmp.{pid}");
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .open(&tmp)
-        .map_err(|_| format!("Could not create '{}'. Check folder permissions.", path))?;
+    let mut opened = None;
+    for _ in 0..64 {
+        let n = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!("{path}.paint_tmp.{pid}.{n}");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                opened = Some((candidate, f));
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    let (tmp, mut f) =
+        opened.ok_or_else(|| format!("Could not create '{}'. Check folder permissions.", path))?;
     if f.write_all(&encoded).is_err() || f.sync_all().is_err() {
         drop(f);
         let _ = fs::remove_file(&tmp);
@@ -271,7 +392,11 @@ pub fn save_image_atomic(
     fs::rename(&tmp, path).map_err(|_| {
         let _ = fs::remove_file(&tmp);
         format!("Could not replace '{}'.", path)
-    })
+    })?;
+    if let Ok(dir) = fs::File::open(parent_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// Resolves an export format from file extension, defaulting to PNG.

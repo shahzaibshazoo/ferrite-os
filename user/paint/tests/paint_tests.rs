@@ -447,6 +447,9 @@ fn ui_shortcuts_zoom_grid_and_screenshots() {
     ta.press_key(KEY_M, Modifiers::NONE);
     ta.step();
     assert_eq!(ta.app().tool(), Tool::Select);
+    // Re-create a selection after switching away from Pencil/Brush so Ctrl+C/Ctrl+V copy real pixels.
+    ta.app_mut().set_selection(RectI::new(450, 95, 60, 60));
+    ta.step();
     ta.press_key(
         KEY_C,
         Modifiers {
@@ -463,6 +466,11 @@ fn ui_shortcuts_zoom_grid_and_screenshots() {
         },
     );
     ta.step();
+    assert_eq!(
+        ta.app().selection_rect(),
+        Some(RectI::new(8, 8, 60, 60)),
+        "Ctrl+V should paste a floating selection at (8, 8)"
+    );
     ta.press_key(
         KEY_Z,
         Modifiers {
@@ -471,6 +479,10 @@ fn ui_shortcuts_zoom_grid_and_screenshots() {
         },
     );
     ta.step();
+    assert!(
+        ta.app().selection_rect().is_none(),
+        "Ctrl+Z while floating should cancel the uncommitted paste cleanly"
+    );
 
     // Re-set clean selection for light screenshot.
     ta.app_mut().set_selection(RectI::new(450, 95, 125, 130));
@@ -569,4 +581,178 @@ fn ui_shortcuts_zoom_grid_and_screenshots() {
             )
             .expect("save 1024 scale15 png");
     }
+}
+
+#[test]
+fn round2_regressions_selection_undo_stroke_resize_modal_and_extensions() {
+    let sb = Sandbox::new("r2_regress");
+    let fonts = load_system_fonts();
+
+    // 1. Selection move + commit is ONE atomic undo entry, and redo works without wiping stack.
+    let mut app = PaintApp::new(PaintOptions {
+        config: PaintConfig {
+            default_width: 120,
+            default_height: 100,
+            transparent_bg: true,
+            ..PaintConfig::default()
+        },
+        config_path: None,
+        launch: LaunchArgs::default(),
+        history_budget: DEFAULT_HISTORY_BUDGET,
+        proxy: None,
+    });
+    app.canvas_mut()
+        .draw_rect(RectI::new(10, 10, 20, 20), 1, None, Some(0xFFFF_0000));
+    let before_move = app.canvas().pixels().to_vec();
+    let undo_before = app.canvas().history_stats().undo_len;
+
+    app.set_selection(RectI::new(10, 10, 20, 20));
+    app.move_selection_by(40, 0);
+    // While floating, canvas is not prematurely cleared into an extra undo entry.
+    assert_eq!(app.canvas().history_stats().undo_len, undo_before);
+    app.commit_selection();
+    assert_eq!(
+        app.canvas().history_stats().undo_len,
+        undo_before + 1,
+        "move + commit must record exactly one undo step"
+    );
+    assert_eq!(app.canvas().sample_color(15, 15).unwrap().a, 0);
+    assert_eq!(app.canvas().sample_color(55, 15).unwrap().r, 255);
+
+    // Single undo restores BOTH source hole and destination.
+    assert!(app.undo());
+    assert_eq!(app.canvas().pixels(), before_move.as_slice());
+    assert!(app.canvas().can_redo());
+
+    // Redo re-applies the move cleanly (not wiped by commit_selection).
+    assert!(app.redo());
+    assert_eq!(app.canvas().sample_color(15, 15).unwrap().a, 0);
+    assert_eq!(app.canvas().sample_color(55, 15).unwrap().r, 255);
+
+    // 2. Dimension change during an active stroke must not panic.
+    app.canvas_mut().begin_stroke();
+    app.canvas_mut()
+        .draw_pencil_segment(5, 5, 15, 15, 2, 0xFF00_FF00);
+    app.resize_canvas(200, 180, Anchor::TopLeft);
+    // Drawing after resize during/after stroke does not panic.
+    app.canvas_mut()
+        .draw_pencil_segment(180, 160, 195, 175, 2, 0xFF00_00FF);
+    assert_eq!(app.canvas().sample_color(190, 170).unwrap().b, 255);
+
+    // 3. Single-click brush stamp has dist == 0 -> stamps once (alpha matches single soft disc, not doubled).
+    let mut c_one = paint::PaintCanvas::new(64, 64, 0, DEFAULT_HISTORY_BUDGET);
+    c_one.draw_brush_segment(32.0, 32.0, 32.0, 32.0, 16, 0.0, 0x80FF_0000);
+    let alpha_single = c_one.sample_color(32, 32).unwrap().a;
+    assert!(
+        (124..=132).contains(&alpha_single),
+        "single-click 50% alpha brush should stamp once (~128), got {alpha_single}"
+    );
+
+    // 4. Text tool exact undo restores every touched glyph pixel cleanly.
+    let mut c_txt = paint::PaintCanvas::new(200, 80, 0, DEFAULT_HISTORY_BUDGET);
+    let mut gcache = fe_font::GlyphCache::new(256 * 1024);
+    c_txt.draw_text(10, 10, "QjgW!", 36, 0xFF11_2233, &fonts, &mut gcache);
+    assert!(c_txt.pixels().iter().any(|&p| p != 0));
+    assert!(c_txt.undo());
+    assert!(
+        c_txt.pixels().iter().all(|&p| p == 0),
+        "undoing text stamp must clear every touched glyph pixel"
+    );
+
+    // 5. ViewportCache: marquee-only selection does not force full rebuild, and Some->None floating updates cleanly.
+    let mut vc = paint::canvas::ViewportCache::new();
+    let mut c_vc = paint::PaintCanvas::new(128, 128, 0xFFFF_FFFF, DEFAULT_HISTORY_BUDGET);
+    let _ = vc.sync(
+        &mut c_vc, 128, 128, 1.0, 0.0, 0.0, false, false, None, false,
+    );
+    assert_eq!(vc.last_updated_pixels, 128 * 128);
+    let marquee = paint::canvas::ActiveSelection {
+        rect: RectI::new(10, 10, 20, 20),
+        floating: None,
+        source_hole: None,
+    };
+    let _ = vc.sync(
+        &mut c_vc,
+        128,
+        128,
+        1.0,
+        0.0,
+        0.0,
+        false,
+        false,
+        Some(&marquee),
+        false,
+    );
+    assert_eq!(
+        vc.last_updated_pixels, 0,
+        "marquee-only selection should not trigger full viewport rasterization"
+    );
+    let floating_sel = paint::canvas::ActiveSelection {
+        rect: RectI::new(10, 10, 4, 4),
+        floating: Some(vec![0xFFFF_0000; 16]),
+        source_hole: None,
+    };
+    let _ = vc.sync(
+        &mut c_vc,
+        128,
+        128,
+        1.0,
+        0.0,
+        0.0,
+        false,
+        false,
+        Some(&floating_sel),
+        false,
+    );
+    assert!(vc.last_updated_pixels > 0);
+    // Dropping floating selection (Some -> None) must re-render so stale floating pixels disappear.
+    let px_after_drop = {
+        let img_after_drop = vc.sync(
+            &mut c_vc, 128, 128, 1.0, 0.0, 0.0, false, false, None, false,
+        );
+        img_after_drop.pixels[12 * 128 + 12]
+    };
+    assert!(vc.last_updated_pixels > 0);
+    assert_eq!(px_after_drop, 0xFFFF_FFFF);
+
+    // 6. Modal dialog blocks clicks on toolbar / tool rail underneath.
+    let mut app_modal = PaintApp::new(PaintOptions {
+        config: PaintConfig::default(),
+        config_path: None,
+        launch: LaunchArgs::default(),
+        history_budget: DEFAULT_HISTORY_BUDGET,
+        proxy: None,
+    });
+    app_modal.set_tool(Tool::Brush);
+    app_modal.open_resize_dialog(false);
+    let mut ta = TestApp::new(app_modal, TestConfig::new(1024.0, 600.0)).expect("TestApp");
+    ta.step();
+    // Click on the Pencil button on the left tool rail (x=23, y=95) while Resize modal is open.
+    ta.click_at(23.0, 95.0);
+    ta.step();
+    assert_eq!(
+        ta.app().tool(),
+        Tool::Brush,
+        "modal dialog must block tool rail clicks behind it"
+    );
+
+    // 7. Save As extension replacement avoids double extensions like drawing.png.jpg.
+    assert_eq!(
+        paint::app::ensure_extension("/tmp/drawing.png", Format::Jpeg),
+        "/tmp/drawing.jpg"
+    );
+    assert_eq!(
+        paint::app::ensure_extension("/tmp/drawing.JPG", Format::Png),
+        "/tmp/drawing.png"
+    );
+    assert_eq!(
+        paint::app::ensure_extension("/tmp/my.art", Format::Qoi),
+        "/tmp/my.art.qoi"
+    );
+
+    // 8. Bounded regular-file reader rejects directories and oversized files.
+    assert!(paint::worker::read_bounded_regular_file(&sb.root.to_string_lossy(), 1024).is_err());
+    let small = sb.root.join("tiny.bin");
+    fs::write(&small, b"1234567890").unwrap();
+    assert!(paint::worker::read_bounded_regular_file(&small.to_string_lossy(), 4).is_err());
 }
