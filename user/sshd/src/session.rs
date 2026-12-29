@@ -714,11 +714,14 @@ impl SessionRunner {
             Event::WindowChange { channel, size } => {
                 if let Some(ch) = self.channels.get(&channel)
                     && let ChannelKind::Session {
-                        pty_master: Some(master),
-                        ..
+                        pty_master, pty, ..
                     } = &ch.kind
                 {
-                    let _ = pty::resize_pty(master, size);
+                    if let Some(master) = pty_master {
+                        let _ = pty::resize_pty(master, size);
+                    } else if let Some(pair) = pty {
+                        let _ = pty::resize_pty(&pair.master, size);
+                    }
                 }
             }
 
@@ -930,6 +933,10 @@ impl SessionRunner {
             if process::getuid() != user.uid || process::getgid() != user.gid {
                 return Err(Errno::EPERM);
             }
+        }
+        if self.ctx.root_dir != "/" && !self.ctx.root_dir.is_empty() {
+            let dir = session.directory().to_string();
+            session.set_var("HOME", &dir);
         }
         let _ = env::set_current_dir(session.directory());
         self.user_session = Some(session);

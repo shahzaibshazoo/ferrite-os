@@ -11,8 +11,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use fe_ulib::abi::fs::{FileType, NAME_MAX, Stat, StatFs};
-use fe_ulib::io::{Read, Seek, SeekFrom, Write};
-use fe_ulib::poll::{self, POLLERR, POLLHUP, POLLIN, POLLOUT, PollFd, RawFd};
+use fe_ulib::io::{PipeReader, PipeWriter, Read, Seek, SeekFrom, Write};
+use fe_ulib::poll::{self, OwnedFd, POLLERR, POLLHUP, POLLIN, POLLOUT, PollFd, RawFd};
 use fe_ulib::prelude::*;
 use fe_ulib::time::SystemTime;
 use fe_ulib::{Errno, env, fs, path};
@@ -1212,6 +1212,17 @@ pub fn run_stdio() -> i32 {
     let _ = poll::set_nonblocking(&in_fd, true);
     let _ = poll::set_nonblocking(&out_fd, true);
 
+    // Use unbuffered PipeReader/PipeWriter directly on fd 0 and fd 1 rather
+    // than `fe_ulib::io::stdin()`/`stdout()`, which wrap stdio in internal
+    // buffers and block on EAGAIN. `ManuallyDrop` ensures exit cleanup never
+    // observes closed standard descriptors.
+    // SAFETY: descriptor 0 is standard input and stays open for the process lifetime.
+    let mut raw_in =
+        core::mem::ManuallyDrop::new(PipeReader::from(unsafe { OwnedFd::from_raw_fd(in_fd) }));
+    // SAFETY: descriptor 1 is standard output and stays open for the process lifetime.
+    let mut raw_out =
+        core::mem::ManuallyDrop::new(PipeWriter::from(unsafe { OwnedFd::from_raw_fd(out_fd) }));
+
     let mut in_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut in_start: usize = 0;
     let mut out_queue: VecDeque<(Vec<u8>, usize)> = VecDeque::new();
@@ -1249,6 +1260,22 @@ pub fn run_stdio() -> i32 {
             in_start = 0;
         }
 
+        // Flush queued replies eagerly before polling to minimize roundtrip latency.
+        while let Some((pkt, off)) = out_queue.front_mut() {
+            match raw_out.write(&pkt[*off..]) {
+                Ok(0) => return 0,
+                Ok(n) => {
+                    *off += n;
+                    queued_bytes = queued_bytes.saturating_sub(n);
+                    if *off >= pkt.len() {
+                        out_queue.pop_front();
+                    }
+                }
+                Err(Errno::EAGAIN | Errno::EINTR) => break,
+                Err(_) => return 0,
+            }
+        }
+
         if stdin_eof && out_queue.is_empty() {
             return 0;
         }
@@ -1280,9 +1307,8 @@ pub fn run_stdio() -> i32 {
             return 0;
         }
         if fds[1].revents & POLLOUT != 0 {
-            let mut stdout = fe_ulib::io::stdout();
             while let Some((pkt, off)) = out_queue.front_mut() {
-                match stdout.write(&pkt[*off..]) {
+                match raw_out.write(&pkt[*off..]) {
                     Ok(0) => return 0,
                     Ok(n) => {
                         *off += n;
@@ -1298,8 +1324,7 @@ pub fn run_stdio() -> i32 {
         }
 
         if fds[0].revents & (POLLIN | POLLHUP | POLLERR) != 0 && !stdin_eof {
-            let mut stdin = fe_ulib::io::stdin();
-            match stdin.read(&mut read_chunk) {
+            match raw_in.read(&mut read_chunk) {
                 Ok(0) => stdin_eof = true,
                 Ok(n) => {
                     in_buf.extend_from_slice(&read_chunk[..n]);
