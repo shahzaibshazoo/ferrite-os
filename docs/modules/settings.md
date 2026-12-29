@@ -1,10 +1,22 @@
 # settings, the control centre
 
-* State on 29 December 2026: **not started, only a placeholder**
+* State on 29 December 2026: **implemented and tested on host and AArch64 (`user/settings`)**
 * Paths: `user/settings`
 * Builds on: [ui](ui.md), [users](users.md)
 
-## Task
+## Overview
 
-Pages with a sidebar and search: Appearance (theme cards with real miniature previews, accent, wallpaper gallery and own picture, scale, font size, reduced motion, changes apply at once to the whole desktop through SetAppearance), Network (state, addresses, automatic or fixed configuration with validation, computer name, SSH address to connect from another computer), Remote access (SSH on or off, password login on or off, list, add and remove authorised keys with fingerprint, remote desktop on or off with the exact command to connect), Users (own name and password, add and remove accounts, admin right), Date and time (time zone search, automatic time, 24 hour clock, set by hand), Keyboard and mouse (layout with test field, repeat rate, pointer speed), Storage (disks, usage bar, what uses space), Services (list with state, start, stop, log), About (logo, version, model, processor, memory, temperature, uptime, licences of fonts and libraries). "settings PAGE" opens a page directly. Changes that need rights run through sudo in a small helper mode of the same binary ("settings --apply KEY VALUE") that asks for the password in a dialog and checks every value again. Shows honestly when something is unavailable.
-The application uses fe-ui only (read its README.md and the gallery example first) and follows the visual language. Keyboard and mouse both work fully. It starts at once, remembers its window size and settings in ~/.config, never blocks the window while it works (threads for slow work), and explains errors in plain words. Try it at 1280 x 720 and 1024 x 600 and with scale 1.5. Write tests with the testing module of fe-ui: scripts of clicks and keys with assertions, and pictures in Core Light and Core Dark for each important state. Look at the pictures and refine them until the program looks finished: alignment, spacing, empty states, long texts, error states. Also build it for aarch64-unknown-none.
+`user/settings` is the Ferrite OS graphical system control centre (`#![no_std]`, `#![forbid(unsafe_code)]`, built strictly on `fe-ui`).
+
+* **Nine pages with sidebar and live search:**
+  1. **Appearance:** real miniature theme preview cards for all six themes, six accent swatches, real procedural previews for all four built-in wallpapers plus a custom picture file chooser, display scale (`100%` to `200%`), interface font size (`11` to `20` px), and reduced motion. Persists to `~/.config/appearance.conf` (preserving shell-owned keys) and broadcasts `Request::SetAppearance` immediately.
+  2. **Network:** live interface state, IPv4/gateway/DNS/MAC/traffic display, copyable SSH address for connecting from another computer, computer name (`hostname`) with validation, and automatic DHCP or fixed static IPv4 configuration with validation.
+  3. **Remote access:** SSH server status and start/stop/restart controls, password login toggle, SSH port setting, per-user `~/.ssh/authorized_keys` listing with SHA-256 fingerprints plus add/remove (atomic `0600` write), and remote desktop (`remoted`) start/stop, port, and copyable direct and SSH-tunnel VNC commands.
+  4. **Users:** current account full name and password change, full user listing with admin badge and password state, administrator role toggle (refusing to remove the last administrator), add account with password confirmation, and remove account confirmation.
+  5. **Date and time:** formatted live clock with 24-hour clock toggle, automatic NTP toggle and server display, manual UTC clock input with validation, and searchable time zone list.
+  6. **Keyboard and mouse:** all ten `fe-display` layouts with immediate `SetKeyboardLayout` broadcast, system default layout apply, live keyboard test field, repeat delay and rate sliders, pointer speed, and natural scrolling (persisted to `~/.config/input.conf`).
+  7. **Storage:** mounted disk capacity bars and non-blocking background folder usage breakdown scan.
+  8. **Services:** supervised service list with semantic state badges, Start/Stop/Restart actions, and non-blocking service log viewer.
+  9. **About:** rendered Ferrite OS logo lockup, version, hardware model, processor, memory, temperature, uptime, and font and library licences.
+* **Direct page launch and privileged helper mode:** `settings PAGE` opens directly to the requested page. Privileged system mutations run `sudo settings --apply KEY VALUE` in a PTY on a dedicated 256 KiB background worker thread after prompting for the user's password in a modal dialog, re-validating every value inside `apply.rs`, and zeroing secret buffers immediately after use.
+* **Persistence and responsiveness:** remembers window size (debounced) and last page in `~/.config/settings.conf`, never blocks the UI thread on scans, image decodes, or `sudo`, and explains unavailable services or errors in plain English.

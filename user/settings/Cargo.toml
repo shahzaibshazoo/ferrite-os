@@ -3,13 +3,17 @@ name = "settings"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "System settings"
+description = "System settings control centre"
 
 [dependencies]
-fe-util = { workspace = true }
-fe-image = { workspace = true }
-fe-ulib = { workspace = true }
-fe-ui = { workspace = true }
-fe-gfx = { workspace = true }
+fe-abi = { workspace = true }
+fe-display = { workspace = true }
 fe-font = { workspace = true }
+fe-gfx = { workspace = true }
+fe-image = { workspace = true }
+fe-ssh = { workspace = true }
 fe-theme = { workspace = true }
+fe-ui = { workspace = true }
+fe-ulib = { workspace = true }
+fe-users = { workspace = true }
+fe-util = { workspace = true }

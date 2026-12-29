@@ -1186,12 +1186,16 @@ dependencies = [
 name = "settings"
 version = "0.1.0"
 dependencies = [
+ "fe-abi",
+ "fe-display",
  "fe-font",
  "fe-gfx",
  "fe-image",
+ "fe-ssh",
  "fe-theme",
  "fe-ui",
  "fe-ulib",
+ "fe-users",
  "fe-util",
 ]
 
