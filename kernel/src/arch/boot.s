@@ -63,13 +63,31 @@ in_place:
     cmp     x1, x2
     b.lo    1b
 
-    // Upper half for now: the first GiB as normal memory, the fourth GiB with the
-    // peripherals as device memory. Programs can never run or read any of it.
+    // Upper half for now: first GiB via L2 blocks (0x00000000..0x3F000000 normal memory,
+    // 0x3F000000..0x40000000 device memory for BCM2837 early UART), plus fourth GiB as
+    // device memory for BCM2711 early UART. Programs can never run or read any of it.
     adrp    x5, boot_l1
     add     x5, x5, :lo12:boot_l1
-    ldr     x6, =0x0040000000000701 // valid block, attribute 0, inner shareable, accessed
-    str     x6, [x5]
-    ldr     x6, =0x00600000C0000405 // attribute 1, never executable
+    adrp    x6, boot_l2
+    add     x6, x6, :lo12:boot_l2
+    orr     x7, x6, #3              // table descriptor
+    str     x7, [x5]
+    ldr     x7, =0x0040000000000701 // 2 MiB normal block, attribute 0, inner shareable, accessed
+    mov     x8, xzr
+    mov     x9, #0x3F000000
+3:  orr     x10, x8, x7
+    str     x10, [x6], #8
+    add     x8, x8, #0x200000
+    cmp     x8, x9
+    b.lo    3b
+    ldr     x7, =0x0060000000000405 // 2 MiB device block, attribute 1, never executable
+    mov     x9, #0x40000000
+4:  orr     x10, x8, x7
+    str     x10, [x6], #8
+    add     x8, x8, #0x200000
+    cmp     x8, x9
+    b.lo    4b
+    ldr     x6, =0x00600000C0000405 // fourth GiB: attribute 1, never executable
     str     x6, [x5, #24]
 
     // Lower half: only the code of the kernel at its physical address, for the moments
@@ -225,6 +243,8 @@ install_kernel_table:
 .section .bss.pages, "aw", @nobits
 .balign 4096
 boot_l1:
+    .space  4096
+boot_l2:
     .space  4096
 identity_l1:
     .space  4096

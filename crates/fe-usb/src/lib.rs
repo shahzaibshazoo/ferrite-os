@@ -96,6 +96,17 @@ pub struct DeviceInfo {
 /// The input and device list methods are called from the thread that runs
 /// [`UsbStack::run_once`] and must return quickly. The disk methods are called from the
 /// storage thread with no lock held, so `disk_added` may read from the disk.
+/// Bulk endpoints of a discovered USB Ethernet adapter (such as Microchip LAN7515/LAN78xx).
+#[derive(Clone)]
+pub struct UsbNetAdapter {
+    pub host: Arc<dyn host::HostController>,
+    pub dev: host::DeviceId,
+    pub vendor: u16,
+    pub product: u16,
+    pub bulk_in: u8,
+    pub bulk_out: u8,
+}
+
 pub trait Sink: Send + Sync {
     fn input_added(&self, id: InputId, info: &InputInfo);
     /// The events of one report, ended by `EV_SYN`.
@@ -107,6 +118,10 @@ pub trait Sink: Send + Sync {
     fn disk_removed(&self, id: DiskId);
     /// The list of devices changed. For a `lsusb` text in `/proc`, see [`write_device_list`].
     fn devices_changed(&self, devices: &[DeviceInfo]);
+    /// Called when a supported USB Ethernet adapter is enumerated.
+    fn net_adapter_added(&self, _adapter: UsbNetAdapter) {}
+    /// Called when a previously added USB Ethernet adapter is removed.
+    fn net_adapter_removed(&self, _dev: host::DeviceId) {}
 }
 
 /// Writes one line per device.

@@ -5,6 +5,7 @@
 
 use super::{BoardDesc, BoardId, GpioPullMode, InterruptController};
 use crate::boot::Region;
+use fe_bcm::RngKind;
 
 /// MMIO regions mapped as Device-nGnRE in the kernel linear map.
 const DEVICE_REGIONS: &[Region] = &[
@@ -45,6 +46,7 @@ pub static BOARD: BoardDesc = BoardDesc {
     mailbox_phys: 0xFE00_B880,
     mailbox_irq: 65,
     rng_phys: 0xFE10_4000,
+    rng_kind: RngKind::Rng200,
     thermal_phys: Some(0xFD5D_2000),
     watchdog_phys: 0xFE10_0000,
     cm_phys: 0xFE10_1000,

@@ -19,7 +19,7 @@ use fe_abi::net::*;
 use fe_abi::{Errno, Result};
 use fe_bcm::Firmware;
 use fe_genet::Genet;
-use fe_hal::{Env, Level, NetDevice, RawMmio};
+use fe_hal::{Env, Level, LinkState, NetDevice, NetError, NetStats, RawMmio};
 use fe_net::{Config, NetEvents, NetStack, SocketId};
 
 type Stack = NetStack<RawSleep>;
@@ -288,7 +288,74 @@ pub fn set_host_name(name: &str) {
     }
 }
 
-fn open_card() -> Option<Arc<dyn NetDevice>> {
+static BOARD_MAC: SpinLock<Option<[u8; 6]>> = SpinLock::new(None);
+static USB_NET_SLOT: Once<Arc<HotplugNet>> = Once::new();
+
+/// Dynamic Ethernet wrapper for boards whose NIC attaches over USB (Pi 3B+ LAN7515).
+struct HotplugNet {
+    mac: [u8; 6],
+    inner: SpinLock<Option<Arc<dyn NetDevice>>>,
+}
+
+impl HotplugNet {
+    fn new(mac: [u8; 6]) -> Self {
+        Self {
+            mac,
+            inner: SpinLock::new(None),
+        }
+    }
+
+    fn set(&self, dev: Option<Arc<dyn NetDevice>>) {
+        let old = core::mem::replace(&mut *self.inner.lock(), dev);
+        drop(old);
+    }
+
+    fn active(&self) -> Option<Arc<dyn NetDevice>> {
+        self.inner.lock().clone()
+    }
+}
+
+impl NetDevice for HotplugNet {
+    fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
+    fn link(&self) -> LinkState {
+        self.active().map_or_else(LinkState::default, |d| d.link())
+    }
+
+    fn receive(&self, buf: &mut [u8]) -> Option<usize> {
+        self.active()?.receive(buf)
+    }
+
+    fn transmit(&self, frame: &[u8]) -> core::result::Result<(), NetError> {
+        match self.active() {
+            Some(d) => d.transmit(frame),
+            None => Err(NetError::LinkDown),
+        }
+    }
+
+    fn interrupt(&self) -> bool {
+        self.active().is_some_and(|d| d.interrupt())
+    }
+
+    fn poll(&self) {
+        if let Some(d) = self.active() {
+            d.poll();
+        }
+    }
+
+    fn stats(&self) -> NetStats {
+        self.active().map_or_else(NetStats::default, |d| d.stats())
+    }
+}
+
+/// Returns the stable Ethernet MAC address of the board (from DTB, firmware mailbox, or RNG).
+pub fn board_mac() -> [u8; 6] {
+    let mut guard = BOARD_MAC.lock();
+    if let Some(m) = *guard {
+        return m;
+    }
     let mac = boot_info()
         .mac
         .or_else(|| dev::board::mailbox()?.mac_address().ok())
@@ -299,16 +366,53 @@ fn open_card() -> Option<Arc<dyn NetDevice>> {
             m[0] = m[0] & 0xFC | 2;
             m
         });
-    let genet_phys = crate::board::current().genet_phys?;
-    // SAFETY: all peripherals are in the linear map as device memory.
-    let regs = unsafe { RawMmio::new(phys_to_virt(genet_phys)) };
-    match Genet::<RawMmio, RawSpin>::new(regs, &ENV, mac) {
-        Ok(card) => Some(Arc::new(card)),
-        Err(e) => {
-            error!("net: the Ethernet port does not work: {e}");
-            None
-        }
+    *guard = Some(mac);
+    mac
+}
+
+/// Attaches a discovered USB Ethernet device (such as LAN7515 on Raspberry Pi 3B+).
+pub fn attach_usb_net(dev: Arc<dyn NetDevice>) {
+    if let Some(slot) = USB_NET_SLOT.get() {
+        slot.set(Some(dev));
+        wake_thread();
+        info!("net: USB Ethernet adapter attached");
     }
+}
+
+/// Detaches the active USB Ethernet device when unplugged or reset.
+pub fn detach_usb_net() {
+    if let Some(slot) = USB_NET_SLOT.get() {
+        slot.set(None);
+        wake_thread();
+        info!("net: USB Ethernet adapter detached");
+    }
+}
+
+/// Wakes the network stack thread after new USB Ethernet RX frames are queued.
+pub fn notify_rx() {
+    wake_thread();
+}
+
+fn open_card() -> Option<Arc<dyn NetDevice>> {
+    let mac = board_mac();
+    let desc = crate::board::current();
+    if let Some(genet_phys) = desc.genet_phys {
+        // SAFETY: all peripherals are in the linear map as device memory.
+        let regs = unsafe { RawMmio::new(phys_to_virt(genet_phys)) };
+        return match Genet::<RawMmio, RawSpin>::new(regs, &ENV, mac) {
+            Ok(card) => Some(Arc::new(card)),
+            Err(e) => {
+                error!("net: the Ethernet port does not work: {e}");
+                None
+            }
+        };
+    }
+    if desc.dwc2_phys.is_some() {
+        let slot = Arc::new(HotplugNet::new(mac));
+        USB_NET_SLOT.set(slot.clone());
+        return Some(slot);
+    }
+    None
 }
 
 fn run() {

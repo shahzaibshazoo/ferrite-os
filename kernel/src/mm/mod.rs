@@ -211,11 +211,18 @@ pub fn init(boot: &BootInfo) {
         .map(|r| r.end)
         .max()
         .unwrap_or(GIB);
-    if low_end < GIB {
+    let vc_limit = crate::board::current()
+        .device_regions
+        .iter()
+        .filter(|r| r.start < GIB)
+        .map(|r| r.start)
+        .min()
+        .unwrap_or(GIB);
+    if low_end < vc_limit {
         map.add(
             Region {
                 start: low_end,
-                end: GIB,
+                end: vc_limit,
             },
             paging::KERNEL_UNCACHED,
         );

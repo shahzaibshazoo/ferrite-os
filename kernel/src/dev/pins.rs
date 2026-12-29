@@ -142,7 +142,7 @@ pub fn init() -> Result<()> {
     let perm = Perm::owned(0o660, 0, GID_GPIO);
 
     GPIO_MGR.set(GpioManager {
-        gpio: Gpio::new(mmio(desc.gpio_phys)),
+        gpio: Gpio::with_pull_mode(mmio(desc.gpio_phys), desc.gpio_pull_mode.into()),
         owners: SpinLock::new([PinOwner::EMPTY; GPIO_HEADER_PINS]),
         handles: SpinLock::new(Vec::new()),
         next_id: AtomicU64::new(1),
@@ -798,7 +798,7 @@ pub(crate) fn selftest_pins_and_rt() {
     if GPIO_MGR.get().is_none() {
         let desc = board::current();
         GPIO_MGR.set(GpioManager {
-            gpio: Gpio::new(mmio(desc.gpio_phys)),
+            gpio: Gpio::with_pull_mode(mmio(desc.gpio_phys), desc.gpio_pull_mode.into()),
             owners: SpinLock::new([PinOwner::EMPTY; GPIO_HEADER_PINS]),
             handles: SpinLock::new(Vec::new()),
             next_id: AtomicU64::new(1),

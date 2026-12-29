@@ -40,12 +40,12 @@ pub use cpu::{CpuClock, Governor};
 pub use display::{ChannelOrder, Display, FrameBuffer, ModeRequest, Size};
 pub use edid::{Edid, EdidError, Mode, Timing};
 pub use firmware::{ClockId, Firmware, FwGpio, GpioConfig, PowerDevice, Throttled, VoltageId};
-pub use gpio::{ActivityLed, Edge, Function, Gpio, Pull};
+pub use gpio::{ActivityLed, Edge, Function, Gpio, Pull, PullMode};
 pub use i2c::BscI2c;
 pub use mailbox::{Mailbox, Spin, Tag};
 pub use pm::{ResetCause, ResetReason, Watchdog};
 pub use pwm::{Pwm0, PwmChannelState};
-pub use rng::Rng;
+pub use rng::{Rng, RngKind};
 pub use spi::{Spi0, Spi0Config};
 pub use thermal::Thermal;
 

@@ -4,10 +4,12 @@
 //! peripheral layout in one file here so drivers and core subsystems stay free
 //! of hardcoded SoC addresses.
 
+pub mod pi3bplus;
 pub mod pi4;
 
 use crate::boot::{BootInfo, Region};
 use core::sync::atomic::{AtomicPtr, Ordering};
+use fe_bcm::RngKind;
 use fe_pcie::Window;
 
 /// Supported Raspberry Pi board families.
@@ -15,6 +17,8 @@ use fe_pcie::Window;
 pub enum BoardId {
     /// Raspberry Pi 4 Model B (BCM2711).
     Pi4,
+    /// Raspberry Pi 3 Model B+ (BCM2837B0).
+    Pi3BPlus,
 }
 
 /// Interrupt controller layout for a board.
@@ -22,6 +26,8 @@ pub enum BoardId {
 pub enum InterruptController {
     /// ARM GIC-400 (GICv2) distributor and CPU interface physical addresses.
     GicV2 { gicd: u64, gicc: u64 },
+    /// BCM2836 local per-core controller (`0x4000_0000`) + BCM2835 GPU IC (`0x3F00_B200`).
+    Bcm2836Local { local_base: u64, ic_base: u64 },
 }
 
 /// Hardware pull-up/pull-down register convention of the GPIO block.
@@ -30,8 +36,16 @@ pub enum GpioPullMode {
     /// BCM2711 2-bit per-pin pull control registers (`GPIO_PUP_PDN_CNTRL_REG0..3` at 0xE4..0xF0).
     Bcm2711,
     /// BCM2835/BCM2837 `GPPUD` + `GPPUDCLK0/1` strobe sequence (at 0x94..0x9C).
-    #[allow(dead_code)]
     Bcm2835,
+}
+
+impl From<GpioPullMode> for fe_bcm::PullMode {
+    fn from(mode: GpioPullMode) -> Self {
+        match mode {
+            GpioPullMode::Bcm2711 => fe_bcm::PullMode::Bcm2711,
+            GpioPullMode::Bcm2835 => fe_bcm::PullMode::Bcm2835,
+        }
+    }
 }
 
 /// Static hardware layout of one board model.
@@ -64,8 +78,9 @@ pub struct BoardDesc {
     /// VideoCore property mailbox physical base and IRQ.
     pub mailbox_phys: u64,
     pub mailbox_irq: u32,
-    /// Hardware random number generator physical base.
+    /// Hardware random number generator physical base and register model.
     pub rng_phys: u64,
+    pub rng_kind: RngKind,
     /// SoC thermal sensor physical base (when readable directly via MMIO).
     pub thermal_phys: Option<u64>,
     /// Power manager / watchdog physical base.
@@ -122,6 +137,13 @@ pub fn select(boot: &BootInfo) -> &'static BoardDesc {
 }
 
 fn detect(compatible: &str, model: &str) -> &'static BoardDesc {
+    if compatible.contains("3-model-b-plus")
+        || compatible.contains("3-model-b")
+        || compatible.contains("bcm2837")
+        || model.contains("Pi 3")
+    {
+        return &pi3bplus::BOARD;
+    }
     if compatible.contains("bcm2711") || compatible.contains("4-model-b") || model.contains("Pi 4")
     {
         return &pi4::BOARD;
@@ -130,12 +152,8 @@ fn detect(compatible: &str, model: &str) -> &'static BoardDesc {
     &pi4::BOARD
 }
 
-/// Verifies board descriptor layout and device region invariants.
-pub(crate) fn selftest_board_desc() {
-    let b = current();
-    assert_eq!(b.id, BoardId::Pi4);
+fn validate_desc(b: &BoardDesc) {
     assert_eq!(b.header_gpio_count, 28);
-    assert_eq!(b.act_led_pin, Some(42));
     assert!(!b.device_regions.is_empty());
 
     // Regions must be well-formed and non-overlapping.
@@ -168,9 +186,19 @@ pub(crate) fn selftest_board_desc() {
             "peripheral base {addr:#x} not covered by device_regions"
         );
     }
-    let InterruptController::GicV2 { gicd, gicc } = b.intc;
-    assert!(b.contains_device_addr(gicd));
-    assert!(b.contains_device_addr(gicc));
+    match b.intc {
+        InterruptController::GicV2 { gicd, gicc } => {
+            assert!(b.contains_device_addr(gicd));
+            assert!(b.contains_device_addr(gicc));
+        }
+        InterruptController::Bcm2836Local {
+            local_base,
+            ic_base,
+        } => {
+            assert!(b.contains_device_addr(local_base));
+            assert!(b.contains_device_addr(ic_base));
+        }
+    }
     for addr in [
         b.uart1_phys,
         b.thermal_phys,
@@ -191,8 +219,20 @@ pub(crate) fn selftest_board_desc() {
         assert!(b.contains_device_addr(win.cpu_base));
         assert!(b.contains_device_addr(win.cpu_base + u64::from(win.size) - 1));
     }
+}
 
-    // Compatible string matching returns Pi 4 descriptor.
+/// Verifies board descriptor layout and device region invariants for all supported boards.
+pub(crate) fn selftest_board_desc() {
+    validate_desc(&pi4::BOARD);
+    validate_desc(&pi3bplus::BOARD);
+    validate_desc(current());
+
+    assert_eq!(pi4::BOARD.act_led_pin, Some(42));
+    assert_eq!(pi3bplus::BOARD.act_led_pin, Some(29));
+    assert!(pi3bplus::BOARD.dwc2_phys.is_some());
+    assert!(pi3bplus::BOARD.genet_phys.is_none());
+
+    // Compatible string matching selects the right board descriptor.
     assert_eq!(
         detect(
             "raspberrypi,4-model-b brcm,bcm2711",
@@ -200,6 +240,22 @@ pub(crate) fn selftest_board_desc() {
         )
         .id,
         BoardId::Pi4
+    );
+    assert_eq!(
+        detect(
+            "raspberrypi,3-model-b-plus brcm,bcm2837",
+            "Raspberry Pi 3 Model B Plus Rev 1.3"
+        )
+        .id,
+        BoardId::Pi3BPlus
+    );
+    assert_eq!(
+        detect(
+            "raspberrypi,3-model-b brcm,bcm2837",
+            "Raspberry Pi 3 Model B"
+        )
+        .id,
+        BoardId::Pi3BPlus
     );
     assert_eq!(detect("", "").id, BoardId::Pi4);
 }

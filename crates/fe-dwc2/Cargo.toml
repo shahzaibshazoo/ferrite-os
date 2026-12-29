@@ -1,0 +1,14 @@
+[package]
+name = "fe-dwc2"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Synopsys DWC2 USB 2.0 host controller driver (BCM2835/BCM2837)"
+
+[dependencies]
+fe-abi = { workspace = true }
+fe-hal = { workspace = true }
+fe-usb = { workspace = true }
+
+[dev-dependencies]
+fe-hal = { workspace = true, features = ["mock"] }
