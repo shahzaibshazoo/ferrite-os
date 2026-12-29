@@ -540,3 +540,39 @@ fn ui_all_modes_clicks_keys_and_screenshots() {
             .unwrap();
     }
 }
+
+#[test]
+fn decimal_extreme_scales_small_quotients_and_tiny_transcendentals() {
+    let ctx = EvalContext::default();
+
+    // MUST 1: Extreme exponent spread must finish instantly without overflow or hang.
+    let huge_plus_one = eval_expr("1e100000000 + 1", ctx).unwrap();
+    assert_eq!(huge_plus_one.decimal.to_string(), "1e100000000");
+    let one_plus_tiny = eval_expr("1 + 1e-100000000", ctx).unwrap();
+    assert_eq!(one_plus_tiny.decimal.to_string(), "1");
+
+    // MUST 2: Small quotients with many leading fractional zeros keep full precision.
+    let q = eval_expr("1 / 3000000000000000000000000000001", ctx).unwrap();
+    assert!(!q.decimal.is_zero());
+    assert!(q.formatted.starts_with("3.3333333333"));
+
+    // MUST 3: Valid tiny transcendental results are preserved while trig artifacts snap to 0.
+    let exp_neg40 = eval_expr("exp(-40)", ctx).unwrap();
+    assert!(!exp_neg40.decimal.is_zero());
+    assert!(exp_neg40.formatted.starts_with("4.24835425529"));
+
+    let sqrt_tiny = eval_expr("sqrt(1e-30)", ctx).unwrap();
+    assert_eq!(sqrt_tiny.decimal.to_string(), "1e-15");
+
+    let rad_ctx = EvalContext {
+        angle_unit: AngleUnit::Rad,
+        ..Default::default()
+    };
+    let sin_tiny = eval_expr("sin(1e-15)", rad_ctx).unwrap();
+    assert!(!sin_tiny.decimal.is_zero());
+    let sin_pi = eval_expr("sin(pi)", rad_ctx).unwrap();
+    assert_eq!(sin_pi.decimal.to_string(), "0");
+    let cos_half_pi = eval_expr("cos(pi / 2)", rad_ctx).unwrap();
+    assert_eq!(cos_half_pi.decimal.to_string(), "0");
+    assert!(eval_expr("tan(pi / 2)", rad_ctx).is_err());
+}

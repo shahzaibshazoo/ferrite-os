@@ -923,7 +923,7 @@ impl<'a> DecimalParser<'a> {
                 let a = expect_1("sin")?;
                 let rad = self.ctx.angle_unit.to_radians(a.dec.to_f64());
                 let mut v = math::sin(rad);
-                if math::fabs(v) < 1e-15 {
+                if math::fabs(rad) >= 1e-6 && math::fabs(v) < 1e-13 {
                     v = 0.0;
                 }
                 Value::approx(v)
@@ -932,7 +932,7 @@ impl<'a> DecimalParser<'a> {
                 let a = expect_1("cos")?;
                 let rad = self.ctx.angle_unit.to_radians(a.dec.to_f64());
                 let mut v = math::cos(rad);
-                if math::fabs(v) < 1e-15 {
+                if math::fabs(v) < 1e-13 {
                     v = 0.0;
                 }
                 Value::approx(v)
@@ -941,13 +941,13 @@ impl<'a> DecimalParser<'a> {
                 let a = expect_1("tan")?;
                 let rad = self.ctx.angle_unit.to_radians(a.dec.to_f64());
                 let c = math::cos(rad);
-                if math::fabs(c) < 1e-15 {
+                if math::fabs(c) < 1e-13 {
                     return Err(CalcError::Domain(String::from(
                         "Tangent is undefined at this angle",
                     )));
                 }
                 let mut v = math::tan(rad);
-                if math::fabs(v) < 1e-15 {
+                if math::fabs(rad) >= 1e-6 && math::fabs(v) < 1e-13 {
                     v = 0.0;
                 }
                 Value::approx(v)

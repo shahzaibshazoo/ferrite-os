@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use fe_abi::input::{KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_RIGHT, KEY_SPACE};
+use fe_abi::input::{KEY_ENTER, KEY_ESC, KEY_KPENTER, KEY_LEFT, KEY_RIGHT, KEY_SPACE};
 use fe_display::Notification;
 use fe_font::{Align, Ellipsis, Family, LayoutOptions, TextStyle, Weight, Wrap, layout_text};
 use fe_gfx::{Color, Point, RectF};
@@ -1172,9 +1172,9 @@ impl ClockApp {
         ui.with_rect(padded, StackLayout::column(12.0), |ui| {
             // Creation & Quick Presets Card
             let form_h = if self.timer_error.is_some() {
-                148.0_f32
+                164.0_f32
             } else {
-                124.0_f32
+                140.0_f32
             };
             let card = ui.allocate_sized(
                 Length::Fill(1.0),
@@ -1187,7 +1187,7 @@ impl ClockApp {
                 p.stroke_round_rect(card, metrics.radius_window, 1.0, colors.line);
             }
             let inner = inset_xy(card, metrics.space_3, metrics.space_3);
-            ui.with_rect(inner, StackLayout::column(8.0), |ui| {
+            ui.with_rect(inner, StackLayout::column(6.0), |ui| {
                 // Quick presets row
                 let presets: [(&str, u64); 6] = [
                     ("1 min", 60),
@@ -1207,13 +1207,34 @@ impl ClockApp {
                     }
                 }
 
+                // Column labels for custom timer inputs (`text_field_with` clamps width >= 120px)
+                let hrow =
+                    ui.allocate_sized(Length::Fill(1.0), Length::Fixed(16.0), Size::new(0.0, 16.0));
+                let num_w = 124.0_f32;
+                let add_w = 112.0_f32;
+                let lbl_w = (hrow.w - num_w * 3.0 - add_w - 32.0).max(124.0);
+                let mut hx = hrow.x;
+                for (col_lbl, col_w) in [
+                    ("Hours", num_w),
+                    ("Minutes", num_w),
+                    ("Seconds", num_w),
+                    ("Label", lbl_w),
+                ] {
+                    Self::draw_aligned_text(
+                        ui,
+                        RectF::new(hx + 2.0, hrow.y, col_w - 4.0, hrow.h),
+                        col_lbl,
+                        ui.fonts().caption,
+                        colors.text3,
+                        Align::Left,
+                    );
+                    hx += col_w + 8.0;
+                }
+
                 // Custom H / M / S / Label / Start row
                 let frow =
                     ui.allocate_sized(Length::Fill(1.0), Length::Fixed(34.0), Size::new(0.0, 34.0));
                 let mut x = frow.x;
-                let num_w = 64.0_f32;
-                let add_w = 112.0_f32;
-                let lbl_w = (frow.w - num_w * 3.0 - add_w - 32.0).max(90.0);
 
                 ui.with_rect(
                     RectF::new(x, frow.y, num_w, frow.h),
@@ -1470,9 +1491,9 @@ impl ClockApp {
         ui.with_rect(padded, StackLayout::column(12.0), |ui| {
             // Add Alarm Card
             let form_h = if self.alarm_error.is_some() {
-                148.0_f32
+                164.0_f32
             } else {
-                124.0_f32
+                140.0_f32
             };
             let card = ui.allocate_sized(
                 Length::Fill(1.0),
@@ -1485,14 +1506,34 @@ impl ClockApp {
                 p.stroke_round_rect(card, metrics.radius_window, 1.0, colors.line);
             }
             let inner = inset_xy(card, metrics.space_3, metrics.space_3);
-            ui.with_rect(inner, StackLayout::column(8.0), |ui| {
+            ui.with_rect(inner, StackLayout::column(6.0), |ui| {
+                // Column labels (`text_field_with` clamps width >= 120px)
+                let hrow =
+                    ui.allocate_sized(Length::Fill(1.0), Length::Fixed(16.0), Size::new(0.0, 16.0));
+                let num_w = 124.0_f32;
+                let add_w = 112.0_f32;
+                let lbl_w = (hrow.w - num_w * 2.0 - add_w - 24.0).max(124.0);
+                let mut hx = hrow.x;
+                for (col_lbl, col_w) in [
+                    ("Hour (0-23)", num_w),
+                    ("Minute (0-59)", num_w),
+                    ("Label", lbl_w),
+                ] {
+                    Self::draw_aligned_text(
+                        ui,
+                        RectF::new(hx + 2.0, hrow.y, col_w - 4.0, hrow.h),
+                        col_lbl,
+                        ui.fonts().caption,
+                        colors.text3,
+                        Align::Left,
+                    );
+                    hx += col_w + 8.0;
+                }
+
                 // Row 1: Hour, Minute, Label, Add button
                 let frow =
                     ui.allocate_sized(Length::Fill(1.0), Length::Fixed(34.0), Size::new(0.0, 34.0));
                 let mut x = frow.x;
-                let num_w = 64.0_f32;
-                let add_w = 112.0_f32;
-                let lbl_w = (frow.w - num_w * 2.0 - add_w - 24.0).max(100.0);
 
                 ui.with_rect(
                     RectF::new(x, frow.y, num_w, frow.h),
@@ -2309,6 +2350,21 @@ impl App for ClockApp {
             self.draw_status_bar(ui);
         });
 
+        // Enter submits Timer or Alarm forms even while an input field holds focus
+        if ui.key_pressed(KEY_ENTER) || ui.key_pressed(KEY_KPENTER) {
+            match self.config.tab {
+                ClockTab::Timers => {
+                    self.add_custom_timer();
+                    ui.request_repaint();
+                }
+                ClockTab::Alarms => {
+                    self.add_custom_alarm();
+                    ui.request_repaint();
+                }
+                _ => {}
+            }
+        }
+
         // Keyboard shortcuts when no text input holds focus
         if !text_focused {
             let text_in = ui.input().text.clone();
@@ -2350,18 +2406,7 @@ impl App for ClockApp {
                         }
                     }
                 }
-                ClockTab::Timers => {
-                    if ui.key_pressed(KEY_ENTER) {
-                        self.add_custom_timer();
-                        ui.request_repaint();
-                    }
-                }
-                ClockTab::Alarms => {
-                    if ui.key_pressed(KEY_ENTER) {
-                        self.add_custom_alarm();
-                        ui.request_repaint();
-                    }
-                }
+                ClockTab::Timers | ClockTab::Alarms => {}
                 ClockTab::Clock => {
                     if ui.key_pressed(KEY_ESC) {
                         self.zone_search.clear();

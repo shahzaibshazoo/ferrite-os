@@ -221,29 +221,47 @@ impl Decimal {
     }
 
     /// Converts an `f64` result (such as from a transcendental function) into a
-    /// clean `Decimal` rounded to 14 significant digits so tiny floating-point
-    /// tails like `sin(pi) = 1.22e-16` snap cleanly to `0`.
+    /// clean `Decimal` rounded to 14 significant digits while preserving valid
+    /// tiny magnitudes (e.g., `exp(-40)`, `sqrt(1e-30)`, `sin(1e-15)`).
     pub fn from_f64_clean(v: f64) -> Result<Decimal, DecimalError> {
         if !v.is_finite() {
             return Err(DecimalError::Overflow);
         }
-        if math::fabs(v) < 1e-14 {
+        if v == 0.0 {
             return Ok(Decimal::ZERO);
         }
-        // Format in scientific notation with 13 fractional digits (14 significant digits).
+        // Format in scientific notation with 13 fractional digits (14 significant digits),
+        // shifting extreme exponents first so `pow(10, exp10)` never underflows or overflows.
         let neg = v < 0.0;
-        let av = math::fabs(v);
-        let exp10 = math::floor(math::log10(av)) as i32;
-        let scaled = av / math::pow(10.0, exp10 as f64);
+        let mut av = math::fabs(v);
+        let mut exp_shift = 0i32;
+        if av < 1e-280 {
+            av *= 1e100;
+            exp_shift = -100;
+        } else if av > 1e280 {
+            av *= 1e-100;
+            exp_shift = 100;
+        }
+        let exp10_work = math::floor(math::log10(av)) as i32;
+        let scaled = if exp10_work < 0 {
+            av * math::pow(10.0, (-exp10_work) as f64)
+        } else {
+            av / math::pow(10.0, exp10_work as f64)
+        };
+        let exp10 = exp10_work + exp_shift;
         // Multiply by 10^13 and round to integer.
         let rounded = math::round(scaled * 1e13) as u128;
+        if rounded == 0 {
+            return Ok(Decimal::ZERO);
+        }
+        let scale = 13i32.checked_sub(exp10).ok_or(DecimalError::Overflow)?;
         let mut d = Decimal {
             mantissa: if neg {
                 -(rounded as i128)
             } else {
                 rounded as i128
             },
-            scale: 13 - exp10,
+            scale,
         };
         d.normalize();
         Ok(d)
@@ -349,11 +367,17 @@ impl Decimal {
         let mut quot: u128 = rem / div;
         rem %= div;
 
-        let mut sig_digits = digit_count(quot);
+        let mut sig_digits = if quot == 0 { 0 } else { digit_count(quot) };
         let max_extra = MAX_DIV_SCALE.max(MAX_SIG_DIGITS as i32);
         let mut extra = 0i32;
+        let mut leading_zeros = 0i32;
+        const MAX_LEADING_ZEROS: i32 = 128;
 
-        while rem != 0 && sig_digits < MAX_SIG_DIGITS && extra < max_extra {
+        while rem != 0
+            && sig_digits < MAX_SIG_DIGITS
+            && extra < max_extra
+            && leading_zeros < MAX_LEADING_ZEROS
+        {
             if quot > (MAX_MANTISSA as u128) / 10 {
                 break;
             }
@@ -361,9 +385,11 @@ impl Decimal {
             quot = quot * 10 + q_digit;
             rem = r10;
             scale = scale.checked_add(1).ok_or(DecimalError::Overflow)?;
-            extra += 1;
             if quot != 0 {
+                extra += 1;
                 sig_digits = digit_count(quot);
+            } else {
+                leading_zeros += 1;
             }
         }
 
@@ -616,6 +642,12 @@ impl fmt::Display for Decimal {
 }
 
 fn align_scales(a: Decimal, b: Decimal) -> Result<(i128, i128, i32), DecimalError> {
+    if a.mantissa == 0 {
+        return Ok((0, b.mantissa, b.scale));
+    }
+    if b.mantissa == 0 {
+        return Ok((a.mantissa, 0, a.scale));
+    }
     if a.scale == b.scale {
         return Ok((a.mantissa, b.mantissa, a.scale));
     }
@@ -624,7 +656,16 @@ fn align_scales(a: Decimal, b: Decimal) -> Result<(i128, i128, i32), DecimalErro
     } else {
         (b.scale, a.scale)
     };
-    let diff = hi_s - lo_s;
+    // Use i64 difference so extreme opposite-sign exponents never overflow i32,
+    // and short-circuit immediately when the smaller-magnitude operand shifts to 0.
+    let diff = (hi_s as i64) - (lo_s as i64);
+    if diff > 76 {
+        return if a.scale > b.scale {
+            Ok((0, b.mantissa, b.scale))
+        } else {
+            Ok((a.mantissa, 0, a.scale))
+        };
+    }
     // Try scaling the smaller-scale operand up first.
     if diff <= 36 {
         let factor = pow10_u128(diff as u32) as i128;
@@ -636,12 +677,15 @@ fn align_scales(a: Decimal, b: Decimal) -> Result<(i128, i128, i32), DecimalErro
             return Ok((am, b.mantissa, hi_s));
         }
     }
-    // Otherwise shrink the larger-scale operand down until scales match.
+    // Otherwise shrink the larger-scale operand down until scales match or it vanishes.
     let mut am = a.mantissa;
     let mut bm = b.mantissa;
     let mut asc = a.scale;
     let mut bsc = b.scale;
     while asc > bsc {
+        if am == 0 {
+            return Ok((0, bm, bsc));
+        }
         if let Some(scaled_b) = bm.checked_mul(10) {
             bm = scaled_b;
             bsc += 1;
@@ -651,6 +695,9 @@ fn align_scales(a: Decimal, b: Decimal) -> Result<(i128, i128, i32), DecimalErro
         }
     }
     while bsc > asc {
+        if bm == 0 {
+            return Ok((am, 0, asc));
+        }
         if let Some(scaled_a) = am.checked_mul(10) {
             am = scaled_a;
             asc += 1;

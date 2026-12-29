@@ -355,30 +355,47 @@ impl SampleWorker {
         ));
         let bg = Arc::clone(&shared);
         let handle = thread::spawn(move || {
+            let mut last_sample_at: Option<Instant> = None;
             loop {
-                let (should_stop, paused, interval, sig_req) = {
+                let (should_stop, paused, force_refresh, sig_req) = {
                     let (lock, cv) = &*bg;
                     let mut st = match lock.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
                     };
-                    if st.stop {
-                        return;
-                    }
-                    let req = st.pending_signal.take();
-                    if req.is_some() || st.refresh_now {
-                        st.refresh_now = false;
-                        (false, st.paused, st.interval_ms, req)
-                    } else {
-                        let wait_ms = if st.paused { 500 } else { st.interval_ms };
-                        let (mut st2, _) =
-                            match cv.wait_timeout(st, Duration::from_millis(wait_ms as u64)) {
+                    loop {
+                        if st.stop {
+                            return;
+                        }
+                        if let Some(req) = st.pending_signal.take() {
+                            st.refresh_now = false;
+                            break (false, st.paused, true, Some(req));
+                        }
+                        if st.refresh_now {
+                            st.refresh_now = false;
+                            break (false, st.paused, true, None);
+                        }
+                        if st.paused {
+                            let (st2, _) = match cv.wait_timeout(st, Duration::from_millis(500)) {
                                 Ok(v) => v,
                                 Err(p) => p.into_inner(),
                             };
-                        let req2 = st2.pending_signal.take();
-                        st2.refresh_now = false;
-                        (st2.stop, st2.paused, st2.interval_ms, req2)
+                            st = st2;
+                            continue;
+                        }
+                        let target = Duration::from_millis(st.interval_ms as u64);
+                        let remaining = match last_sample_at {
+                            Some(prev) => target.saturating_sub(prev.elapsed()),
+                            None => Duration::ZERO,
+                        };
+                        if remaining.is_zero() {
+                            break (false, false, false, None);
+                        }
+                        let (st2, _) = match cv.wait_timeout(st, remaining) {
+                            Ok(v) => v,
+                            Err(p) => p.into_inner(),
+                        };
+                        st = st2;
                     }
                 };
                 if should_stop {
@@ -387,25 +404,26 @@ impl SampleWorker {
 
                 if let Some((pid, sig)) = sig_req {
                     let res = backend.send_signal(pid, sig);
+                    // Sample outside the mutex so UI polls never block on /proc or syscalls.
+                    let sample = backend.sample();
+                    last_sample_at = Some(Instant::now());
                     let (lock, _) = &*bg;
                     let mut st = match lock.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
                     };
                     st.signal_result = Some((pid, sig, res));
-                    // Force immediate refresh after sending signal
-                    let sample = backend.sample();
                     st.latest = Some(sample);
                     st.sample_seq = st.sample_seq.saturating_add(1);
                     continue;
                 }
 
-                let _ = interval;
-                if paused {
+                if paused && !force_refresh {
                     continue;
                 }
 
                 let sample = backend.sample();
+                last_sample_at = Some(Instant::now());
                 let (lock, _) = &*bg;
                 let mut st = match lock.lock() {
                     Ok(g) => g,

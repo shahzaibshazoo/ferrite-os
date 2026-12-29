@@ -1539,7 +1539,7 @@ impl MonitorApp {
                 .text_layout(Point::new(inner.x, inner.y), &msg, style, &opts);
 
             let btn_y = inner.bottom() - 34.0;
-            let confirm_w = if is_force { 122.0 } else { 116.0 };
+            let confirm_w = if is_force { 156.0 } else { 120.0 };
             let cancel_w = 88.0;
             let confirm_r = RectF::new(inner.right() - confirm_w, btn_y, confirm_w, 32.0);
             let cancel_r = RectF::new(confirm_r.x - 10.0 - cancel_w, btn_y, cancel_w, 32.0);

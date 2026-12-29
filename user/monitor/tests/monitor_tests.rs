@@ -25,6 +25,12 @@ use monitor::{
 
 struct MockBackend {
     tick: u64,
+    cpu_busy_acc: [u64; 4],
+    cpu_idle_acc: [u64; 4],
+    eth0_rx_acc: u64,
+    eth0_tx_acc: u64,
+    disk_read_acc: u64,
+    disk_write_acc: u64,
     signals: Arc<Mutex<Vec<(i32, i32)>>>,
     deny_pid: Option<i32>,
     killed_pids: Vec<i32>,
@@ -34,6 +40,12 @@ impl MockBackend {
     fn new(signals: Arc<Mutex<Vec<(i32, i32)>>>, deny_pid: Option<i32>) -> MockBackend {
         MockBackend {
             tick: 0,
+            cpu_busy_acc: [0; 4],
+            cpu_idle_acc: [0; 4],
+            eth0_rx_acc: 12_000_000,
+            eth0_tx_acc: 4_500_000,
+            disk_read_acc: 64_000_000,
+            disk_write_acc: 18_000_000,
             signals,
             deny_pid,
             killed_pids: Vec::new(),
@@ -46,21 +58,28 @@ impl SystemBackend for MockBackend {
         let t = self.tick;
         self.tick += 1;
 
-        // Realistic oscillating 4-core workload over time
-        let base_busy = [
+        // Monotonically accumulating realistic 4-core workload over time
+        let delta_busy = [
             120_000_000u64 + (t % 7) * 55_000_000,
             80_000_000 + ((t + 2) % 5) * 45_000_000,
             190_000_000 + ((t + 4) % 6) * 60_000_000,
             60_000_000 + ((t + 1) % 4) * 35_000_000,
         ];
-        let mut cpu_busy = Vec::with_capacity(4);
-        let mut cpu_idle = Vec::with_capacity(4);
-        for &busy in &base_busy {
-            let b = (t + 1) * busy;
-            let i = (t + 1) * (1_000_000_000u64.saturating_sub(busy));
-            cpu_busy.push(b);
-            cpu_idle.push(i);
+        for c in 0..4 {
+            self.cpu_busy_acc[c] = self.cpu_busy_acc[c].saturating_add(delta_busy[c]);
+            self.cpu_idle_acc[c] =
+                self.cpu_idle_acc[c].saturating_add(1_000_000_000u64.saturating_sub(delta_busy[c]));
         }
+        let cpu_busy = self.cpu_busy_acc.to_vec();
+        let cpu_idle = self.cpu_idle_acc.to_vec();
+        self.eth0_rx_acc = self.eth0_rx_acc.saturating_add(420_000 + (t % 5) * 95_000);
+        self.eth0_tx_acc = self.eth0_tx_acc.saturating_add(160_000 + (t % 4) * 55_000);
+        self.disk_read_acc = self
+            .disk_read_acc
+            .saturating_add(1_100_000 + (t % 6) * 280_000);
+        self.disk_write_acc = self
+            .disk_write_acc
+            .saturating_add(480_000 + (t % 5) * 140_000);
 
         let all_procs = vec![
             RawProcess {
@@ -179,8 +198,8 @@ impl SystemBackend for MockBackend {
                     ip: String::from("192.168.1.42"),
                     link_mbps: 1000,
                     up: true,
-                    rx_bytes: 12_000_000 + t * (420_000 + (t % 5) * 95_000),
-                    tx_bytes: 4_500_000 + t * (160_000 + (t % 4) * 55_000),
+                    rx_bytes: self.eth0_rx_acc,
+                    tx_bytes: self.eth0_tx_acc,
                     rx_packets: 9_800 + t * 320,
                     tx_packets: 5_200 + t * 140,
                     rx_errors: 0,
@@ -202,9 +221,9 @@ impl SystemBackend for MockBackend {
             disks: vec![DiskSummary {
                 name: String::from("mmc0"),
                 reads: 4_200 + t * 20,
-                read_bytes: 64_000_000 + t * (1_100_000 + (t % 6) * 280_000),
+                read_bytes: self.disk_read_acc,
                 writes: 1_900 + t * 12,
-                write_bytes: 18_000_000 + t * (480_000 + (t % 5) * 140_000),
+                write_bytes: self.disk_write_acc,
                 busy_ms: 8_400 + t * 40,
                 cache_hits: 92_000 + t * 200,
                 cache_misses: 4_200 + t * 10,

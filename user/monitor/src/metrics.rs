@@ -508,7 +508,21 @@ pub fn build_process_rows(
     }
 
     if !q.is_empty() {
-        ordered.retain(matches_query);
+        // Keep matching rows and strip orphaned branch prefixes whose parent was filtered out.
+        let mut kept_pids = BTreeSet::new();
+        ordered.retain(|row| {
+            let keep = matches_query(row);
+            if keep {
+                kept_pids.insert(row.pid);
+            }
+            keep
+        });
+        for row in &mut ordered {
+            if row.depth > 0 && !kept_pids.contains(&row.ppid) {
+                row.depth = 0;
+                row.display_name = row.name.clone();
+            }
+        }
     }
     ordered
 }
@@ -576,6 +590,28 @@ pub fn parse_ferrite_proc_disks(text: &str) -> Vec<DiskSummary> {
     out
 }
 
+fn is_linux_partition_name(name: &str) -> bool {
+    if (name.starts_with("nvme") || name.starts_with("mmcblk"))
+        && let Some((_, tail)) = name.rsplit_once('p')
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    for prefix in ["sd", "vd", "hd", "xvd"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            let digits_start = rest.bytes().position(|b| b.is_ascii_digit());
+            if let Some(idx) = digits_start
+                && idx > 0
+                && rest[idx..].bytes().all(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Parses Linux `/proc/diskstats` as a host fallback when `/proc/disks` is absent.
 pub fn parse_linux_diskstats(text: &str) -> Vec<DiskSummary> {
     let mut out = Vec::new();
@@ -585,8 +621,8 @@ pub fn parse_linux_diskstats(text: &str) -> Vec<DiskSummary> {
             continue;
         }
         let name = parts[2];
-        // Skip loop and partition entries when whole disk is present (simple heuristic)
-        if name.starts_with("loop") || name.starts_with("ram") {
+        // Skip loop, ram, and standard partition entries (e.g. sda1, nvme0n1p1, mmcblk0p1)
+        if name.starts_with("loop") || name.starts_with("ram") || is_linux_partition_name(name) {
             continue;
         }
         let Ok(reads) = parts[3].parse::<u64>() else {

@@ -308,3 +308,54 @@ fn ui_all_tabs_notifications_and_screenshots() {
             .unwrap();
     }
 }
+
+#[test]
+fn enter_submits_timer_and_alarm_while_input_focused() {
+    use fe_abi::input::KEY_ENTER;
+    use fe_ui::Modifiers;
+    let source = ClockSource::Fixed {
+        unix_secs: 1_760_040_900,
+        monotonic_ms: 0,
+        local_tz_name: String::from("UTC"),
+    };
+    let cfg = ClockConfig {
+        tab: ClockTab::Timers,
+        ..ClockConfig::default()
+    };
+    let app = ClockApp::new_with_source(cfg, source, false);
+    let mut test_app = TestApp::new(app, TestConfig::default()).unwrap();
+
+    // Verify H / M / S / Label inputs do not overlap
+    let widgets = test_app.widgets();
+    let find_rect = |label: &str| {
+        widgets
+            .iter()
+            .find(|w| w.label == label)
+            .unwrap_or_else(|| panic!("widget '{label}' should exist"))
+            .rect
+    };
+    let hrs_rect = find_rect("Timer Hours");
+    let min_rect = find_rect("Timer Minutes");
+    let sec_rect = find_rect("Timer Seconds");
+    let lbl_rect = find_rect("Timer Label");
+    assert!(
+        hrs_rect.right() <= min_rect.x,
+        "Hours ({hrs_rect:?}) and Minutes ({min_rect:?}) fields must not overlap"
+    );
+    assert!(
+        min_rect.right() <= sec_rect.x,
+        "Minutes ({min_rect:?}) and Seconds ({sec_rect:?}) fields must not overlap"
+    );
+    assert!(
+        sec_rect.right() <= lbl_rect.x,
+        "Seconds ({sec_rect:?}) and Label ({lbl_rect:?}) fields must not overlap"
+    );
+
+    let script = InputScript::new()
+        .click_label("Timer Label")
+        .type_text("Tea")
+        .press_key(KEY_ENTER, Modifiers::NONE);
+    test_app.run_script(&script).unwrap();
+    assert_eq!(test_app.app().timers().len(), 1);
+    assert_eq!(test_app.app().timers()[0].label, "Tea");
+}

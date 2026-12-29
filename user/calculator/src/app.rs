@@ -117,6 +117,7 @@ pub struct HistoryEntry {
     pub mode: CalcMode,
     pub expression: String,
     pub result: String,
+    pub prog_base: Option<NumBase>,
 }
 
 /// Main `fe-ui` application state for `calculator`.
@@ -271,7 +272,7 @@ impl CalcApp {
         match eval_expr(&trimmed, self.eval_context()) {
             Ok(res) => {
                 self.previous_expr = trimmed.clone();
-                self.push_history(self.config.mode, trimmed, res.formatted.clone());
+                self.push_history(self.config.mode, trimmed, res.formatted.clone(), None);
                 self.expression = res.formatted.clone();
                 self.last_result = Some(res);
                 self.last_error = None;
@@ -310,6 +311,7 @@ impl CalcApp {
                         res.formatted_for(self.config.prog_base),
                         self.config.prog_base.label()
                     ),
+                    Some(self.config.prog_base),
                 );
                 self.prog_expr = plain;
                 self.prog_result = res;
@@ -382,11 +384,18 @@ impl CalcApp {
         }
     }
 
-    fn push_history(&mut self, mode: CalcMode, expression: String, result: String) {
+    fn push_history(
+        &mut self,
+        mode: CalcMode,
+        expression: String,
+        result: String,
+        prog_base: Option<NumBase>,
+    ) {
         if let Some(first) = self.history.first()
             && first.mode == mode
             && first.expression == expression
             && first.result == result
+            && first.prog_base == prog_base
         {
             return;
         }
@@ -396,6 +405,7 @@ impl CalcApp {
                 mode,
                 expression,
                 result,
+                prog_base,
             },
         );
         if self.history.len() > MAX_HISTORY {
@@ -602,35 +612,34 @@ impl CalcApp {
         if matches!(self.config.mode, CalcMode::Standard | CalcMode::Scientific)
             && !self.history.is_empty()
         {
+            let is_decimal_entry =
+                |e: &HistoryEntry| matches!(e.mode, CalcMode::Standard | CalcMode::Scientific);
             if ui.key_pressed(KEY_UP) {
-                let next = match self.history_cursor {
+                let start = match self.history_cursor {
                     None => 0,
-                    Some(i) => (i + 1).min(self.history.len() - 1),
+                    Some(i) => i + 1,
                 };
-                self.history_cursor = Some(next);
-                if let Some(entry) = self.history.get(next)
-                    && matches!(entry.mode, CalcMode::Standard | CalcMode::Scientific)
+                if let Some(rel) = self.history[start.min(self.history.len())..]
+                    .iter()
+                    .position(is_decimal_entry)
                 {
-                    self.expression = entry.expression.clone();
+                    let next = start + rel;
+                    self.history_cursor = Some(next);
+                    self.expression = self.history[next].expression.clone();
                     self.just_evaluated = false;
                     self.last_error = None;
                 }
             } else if ui.key_pressed(KEY_DOWN)
                 && let Some(i) = self.history_cursor
             {
-                if i == 0 {
+                if let Some(prev) = self.history[..i].iter().rposition(is_decimal_entry) {
+                    self.history_cursor = Some(prev);
+                    self.expression = self.history[prev].expression.clone();
+                    self.just_evaluated = false;
+                    self.last_error = None;
+                } else {
                     self.history_cursor = None;
                     self.expression.clear();
-                } else {
-                    let prev = i - 1;
-                    self.history_cursor = Some(prev);
-                    if let Some(entry) = self.history.get(prev)
-                        && matches!(entry.mode, CalcMode::Standard | CalcMode::Scientific)
-                    {
-                        self.expression = entry.expression.clone();
-                        self.just_evaluated = false;
-                        self.last_error = None;
-                    }
                 }
             }
         }
@@ -2088,6 +2097,12 @@ impl CalcApp {
                 }
                 CalcMode::Programmer => {
                     self.set_mode(CalcMode::Programmer);
+                    if let Some(base) = entry.prog_base
+                        && self.config.prog_base != base
+                    {
+                        self.config.prog_base = base;
+                        self.config_dirty = true;
+                    }
                     let cleaned = entry
                         .expression
                         .rsplit_once(" (")
