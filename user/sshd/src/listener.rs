@@ -1,0 +1,439 @@
+//! Master `sshd` listener daemon.
+//!
+//! Binds the configured IPv4 address and port, enforces global and per-address
+//! unauthenticated connection limits (`max_startups`, `max_startups_per_addr`,
+//! `max_connections`), spawns one `sshd --session` process per accepted TCP
+//! connection, tracks login completion through a status pipe, and reaps
+//! children cleanly on `SIGCHLD` and `SIGTERM`/`SIGINT`.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::net::{IpAddr, Ipv4Addr};
+
+use fe_ulib::io::{self, PipeReader, Read};
+use fe_ulib::net::TcpListener;
+use fe_ulib::poll::{self, POLLERR, POLLHUP, POLLIN, PollFd};
+use fe_ulib::prelude::*;
+use fe_ulib::process::{self, Command, WNOHANG};
+use fe_ulib::signal;
+use fe_ulib::time::{Duration, Instant};
+use fe_ulib::{Errno, fs, path};
+use fe_users::Database;
+
+use crate::config::{RuntimeOptions, SshdConfig};
+use crate::hostkey;
+
+/// Descriptor number on which a spawned `sshd --session` inherits the client socket.
+pub const SESSION_SOCK_FD: i32 = 3;
+/// Descriptor number on which `sshd --session` reports authentication completion.
+pub const SESSION_AUTH_FD: i32 = 4;
+
+/// Active connection table enforcing startup and concurrency limits.
+#[derive(Debug, Default)]
+pub struct ConnectionTracker {
+    entries: Vec<TrackedConnection>,
+}
+
+/// One active `sshd --session` child tracked by the listener.
+#[derive(Debug)]
+pub struct TrackedConnection {
+    /// Child process id.
+    pub pid: u32,
+    /// Client IPv4 address.
+    pub peer: Ipv4Addr,
+    /// True once the child has reported successful authentication.
+    pub authenticated: bool,
+    /// Read end of the child's auth-completion notification pipe.
+    pub auth_pipe: Option<PipeReader>,
+}
+
+/// Reason a new incoming connection was rejected by the listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RejectReason {
+    /// Total active connections reached `max_connections`.
+    MaxConnections,
+    /// Total unauthenticated connections reached `max_startups`.
+    MaxStartups,
+    /// Unauthenticated connections from this IPv4 reached `max_startups_per_addr`.
+    MaxStartupsPerAddr,
+}
+
+impl ConnectionTracker {
+    /// Create an empty tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Total tracked sessions.
+    pub fn total(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Number of tracked sessions that have not yet authenticated.
+    pub fn unauthenticated_total(&self) -> usize {
+        self.entries.iter().filter(|e| !e.authenticated).count()
+    }
+
+    /// Number of unauthenticated sessions from `peer`.
+    pub fn unauthenticated_from(&self, peer: Ipv4Addr) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| !e.authenticated && e.peer == peer)
+            .count()
+    }
+
+    /// Decide whether a new incoming connection from `peer` is permitted.
+    pub fn check_admit(&self, peer: Ipv4Addr, cfg: &SshdConfig) -> Result<(), RejectReason> {
+        if self.total() >= cfg.max_connections {
+            return Err(RejectReason::MaxConnections);
+        }
+        if self.unauthenticated_total() >= cfg.max_startups {
+            return Err(RejectReason::MaxStartups);
+        }
+        if self.unauthenticated_from(peer) >= cfg.max_startups_per_addr {
+            return Err(RejectReason::MaxStartupsPerAddr);
+        }
+        Ok(())
+    }
+
+    /// Record a newly spawned session child.
+    pub fn add(&mut self, pid: u32, peer: Ipv4Addr, auth_pipe: PipeReader) {
+        self.entries.push(TrackedConnection {
+            pid,
+            peer,
+            authenticated: false,
+            auth_pipe: Some(auth_pipe),
+        });
+    }
+
+    /// Mark child `pid` as authenticated and release its status pipe.
+    pub fn mark_authenticated(&mut self, pid: u32) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.pid == pid) {
+            entry.authenticated = true;
+            entry.auth_pipe = None;
+        }
+    }
+
+    /// Remove a reaped child by `pid`.
+    pub fn remove(&mut self, pid: u32) {
+        self.entries.retain(|e| e.pid != pid);
+    }
+
+    /// Borrow all active entries.
+    pub fn entries(&self) -> &[TrackedConnection] {
+        &self.entries
+    }
+
+    /// Mutable access to entries.
+    pub fn entries_mut(&mut self) -> &mut [TrackedConnection] {
+        &mut self.entries
+    }
+}
+
+/// Run the master `sshd` listener daemon.
+pub fn run_listener(cfg: SshdConfig, opts: RuntimeOptions, self_exe: String) -> i32 {
+    let _ = signal::ignore(signal::SIGPIPE);
+    let _ = signal::notify(signal::SIGTERM);
+    let _ = signal::notify(signal::SIGINT);
+    let _ = signal::notify(signal::SIGCHLD);
+
+    let db = Database::at(&opts.root_dir);
+    let host_key_path = resolve_root_path(&opts.root_dir, &cfg.host_key);
+    let (host_key, created) = match hostkey::load_or_generate(&host_key_path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("sshd: {host_key_path}: {err}");
+            let _ = db.log(
+                "sshd",
+                &format!("Failed to load host key {host_key_path}: {err}"),
+            );
+            return 1;
+        }
+    };
+    let fingerprint = host_key.public().fingerprint();
+    if created {
+        let _ = db.log(
+            "sshd",
+            &format!("Generated Ed25519 host key {host_key_path} ({fingerprint})"),
+        );
+    }
+
+    let listener = match TcpListener::bind((cfg.listen_address, cfg.port)) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("sshd: {}:{}: {err}", cfg.listen_address, cfg.port);
+            return 1;
+        }
+    };
+    let bound = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("sshd: local_addr: {err}");
+            return 1;
+        }
+    };
+    if let Err(err) = listener.set_nonblocking(true) {
+        eprintln!("sshd: set_nonblocking: {err}");
+        return 1;
+    }
+
+    if let Some(ref port_file) = opts.port_file
+        && let Err(err) = fs::write_atomic(port_file, format!("{}\n", bound.port()))
+    {
+        eprintln!("sshd: {port_file}: {err}");
+        return 1;
+    }
+
+    let _ = db.log(
+        "sshd",
+        &format!("Server listening on {bound} (host key {fingerprint})"),
+    );
+
+    let mut tracker = ConnectionTracker::new();
+    let mut shutting_down = false;
+
+    loop {
+        reap_finished(&mut tracker);
+
+        while let Some(sig) = signal::take() {
+            match sig {
+                signal::SIGTERM | signal::SIGINT => {
+                    shutting_down = true;
+                }
+                signal::SIGCHLD => {
+                    reap_finished(&mut tracker);
+                }
+                _ => {}
+            }
+        }
+        if shutting_down {
+            break;
+        }
+
+        let mut poll_fds: Vec<PollFd> = Vec::with_capacity(1 + tracker.total());
+        let mut pipe_pids: Vec<u32> = Vec::new();
+        poll_fds.push(poll::pollfd(&listener, POLLIN));
+        for entry in tracker.entries() {
+            if let Some(ref pipe) = entry.auth_pipe {
+                poll_fds.push(poll::pollfd(pipe, POLLIN));
+                pipe_pids.push(entry.pid);
+            }
+        }
+
+        match poll::poll(&mut poll_fds, Some(Duration::from_millis(200))) {
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(_) => break,
+        }
+
+        // Check auth-notification pipes first so newly authenticated sessions
+        // free their startup slot before we evaluate new accepts.
+        for (pfd, pid) in poll_fds[1..].iter().zip(pipe_pids.iter()) {
+            if pfd.revents & (POLLIN | POLLHUP | POLLERR) == 0 {
+                continue;
+            }
+            let mut authed = false;
+            let mut drop_pipe = false;
+            if let Some(entry) = tracker.entries_mut().iter_mut().find(|e| e.pid == *pid)
+                && let Some(ref mut pipe) = entry.auth_pipe
+            {
+                let mut byte = [0u8; 1];
+                match pipe.read(&mut byte) {
+                    Ok(1) if byte[0] == b'A' => {
+                        authed = true;
+                        drop_pipe = true;
+                    }
+                    Ok(0) => {
+                        drop_pipe = true;
+                    }
+                    Err(Errno::EAGAIN | Errno::EINTR) => {}
+                    _ => {
+                        drop_pipe = true;
+                    }
+                }
+            }
+            if authed {
+                tracker.mark_authenticated(*pid);
+            } else if drop_pipe
+                && let Some(entry) = tracker.entries_mut().iter_mut().find(|e| e.pid == *pid)
+            {
+                entry.auth_pipe = None;
+            }
+        }
+
+        if poll_fds[0].revents & POLLIN != 0 {
+            loop {
+                reap_finished(&mut tracker);
+                match listener.accept() {
+                    Ok((stream, peer_addr)) => {
+                        let peer_v4 = match peer_addr.ip() {
+                            IpAddr::V4(v4) => v4,
+                            IpAddr::V6(_) => {
+                                drop(stream);
+                                continue;
+                            }
+                        };
+                        if let Err(reason) = tracker.check_admit(peer_v4, &cfg) {
+                            let msg = match reason {
+                                RejectReason::MaxConnections => "max_connections reached",
+                                RejectReason::MaxStartups => "max_startups reached",
+                                RejectReason::MaxStartupsPerAddr => "max_startups_per_addr reached",
+                            };
+                            let _ = db.log(
+                                "sshd",
+                                &format!("Refused connection from {peer_addr}: {msg}"),
+                            );
+                            drop(stream);
+                            continue;
+                        }
+
+                        let Ok((auth_read, auth_write)) = io::pipe() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let _ = poll::set_nonblocking(&auth_read, true);
+
+                        let mut cmd = Command::new(&self_exe);
+                        cmd.arg("--session")
+                            .arg("--fd")
+                            .arg(SESSION_SOCK_FD.to_string())
+                            .arg("--auth-fd")
+                            .arg(SESSION_AUTH_FD.to_string())
+                            .arg("--root")
+                            .arg(&opts.root_dir)
+                            .arg("--host-key")
+                            .arg(&host_key_path);
+                        if opts.config_explicit {
+                            cmd.arg("--config").arg(&opts.config_path);
+                        }
+                        if let Some(ref sftp) = opts.sftp_server_override {
+                            cmd.arg("--sftp-server").arg(sftp);
+                        }
+                        if opts.no_switch_user {
+                            cmd.arg("--no-switch-user");
+                        }
+                        if opts.no_auth_delay {
+                            cmd.arg("--no-auth-delay");
+                        }
+                        cmd.fd(SESSION_SOCK_FD, &stream)
+                            .fd(SESSION_AUTH_FD, &auth_write);
+
+                        match cmd.spawn() {
+                            Ok(child) => {
+                                tracker.add(child.id(), peer_v4, auth_read);
+                            }
+                            Err(err) => {
+                                let _ = db.log(
+                                    "sshd",
+                                    &format!("Failed to spawn session for {peer_addr}: {err}"),
+                                );
+                            }
+                        }
+                        // Parent closes its copies of the accepted socket and write pipe.
+                        drop(stream);
+                        drop(auth_write);
+                    }
+                    Err(Errno::EAGAIN | Errno::EINTR) => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    // Clean shutdown: terminate all session children and wait briefly before SIGKILL.
+    drop(listener);
+    for entry in tracker.entries() {
+        let _ = process::kill(entry.pid as i32, signal::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while tracker.total() > 0 && Instant::now() < deadline {
+        reap_finished(&mut tracker);
+        if tracker.total() == 0 {
+            break;
+        }
+        fe_ulib::thread::sleep(Duration::from_millis(20));
+    }
+    for entry in tracker.entries() {
+        let _ = process::kill(entry.pid as i32, signal::SIGKILL);
+    }
+    while tracker.total() > 0 {
+        match process::wait_any(0) {
+            Ok(Some((pid, _))) => tracker.remove(pid),
+            Ok(None) | Err(Errno::ECHILD) => break,
+            Err(Errno::EINTR) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = db.log("sshd", "Server stopped");
+    0
+}
+
+/// Resolve a path against `root_dir` when `root_dir` is not `/`, unless `p`
+/// already sits inside `root_dir` or was overridden to an external test path.
+pub fn resolve_root_path(root_dir: &str, p: &str) -> String {
+    if root_dir == "/" || root_dir.is_empty() {
+        return p.to_string();
+    }
+    if p == crate::config::DEFAULT_HOST_KEY_PATH {
+        let trimmed = p.trim_start_matches('/');
+        return path::join(root_dir, trimmed);
+    }
+    p.to_string()
+}
+
+fn reap_finished(tracker: &mut ConnectionTracker) {
+    while let Ok(Some((pid, _))) = process::wait_any(WNOHANG) {
+        tracker.remove(pid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracker_enforces_startup_and_per_address_limits() {
+        let cfg = SshdConfig {
+            max_startups: 4,
+            max_startups_per_addr: 2,
+            max_connections: 5,
+            ..Default::default()
+        };
+
+        let mut tracker = ConnectionTracker::new();
+        let a = Ipv4Addr::new(10, 0, 0, 1);
+        let b = Ipv4Addr::new(10, 0, 0, 2);
+        let c = Ipv4Addr::new(10, 0, 0, 3);
+
+        let mk_pipe = || io::pipe().unwrap().0;
+        assert_eq!(tracker.check_admit(a, &cfg), Ok(()));
+        tracker.add(101, a, mk_pipe());
+        tracker.add(102, a, mk_pipe());
+        assert_eq!(
+            tracker.check_admit(a, &cfg),
+            Err(RejectReason::MaxStartupsPerAddr)
+        );
+
+        // Another IP is still allowed until global max_startups is reached.
+        assert_eq!(tracker.check_admit(b, &cfg), Ok(()));
+        tracker.add(103, b, mk_pipe());
+        tracker.add(104, b, mk_pipe());
+        assert_eq!(tracker.check_admit(c, &cfg), Err(RejectReason::MaxStartups));
+
+        // Authenticating pid 101 frees an unauthenticated slot for both global and IP a.
+        tracker.mark_authenticated(101);
+        assert_eq!(tracker.unauthenticated_total(), 3);
+        assert_eq!(tracker.unauthenticated_from(a), 1);
+        assert_eq!(tracker.check_admit(a, &cfg), Ok(()));
+
+        // Adding a 5th total connection reaches max_connections.
+        tracker.add(105, c, mk_pipe());
+        assert_eq!(
+            tracker.check_admit(c, &cfg),
+            Err(RejectReason::MaxConnections)
+        );
+
+        tracker.remove(105);
+        assert_eq!(tracker.total(), 4);
+    }
+}
